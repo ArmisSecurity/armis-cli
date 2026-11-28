@@ -84,6 +84,43 @@ func CheckTruncation(result *model.ScanResult, failOnSeverities []string) error 
 	return &ErrResultsTruncated{ScanID: result.ScanID, Kept: truncation.Kept, Total: truncation.Total, Levels: open}
 }
 
+// ErrResultsPartial means Armis recorded a project run as partial, a scanner
+// of it having failed, and the findings read don't fail --fail-on: the ones
+// the failed scanners would have reported could. Like ErrResultsIncomplete it
+// exits 2, so CI never passes on a scan that didn't run whole.
+type ErrResultsPartial struct {
+	ScanID         string
+	FailedScanners []string
+}
+
+func (e *ErrResultsPartial) Error() string {
+	who := "a scanner"
+	if len(e.FailedScanners) > 0 {
+		who = strings.Join(e.FailedScanners, ", ")
+	}
+	return fmt.Sprintf("the scan is partial: %s failed, so it is not reported as passing --fail-on (scan ID: %s)",
+		who, e.ScanID)
+}
+
+// CheckPartial returns ErrResultsPartial for a partial result that passes a
+// --fail-on gate. A gate it fails fails as usual, and with no gate
+// (--fail-on "") a partial result is only warned of.
+func CheckPartial(result *model.ScanResult, failOnSeverities []string) error {
+	if result.Partial == nil || ShouldFail(result, failOnSeverities) {
+		return nil
+	}
+	gated := false
+	for _, level := range failOnSeverities {
+		if level != "" {
+			gated = true
+		}
+	}
+	if !gated {
+		return nil
+	}
+	return &ErrResultsPartial{ScanID: result.ScanID, FailedScanners: result.Partial.FailedScanners}
+}
+
 // ErrBOMIncomplete indicates the scan completed but one or more BOMs requested
 // with --bom could not be downloaded, or, with NotWritten, that a BOM-only
 // scan wrote none of the BOMs it asked for. Like ErrResultsIncomplete it exits

@@ -2,7 +2,9 @@ package output
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -221,5 +223,65 @@ func TestSARIF_LeavesAnUnknownValidityOut(t *testing.T) {
 	}
 	if out := format(new(false)); strings.Count(out, `"isValid": false`) != 2 {
 		t.Errorf("a known validity is not in the SARIF:\n%s", out)
+	}
+}
+
+func TestCheckPartial(t *testing.T) {
+	partial := func(findings ...model.Finding) *model.ScanResult {
+		return &model.ScanResult{ScanID: "scan-1", Findings: findings,
+			Partial: &model.ResultsPartial{FailedScanners: []string{"opengrep"}}}
+	}
+	high := model.Finding{Severity: model.SeverityHigh}
+	for _, tt := range []struct {
+		name    string
+		result  *model.ScanResult
+		failOn  []string
+		wantErr bool
+	}{
+		{"a partial run that passes the gate fails closed", partial(), []string{"CRITICAL"}, true},
+		{"a partial run whose findings fail the gate fails it as usual", partial(high), []string{"HIGH"}, false},
+		{"no gate: only a warning", partial(), nil, false},
+		{"--fail-on \"\": only a warning", partial(), []string{""}, false},
+		{"a whole run passes", &model.ScanResult{}, []string{"LOW"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckPartial(tt.result, tt.failOn)
+			var partialErr *ErrResultsPartial
+			if got := errors.As(err, &partialErr); got != tt.wantErr {
+				t.Fatalf("err = %v, want ErrResultsPartial %v", err, tt.wantErr)
+			}
+			if tt.wantErr && !strings.Contains(err.Error(), "opengrep failed") {
+				t.Errorf("message %q names no failed scanner", err.Error())
+			}
+		})
+	}
+}
+
+// A partial run's SARIF says its execution didn't succeed, and why, so a
+// code-scanning upload of it can be told from a whole scan's; a whole run's
+// has no invocations.
+func TestSARIF_APartialRunIsAnUnsuccessfulExecution(t *testing.T) {
+	render := func(result *model.ScanResult) map[string]any {
+		var buf strings.Builder
+		if err := (&SARIFFormatter{}).Format(result, &buf); err != nil {
+			t.Fatalf("Format: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(buf.String()), &doc); err != nil {
+			t.Fatalf("not JSON: %v", err)
+		}
+		return doc["runs"].([]any)[0].(map[string]any)
+	}
+	run := render(&model.ScanResult{ScanID: "s", Partial: &model.ResultsPartial{FailedScanners: []string{"opengrep"}}})
+	invocations, _ := run["invocations"].([]any)
+	if len(invocations) != 1 {
+		t.Fatalf("invocations = %v, want one", run["invocations"])
+	}
+	inv := invocations[0].(map[string]any)
+	if inv["executionSuccessful"] != false || !strings.Contains(fmt.Sprint(inv["toolExecutionNotifications"]), "opengrep failed") {
+		t.Errorf("invocation = %v", inv)
+	}
+	if whole := render(&model.ScanResult{ScanID: "s"}); whole["invocations"] != nil {
+		t.Errorf("a whole run's SARIF has invocations: %v", whole["invocations"])
 	}
 }

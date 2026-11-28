@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +41,8 @@ type runServer struct {
 	legacy      func(http.ResponseWriter)
 	appSecCalls int
 	legacyCalls int
+	// coverage, when not "", is the run page's body.
+	coverage string
 }
 
 func (s *runServer) counts() (appSec, legacy int) {
@@ -84,6 +87,13 @@ func newRunServer(t *testing.T, srv *runServer) string {
 			answer(w)
 		case r.URL.Path == "/api/v1/appsec/projects/"+testRecordedProject+"/scan-filters":
 			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/api/v1/appsec/projects/"+testRecordedProject+"/scans/"+testRecordedRun:
+			if srv.coverage == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(srv.coverage))
 		case strings.Contains(r.URL.Path, "/api/v1/ingest/normalized-results"):
 			srv.mu.Lock()
 			srv.legacyCalls++
@@ -132,6 +142,21 @@ func appSecPage(t *testing.T, rows []model.RunFinding, reason string, truncated 
 			page["counts"] = nil
 		}
 		testutil.JSONResponse(t, w, http.StatusOK, page)
+	}
+}
+
+// appSecPartialPage answers one page of rows of a run Armis recorded as
+// partial.
+func appSecPartialPage(t *testing.T, rows []model.RunFinding) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		testutil.JSONResponse(t, w, http.StatusOK, map[string]any{
+			"data":        rows,
+			"pagination":  map[string]any{"page": 1, "page_size": 100, "total_items": len(rows), "total_pages": 1},
+			"counts":      map[string]any{"total": len(rows), "matching": len(rows), "suppressed": 0},
+			"truncated":   false,
+			"empty_state": nil,
+			"scan":        map[string]any{"scan_id": testRecordedRun, "status": "partial", "partial": true},
+		})
 	}
 }
 
@@ -593,5 +618,37 @@ func TestPrintScanFilters_ShowsAtMostAnArmisignoresLines(t *testing.T) {
 	}
 	if !strings.Contains(out, "cwe:79[2J\n") || !strings.Contains(out, fmt.Sprintf("… (more than %d lines", maxIgnoreFileLines)) {
 		t.Errorf("output starts:\n%.300s", out)
+	}
+}
+
+func TestScan_APartialRunNamesItsFailedScannersAndKeepsItsFindings(t *testing.T) {
+	rows := runFixture(t)
+	srv := &runServer{
+		run:      recordedRun(),
+		appSec:   []func(http.ResponseWriter){appSecPartialPage(t, rows)},
+		coverage: `{"coverage":{"scanners":[{"scanner":"trivy","status":"success"},{"scanner":"opengrep","status":"error"}]}}`,
+	}
+
+	result, err := scanRecorded(t, srv, time.Minute, "")
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if result.Partial == nil || !slices.Equal(result.Partial.FailedScanners, []string{"opengrep"}) {
+		t.Errorf("partial = %+v, want opengrep failed", result.Partial)
+	}
+	if len(result.Findings) != len(rows) {
+		t.Errorf("%d findings, want the %d read", len(result.Findings), len(rows))
+	}
+}
+
+func TestScan_APartialRunWhoseCoverageCantBeReadIsStillPartial(t *testing.T) {
+	srv := &runServer{run: recordedRun(), appSec: []func(http.ResponseWriter){appSecPartialPage(t, runFixture(t))}}
+
+	result, err := scanRecorded(t, srv, time.Minute, "")
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if result.Partial == nil || len(result.Partial.FailedScanners) != 0 {
+		t.Errorf("partial = %+v, want partial with no names", result.Partial)
 	}
 }

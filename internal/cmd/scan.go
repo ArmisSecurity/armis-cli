@@ -366,7 +366,10 @@ func formatScanResult(formatter output.Formatter, result *model.ScanResult, w io
 	}
 	// A recorded run the history truncated passes --fail-on only on levels
 	// its kept findings decide.
-	return output.CheckTruncation(result, failOnSeverities)
+	if err := output.CheckTruncation(result, failOnSeverities); err != nil {
+		return err
+	}
+	return output.CheckPartial(result, failOnSeverities)
 }
 
 // runScanShorthand runs `armis-cli scan <path>` exactly as `armis-cli scan repo

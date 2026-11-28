@@ -31,6 +31,42 @@ type RunFindingsPage struct {
 	// then kept the most severe.
 	Truncated  bool                   `json:"truncated"`
 	EmptyState *RunFindingsEmptyState `json:"empty_state"`
+	// Scan is the run the page lists the findings of; nil from a server
+	// that doesn't echo it.
+	Scan *RunFindingsScan `json:"scan"`
+}
+
+// RunFindingsScan is the run a findings page belongs to.
+type RunFindingsScan struct {
+	Status string `json:"status"`
+	// Partial: a scanner of the run failed, so the findings it would have
+	// reported are missing.
+	Partial bool `json:"partial"`
+}
+
+// RunCoverage is what each scanner of a run covered, as the run's page
+// serves it.
+type RunCoverage struct {
+	Coverage *struct {
+		Scanners []struct {
+			Scanner string `json:"scanner"`
+			Status  string `json:"status"`
+		} `json:"scanners"`
+	} `json:"coverage"`
+}
+
+// FailedScanners are the scanners whose coverage isn't success.
+func (r *RunCoverage) FailedScanners() []string {
+	if r == nil || r.Coverage == nil {
+		return nil
+	}
+	var failed []string
+	for _, s := range r.Coverage.Scanners {
+		if s.Status != "success" && s.Scanner != "" {
+			failed = append(failed, s.Scanner)
+		}
+	}
+	return failed
 }
 
 // EmptyReason is the page's empty state, "" for a run with findings. A

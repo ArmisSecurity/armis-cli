@@ -343,14 +343,19 @@ func TestAppSecURL_TakesARunsFindingsAndAProjectsScanFilters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}
-	for _, path := range []string{testRunPath, "/api/v1/appsec/projects/" + testRunProject + "/scan-filters"} {
+	for _, path := range []string{
+		testRunPath,
+		"/api/v1/appsec/projects/" + testRunProject + "/scan-filters",
+		"/api/v1/appsec/projects/" + testRunProject + "/scans/" + testRunID,
+	} {
 		if _, err := c.appSecURL(path, nil); err != nil {
 			t.Errorf("appSecURL(%q): %v", path, err)
 		}
 	}
 	for _, path := range []string{
 		"/api/v1/appsec/projects/" + testRunProject + "/scans/s_1/findings",
-		"/api/v1/appsec/projects/" + testRunProject + "/scans/" + testRunID,
+		"/api/v1/appsec/projects/" + testRunProject + "/scans/s_1",
+		"/api/v1/appsec/projects/" + testRunProject + "/scans/" + testRunID + "/assets",
 		testRunPath + "/f_1",
 		"/api/v1/appsec/projects/" + testRunProject + "/scans/" + testRunID + "/findings/../x",
 		"/api/v1/appsec/projects/" + testRunProject + "/scan-filters/x",

@@ -258,9 +258,9 @@ var projectIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 // appSecPathPattern is the allowlist of AppSec routes the CLI calls: the
 // projects collection; one project by id; a project's effective scan
-// filters; and one of its runs' findings, by the run's id.
+// filters; and one of its runs, or its findings, by the run's id.
 var appSecPathPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(projectsPath) +
-	`(/[A-Za-z0-9_-]{1,128}(/scan-filters|/scans/s_[0-9a-f]{24}/findings)?)?$`)
+	`(/[A-Za-z0-9_-]{1,128}(/scan-filters|/scans/s_[0-9a-f]{24}(/findings)?)?)?$`)
 
 // IsValidProjectID reports whether id has the shape of an AppSec project id.
 func IsValidProjectID(id string) bool {

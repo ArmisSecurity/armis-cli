@@ -67,6 +67,23 @@ func (c *Client) ListProjectRunFindings(ctx context.Context, tenantID, projectID
 	return &out, nil
 }
 
+// ProjectRunCoverage reads what each scanner of a recorded run covered.
+func (c *Client) ProjectRunCoverage(ctx context.Context, tenantID, projectID, runID string) (*model.RunCoverage, error) {
+	if !IsValidProjectID(projectID) {
+		return nil, fmt.Errorf("invalid project id %q", projectID)
+	}
+	if !IsValidRunID(runID) {
+		return nil, fmt.Errorf("invalid run id %q", runID)
+	}
+	params := url.Values{}
+	params.Set("tenant_id", tenantID)
+	var out model.RunCoverage
+	if err := c.doAppSec(ctx, http.MethodGet, projectsPath+"/"+projectID+"/scans/"+runID, params, nil, http.StatusOK, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ProjectRunFindings is a recorded run's findings, read whole, with the first
 // page's counts, truncation and empty state.
 type ProjectRunFindings struct {
@@ -78,6 +95,9 @@ type ProjectRunFindings struct {
 	// EmptyReason is the list's empty state (model.RunFindings*), "" for a
 	// run with findings.
 	EmptyReason string
+	// Partial: Armis recorded the run as partial, a scanner of it having
+	// failed.
+	Partial bool
 }
 
 // ErrRunFindingsTooLarge means a run's findings list holds more than the
@@ -105,6 +125,7 @@ func (c *Client) FetchAllProjectRunFindings(ctx context.Context, tenantID, proje
 		Counts:      first.Counts,
 		Truncated:   first.Truncated,
 		EmptyReason: first.EmptyReason(),
+		Partial:     first.Scan != nil && first.Scan.Partial,
 	}
 	if result.EmptyReason != "" {
 		return result, nil
