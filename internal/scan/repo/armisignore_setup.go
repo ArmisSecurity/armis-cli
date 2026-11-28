@@ -25,6 +25,9 @@ type IgnoreSummary struct {
 	// rootData is the file as it was read: WriteArmisignoreEdit refuses a
 	// file that has changed since.
 	rootData []byte
+	// NotText: the root .armisignore holds NUL bytes, as a UTF-16 file does,
+	// so the loader ignores it and WriteArmisignoreEdit won't edit it.
+	NotText bool
 }
 
 // IgnoreEntry is a path pattern or a directive of the root .armisignore.
@@ -51,6 +54,10 @@ func summarizeIgnore(root string) IgnoreSummary {
 		return s
 	}
 	s.RootFile, s.rootData = true, data
+	if !isText(data) {
+		s.NotText = true
+		return s
+	}
 
 	perType := map[DirectiveType]int{}
 	for i, line := range armisignoreLines(data) {
@@ -76,6 +83,17 @@ func summarizeIgnore(root string) IgnoreSummary {
 		s.Entries = append(s.Entries, IgnoreEntry{Index: i, Type: d.Type, Value: d.Value, Line: line})
 	}
 	return s
+}
+
+// ErrArmisignoreNotText is a root .armisignore that isn't UTF-8 text.
+var ErrArmisignoreNotText = errors.New(".armisignore is not UTF-8 text (it holds NUL bytes, as a UTF-16 file " +
+	"does): save it as UTF-8")
+
+// isText reports whether data can be an .armisignore: text holds no NUL
+// byte, which every UTF-16 file (as Windows PowerShell 5.1 writes with >)
+// does.
+func isText(data []byte) bool {
+	return bytes.IndexByte(data, 0) < 0
 }
 
 // armisignoreLines splits an .armisignore into its lines, as the loader does:
@@ -181,46 +199,83 @@ func WriteArmisignoreEdit(ignore IgnoreSummary, edit ArmisignoreEdit) (created b
 	if edit.Empty() {
 		return false, nil
 	}
+	w, err := prepareArmisignoreEdit(ignore, edit)
+	if err != nil {
+		return false, err
+	}
+	if !w.exists {
+		return true, createArmisignore(w.path, w.content)
+	}
+	return false, replaceArmisignore(w.path, w.perm, w.content)
+}
+
+// CheckArmisignoreEdit reports what would stop WriteArmisignoreEdit from
+// writing edit now, without writing: so a setup can refuse before it
+// creates anything, rather than leave the project and the file apart.
+func CheckArmisignoreEdit(ignore IgnoreSummary, edit ArmisignoreEdit) error {
+	if edit.Empty() {
+		return nil
+	}
+	_, err := prepareArmisignoreEdit(ignore, edit)
+	return err
+}
+
+// armisignoreWrite is an edit ready to write: the file's path and
+// permissions, whether it exists, and its new content.
+type armisignoreWrite struct {
+	path    string
+	perm    os.FileMode
+	exists  bool
+	content []byte
+}
+
+// prepareArmisignoreEdit checks the root .armisignore, as ignore describes
+// it, against everything WriteArmisignoreEdit refuses, and applies edit.
+func prepareArmisignoreEdit(ignore IgnoreSummary, edit ArmisignoreEdit) (*armisignoreWrite, error) {
 	// armis:ignore cwe:73 reason:filepath.Join with the constant ".armisignore" name; Root is the scanned folder, validated by SanitizePath and made absolute by Scan
 	path := filepath.Join(filepath.Clean(ignore.Root), ".armisignore")
 	info, statErr := os.Lstat(path)
 	switch {
 	case statErr == nil && info.Mode()&os.ModeSymlink != 0:
-		return false, fmt.Errorf(".armisignore is a symlink (refused): %s", path)
+		return nil, fmt.Errorf(".armisignore is a symlink (refused): %s", path)
 	case statErr == nil && !info.Mode().IsRegular():
-		return false, fmt.Errorf(".armisignore is not a regular file: %s", path)
+		return nil, fmt.Errorf(".armisignore is not a regular file: %s", path)
 	case statErr != nil && !os.IsNotExist(statErr):
-		return false, statErr
+		return nil, statErr
 	}
 	exists := statErr == nil
 	if exists != ignore.RootFile {
-		return false, fmt.Errorf("%w: %s", ErrArmisignoreChanged, path)
+		return nil, fmt.Errorf("%w: %s", ErrArmisignoreChanged, path)
+	}
+	if ignore.NotText {
+		return nil, fmt.Errorf("%w: %s", ErrArmisignoreNotText, path)
 	}
 
 	var data []byte
 	if exists {
+		var err error
 		if data, err = readCheckedArmisignore(path, info); err != nil {
-			return false, err
+			return nil, err
 		}
 		if !bytes.Equal(data, ignore.rootData) {
-			return false, fmt.Errorf("%w: %s", ErrArmisignoreChanged, path)
+			return nil, fmt.Errorf("%w: %s", ErrArmisignoreChanged, path)
 		}
 	}
 	content, err := applyArmisignoreEdit(data, edit)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if n := countLines(content); n > maxIgnoreFileLines {
-		return false, fmt.Errorf(".armisignore would have %d lines; the CLI reads at most %d", n, maxIgnoreFileLines)
+		return nil, fmt.Errorf(".armisignore would have %d lines; the CLI reads at most %d", n, maxIgnoreFileLines)
 	}
 	if len(content) > maxIgnoreFileSize {
-		return false, fmt.Errorf(".armisignore would be larger than %d bytes", maxIgnoreFileSize)
+		return nil, fmt.Errorf(".armisignore would be larger than %d bytes", maxIgnoreFileSize)
 	}
-
-	if !exists {
-		return true, createArmisignore(path, content)
+	w := &armisignoreWrite{path: path, exists: exists, content: content}
+	if exists {
+		w.perm = info.Mode().Perm()
 	}
-	return false, replaceArmisignore(path, info.Mode().Perm(), content)
+	return w, nil
 }
 
 // applyArmisignoreEdit is data with edit applied.

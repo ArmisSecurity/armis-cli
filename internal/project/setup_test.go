@@ -104,8 +104,9 @@ func TestParseCWEs(t *testing.T) {
 }
 
 func TestParsePathExcludes(t *testing.T) {
+	// A repeated pattern keeps its last place, as gitignore applies it.
 	got, err := ParsePathExcludes("node_modules/, *.generated.go\n dist/ \n\n!dist/keep.txt, node_modules/")
-	want := []string{"node_modules/", "*.generated.go", "dist/", "!dist/keep.txt"}
+	want := []string{"*.generated.go", "dist/", "!dist/keep.txt", "node_modules/"}
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("ParsePathExcludes = %q, %v; want %q", got, err, want)
 	}
@@ -345,5 +346,27 @@ func TestBlock_LinesAreValidArmisignore(t *testing.T) {
 func TestErrSetupCancelled_Wraps(t *testing.T) {
 	if !errors.Is(fmt.Errorf("form: %w", ErrSetupCancelled), ErrSetupCancelled) {
 		t.Error("a wrapped cancel should still be ErrSetupCancelled")
+	}
+}
+
+// The [...] classes Armis compiles, read as git's wildmatch reads them (the
+// cases checked against the API's own validator).
+func TestValidatePathExclude_Brackets(t *testing.T) {
+	for p, want := range map[string]bool{
+		"docs/[draft":    false, // unclosed
+		"foo[]":          false, // "]" right after "[" is a member, so still unclosed
+		"[!]":            false,
+		"[[:word:]]":     false, // no such class
+		"[a-\\":          false, // a backslash that escapes nothing
+		"[[:alpha:]].md": true,
+		"[]]":            true,
+		"[a-z]*.log":     true,
+		"[!a]/x":         true,
+		"[[:x]":          true, // not a class: "[" is a member
+		"\\[literal":     true,
+	} {
+		if got := ValidatePathExclude(p) == nil; got != want {
+			t.Errorf("ValidatePathExclude(%q) accepted %v, want %v: %v", p, got, want, ValidatePathExclude(p))
+		}
 	}
 }

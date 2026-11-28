@@ -158,6 +158,10 @@ func parseArmisIgnoreFile(ignoreFilePath, repoRoot string, isRoot bool) ([]gitig
 		return nil, nil, nil, fmt.Errorf(".armisignore file too large (max %d bytes): %s", maxIgnoreFileSize, ignoreFilePath)
 	}
 
+	if !isText(data) {
+		return nil, nil, []string{fmt.Sprintf("%s holds NUL bytes, as a UTF-16 file does (Windows PowerShell 5.1 writes "+
+			"one with >), so it is ignored: save it as UTF-8", ignoreFilePath)}, nil
+	}
 	data = bytes.TrimPrefix(data, utf8BOM)
 
 	ignoreDir := filepath.Dir(ignoreFilePath)

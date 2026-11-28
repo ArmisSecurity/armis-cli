@@ -140,11 +140,37 @@ func TestPlanArmisignore(t *testing.T) {
 		}
 	})
 
-	t.Run("the project's path excludes follow the file's order", func(t *testing.T) {
+	t.Run("kept patterns already in the answers' order are left in place", func(t *testing.T) {
+		ignore := rootFile(pathEntry(0, "b/"), pathEntry(1, "!b/keep"), pathEntry(2, "old/"))
+		f := project.Filters{PathExcludes: []string{"b/", "!b/keep", "new/"}}
+		plan := planArmisignore(ignore, f, testProjectName, date)
+		if !slices.Equal(plan.pathExcludes, []string{"b/", "!b/keep", "new/"}) || plan.edit.Replace[2] != removed("old/") ||
+			len(plan.edit.Replace) != 1 {
+			t.Errorf("plan = %+v", plan)
+		}
+	})
+
+	t.Run("an order appending can't give moves the kept patterns below", func(t *testing.T) {
 		ignore := rootFile(pathEntry(0, "b/"), pathEntry(1, "!b/keep"), pathEntry(2, "old/"))
 		f := project.Filters{PathExcludes: []string{"new/", "!b/keep", "b/"}}
 		plan := planArmisignore(ignore, f, testProjectName, date)
-		if !slices.Equal(plan.pathExcludes, []string{"b/", "!b/keep", "new/"}) || plan.edit.Replace[2] != removed("old/") {
+		moved := func(line string) string { return project.MovedOut(line, testProjectName, date) }
+		if !slices.Equal(plan.pathExcludes, f.PathExcludes) || plan.edit.Replace[0] != moved("b/") ||
+			plan.edit.Replace[1] != moved("!b/keep") || plan.edit.Replace[2] != removed("old/") {
+			t.Errorf("plan = %+v", plan)
+		}
+		block := strings.Join(plan.edit.Append, "\n")
+		if !strings.Contains(block, "new/\n!b/keep\nb/") {
+			t.Errorf("the block doesn't state the answers' order:\n%s", block)
+		}
+	})
+
+	// A re-include the answers put last applies, as the user typed it.
+	t.Run("a re-include typed after its exclude stays after it", func(t *testing.T) {
+		ignore := rootFile(pathEntry(0, "!important.log"))
+		f := project.Filters{PathExcludes: []string{"*.log", "!important.log"}}
+		plan := planArmisignore(ignore, f, testProjectName, date)
+		if !slices.Equal(plan.pathExcludes, []string{"*.log", "!important.log"}) {
 			t.Errorf("plan = %+v", plan)
 		}
 	})
@@ -925,5 +951,26 @@ func TestAskProjectSetup_DefaultsCancelAndEdit(t *testing.T) {
 	}
 	if _, _, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil, "1", "", "", "0", "0", "", "", "3"); !errors.Is(err, project.ErrSetupCancelled) {
 		t.Errorf("Cancel at the summary = %v", err)
+	}
+}
+
+// A line of .armisignore reaches the terminal without its control
+// characters: a reason can hold a terminal escape.
+func TestPrintArmisignoreChanges_StripsControlCharacters(t *testing.T) {
+	escape := "\x1b]0;pwned\a\x1b[2J"
+	ignore := repo.IgnoreSummary{Root: "/repo", RootFile: true, Entries: []repo.IgnoreEntry{
+		{Index: 0, Line: "cwe:79 -- " + escape, Type: repo.DirectiveCWE, Value: "79"},
+	}}
+	edit := repo.ArmisignoreEdit{
+		Replace: map[int]string{0: "# removed: cwe:79 -- " + escape},
+		Append:  []string{"severity:LOW " + escape},
+	}
+	var out strings.Builder
+	printArmisignoreChanges(&out, ignore, edit, "")
+	if strings.ContainsAny(out.String(), "\x1b\a") {
+		t.Errorf("control characters reached the output: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "cwe:79") {
+		t.Errorf("the line itself is missing: %q", out.String())
 	}
 }

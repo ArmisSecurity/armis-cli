@@ -405,3 +405,57 @@ func TestReadCheckedArmisignore_RefusesASwappedFile(t *testing.T) {
 		t.Errorf("a removed file: err = %v, want ErrArmisignoreChanged", err)
 	}
 }
+
+// A UTF-16 .armisignore, as Windows PowerShell 5.1 writes with >, is ignored
+// with a warning, and the setup leaves it untouched.
+func TestAUTF16ArmisignoreIsIgnoredAndNeverEdited(t *testing.T) {
+	dir := t.TempDir()
+	utf16 := []byte{0xff, 0xfe, 'v', 0, 'e', 0, 'n', 0, 'd', 0, 'o', 0, 'r', 0, '/', 0, '\n', 0}
+	path := filepath.Join(dir, ".armisignore")
+	if err := os.WriteFile(path, utf16, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	patterns, directives, warnings, err := parseArmisIgnoreFile(path, dir, true)
+	if err != nil || len(patterns) != 0 || len(directives) != 0 || len(warnings) != 1 ||
+		!strings.Contains(warnings[0], "save it as UTF-8") {
+		t.Errorf("parse: %d patterns, %d directives, warnings %q, err %v", len(patterns), len(directives), warnings, err)
+	}
+
+	summary := summarizeIgnore(dir)
+	if !summary.RootFile || !summary.NotText || len(summary.Entries) != 0 {
+		t.Errorf("summary = %+v, want a root file that isn't text, with no entries", summary)
+	}
+	if _, err := WriteArmisignoreEdit(summary, ArmisignoreEdit{Append: []string{"cwe:79"}}); !errors.Is(err, ErrArmisignoreNotText) {
+		t.Errorf("edit: err = %v, want ErrArmisignoreNotText", err)
+	}
+	if got := readFile(t, path); got != string(utf16) {
+		t.Error("the UTF-16 file was changed")
+	}
+}
+
+// CheckArmisignoreEdit refuses what WriteArmisignoreEdit would, without
+// writing, so a setup can refuse before it creates the project.
+func TestCheckArmisignoreEdit_RefusesWhatTheWriteWouldWithoutWriting(t *testing.T) {
+	dir := t.TempDir()
+	full := strings.Repeat("# note\n", maxIgnoreFileLines-2)
+	writeFile(t, dir, ".armisignore", full)
+	summary := summarizeIgnore(dir)
+	edit := ArmisignoreEdit{Append: []string{"# armis-cli project setup: p, d", "dist/", "cwe:79", "# end"}}
+
+	if err := CheckArmisignoreEdit(summary, edit); err == nil || !strings.Contains(err.Error(), "lines") {
+		t.Errorf("an edit past the line limit: err = %v, want the limit", err)
+	}
+	if got := readFile(t, filepath.Join(dir, ".armisignore")); got != full {
+		t.Error("the check wrote the file")
+	}
+	if err := CheckArmisignoreEdit(summary, ArmisignoreEdit{}); err != nil {
+		t.Errorf("an empty edit: %v", err)
+	}
+
+	small := t.TempDir()
+	writeFile(t, small, ".armisignore", "vendor/\n")
+	if err := CheckArmisignoreEdit(summarizeIgnore(small), edit); err != nil {
+		t.Errorf("an edit that fits: %v", err)
+	}
+}

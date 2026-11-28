@@ -233,12 +233,18 @@ func publishedProject(published *project.Resolution, decision project.Decision, 
 	return p
 }
 
+// unpublishedProject is the JSON project of a scan that named a project the
+// tenant can't have, AppSec being off for it: not recorded, as disabled.
+func unpublishedProject(name string, decision project.Decision) *model.PublishedProject {
+	recorded := false
+	return &model.PublishedProject{Name: name, Trigger: decision.Trigger, Recorded: &recorded, Reason: model.ProjectRunDisabled}
+}
+
 // renderAsyncAccepted reports an accepted --async scan. There are no findings
 // yet, so only JSON output gets a record (the scan ID and project). Other
 // formats write nothing: an empty SARIF upload would close every open
 // code-scanning alert.
-func renderAsyncAccepted(cmd *cobra.Command, result *model.ScanResult, published *project.Resolution,
-	decision project.Decision, run *model.ProjectRun) error {
+func renderAsyncAccepted(cmd *cobra.Command, result *model.ScanResult) error {
 	styles := output.GetStyles()
 	fmt.Fprintf(os.Stderr, "%s\n%s %s\n",
 		styles.MutedText.Render("Scan accepted (--async): not waiting for results, so --fail-on is not evaluated."),
@@ -254,8 +260,7 @@ func renderAsyncAccepted(cmd *cobra.Command, result *model.ScanResult, published
 		return nil
 	}
 
-	record := asyncScanRecord{ScanID: result.ScanID, Status: result.Status,
-		Project: publishedProject(published, decision, run)}
+	record := asyncScanRecord{ScanID: result.ScanID, Status: result.Status, Project: result.Project}
 
 	outputCfg, err := cmdutil.ResolveOutput(cmd, outputFile, statusFormatJSON, colorFlag)
 	if err != nil {

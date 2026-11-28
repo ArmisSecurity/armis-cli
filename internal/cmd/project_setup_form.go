@@ -21,6 +21,7 @@ import (
 	"github.com/ArmisSecurity/armis-cli/internal/output"
 	"github.com/ArmisSecurity/armis-cli/internal/project"
 	"github.com/ArmisSecurity/armis-cli/internal/scan/repo"
+	"github.com/ArmisSecurity/armis-cli/internal/util"
 )
 
 // Seams for tests: whether the session can ask questions, the setup's
@@ -367,7 +368,8 @@ func inputGroup(accessible bool, input *huh.Input) *huh.Group {
 	if !accessible || strings.TrimSpace(current) == "" {
 		return huh.NewGroup(input)
 	}
-	note := huh.NewNote().Description(fmt.Sprintf("Now: %s (Enter keeps it; %s empties it)", current, clearAnswer))
+	note := huh.NewNote().Description(fmt.Sprintf("Now: %s (Enter keeps it; %s empties it)",
+		util.StripControl(current), clearAnswer))
 	return huh.NewGroup(note, input)
 }
 

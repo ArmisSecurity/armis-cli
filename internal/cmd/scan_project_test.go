@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -912,17 +913,37 @@ func TestProjectScan_CaseOnlyMatchIsRefused(t *testing.T) {
 	}
 }
 
-func TestProjectScan_ProjectsDisabledFailsBeforeUpload(t *testing.T) {
+// A tenant without AppSec projects scans, gates and reports as usual,
+// unpublished, and says so: turning AppSec off must not fail every pipeline
+// that names a project.
+func TestProjectScan_ProjectsDisabledScansUnpublished(t *testing.T) {
 	env := setupProjectScan(t, testutil.MockAPIConfig{ProjectsDisabled: true})
 	t.Setenv("CI", "true")
 	projectName = testProjectName
+	format = statusFormatJSON
 
-	_, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{newScanDir(t)}) })
-	if !errors.Is(err, project.ErrProjectsUnavailable) {
-		t.Fatalf("err = %v, want ErrProjectsUnavailable", err)
+	stdout, stderr, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{newScanDir(t)}) })
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
 	}
-	if reqs := env.rec.Matching("", "/ingest/"); len(reqs) != 0 {
-		t.Errorf("nothing should be uploaded: %d ingest requests", len(reqs))
+	if !strings.Contains(stderr, "not enabled for this tenant") || !strings.Contains(stderr, "still runs and gates") {
+		t.Errorf("stderr should say the scan is not published, and why:\n%s", stderr)
+	}
+	_, raw := env.scanBody(t)
+	for _, key := range []string{"project_id", "trigger"} {
+		if strings.Contains(raw, key) {
+			t.Errorf("/ingest/scan must not carry %s for an unpublished scan: %s", key, raw)
+		}
+	}
+	var result struct {
+		Project *model.PublishedProject `json:"project"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatalf("decode results: %v\n%s", err, stdout)
+	}
+	if p := result.Project; p == nil || p.Name != testProjectName || p.Recorded == nil || *p.Recorded ||
+		p.Reason != model.ProjectRunDisabled || p.ProjectID != "" {
+		t.Errorf("project = %+v, want %q not recorded, as disabled", result.Project, testProjectName)
 	}
 }
 
@@ -1080,5 +1101,28 @@ func TestProjectScan_CLIRejectsSyncWithAsync(t *testing.T) {
 	err := rootCmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "[async sync]") {
 		t.Fatalf("err = %v, want cobra's mutually-exclusive flag error", err)
+	}
+}
+
+// Ctrl-C (or SIGTERM) while the project is looked up or created cancels the
+// scan (exit 130), as it does at every other step; any other failure of the
+// lookup keeps its own error.
+func TestProjectResolveError_ACancelledLookupIsACancel(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	lookupErr := fmt.Errorf("could not look up the project: GET /api/v1/appsec/projects failed: %w", context.Canceled)
+	if err := projectResolveError(cancelled, lookupErr); !errors.Is(err, ErrScanCancelled) {
+		t.Errorf("a cancelled lookup: err = %v, want ErrScanCancelled", err)
+	}
+	if err := projectResolveError(cancelled, project.ErrSetupCancelled); !errors.Is(err, ErrScanCancelled) {
+		t.Errorf("a cancelled setup: err = %v, want ErrScanCancelled", err)
+	}
+	other := errors.New("could not create the project: 422")
+	if err := projectResolveError(context.Background(), other); err != other {
+		t.Errorf("another failure: err = %v, want it kept", err)
+	}
+	// A request cancelled while the scan's context lives is not the user's.
+	if err := projectResolveError(context.Background(), lookupErr); errors.Is(err, ErrScanCancelled) {
+		t.Errorf("a cancel the user didn't ask for: err = %v, want it kept", err)
 	}
 }

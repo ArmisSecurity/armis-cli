@@ -10,6 +10,7 @@ import (
 
 	"github.com/ArmisSecurity/armis-cli/internal/project"
 	"github.com/ArmisSecurity/armis-cli/internal/scan/repo"
+	"github.com/ArmisSecurity/armis-cli/internal/util"
 )
 
 // A new project's scan filters and the scanned folder's root .armisignore
@@ -56,7 +57,7 @@ func fileFilters(ignore repo.IgnoreSummary) (f project.Filters, ok bool) {
 			}
 		}
 	}
-	f.PathExcludes = lastOccurrences(f.PathExcludes)
+	f.PathExcludes = project.LastOccurrences(f.PathExcludes)
 	f.MinSeverity, f.Severities = project.SplitHiddenSeverities(hidden)
 	for _, c := range project.Categories {
 		if slices.Contains(categories, c) {
@@ -65,18 +66,6 @@ func fileFilters(ignore repo.IgnoreSummary) (f project.Filters, ok bool) {
 	}
 	slices.Sort(f.CWEs)
 	return f, ok
-}
-
-// lastOccurrences keeps each pattern once, where it last occurs: a later
-// pattern wins in gitignore's order, so an earlier copy never applies.
-func lastOccurrences(patterns []string) []string {
-	var out []string
-	for i, p := range patterns {
-		if !slices.Contains(patterns[i+1:], p) {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // armisignoreFiltersError is a root .armisignore whose filters a new project
@@ -172,9 +161,22 @@ func planArmisignore(ignore repo.IgnoreSummary, f project.Filters, name, date st
 		}
 	}
 
+	// Appending can't put a kept pattern after a new one. When the answers'
+	// order needs that (for a "!" that re-includes, say), the kept ones are
+	// moved below too, so the file and the project apply the answers' order.
+	order := project.LastOccurrences(append(append([]string{}, kept...), block.PathExcludes...))
+	if !slices.Equal(order, f.PathExcludes) {
+		for _, e := range ignore.Entries {
+			if e.Type == "" && slices.Contains(f.PathExcludes, e.Value) {
+				replace[e.Index] = project.MovedOut(e.Line, name, date)
+			}
+		}
+		block.PathExcludes = f.PathExcludes
+		order = f.PathExcludes
+	}
 	plan := armisignorePlan{
 		edit:         repo.ArmisignoreEdit{Append: block.Lines(name, date)},
-		pathExcludes: lastOccurrences(append(kept, block.PathExcludes...)),
+		pathExcludes: order,
 	}
 	if len(replace) > 0 {
 		plan.edit.Replace = replace
@@ -187,7 +189,8 @@ func planArmisignore(ignore repo.IgnoreSummary, f project.Filters, name, date st
 func printArmisignoreChanges(w io.Writer, ignore repo.IgnoreSummary, edit repo.ArmisignoreEdit, indent string) {
 	for _, e := range ignore.Entries {
 		if text, ok := edit.Replace[e.Index]; ok {
-			_, _ = fmt.Fprintf(w, "%sline %d:\n%s  - %s\n%s  + %s\n", indent, e.Index+1, indent, e.Line, indent, text)
+			_, _ = fmt.Fprintf(w, "%sline %d:\n%s  - %s\n%s  + %s\n", indent, e.Index+1, indent,
+				util.StripControl(e.Line), indent, util.StripControl(text))
 		}
 	}
 	if len(edit.Append) == 0 {
@@ -197,7 +200,7 @@ func printArmisignoreChanges(w io.Writer, ignore repo.IgnoreSummary, edit repo.A
 		_, _ = fmt.Fprintf(w, "%sappended:\n", indent)
 	}
 	for _, line := range edit.Append {
-		_, _ = fmt.Fprintln(w, strings.TrimRight(indent+"  + "+line, " "))
+		_, _ = fmt.Fprintln(w, strings.TrimRight(indent+"  + "+util.StripControl(line), " "))
 	}
 }
 

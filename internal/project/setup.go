@@ -228,6 +228,25 @@ func CommentedOut(line, projectName, date string) string {
 	return fmt.Sprintf("# removed by armis-cli project setup (%s, %s): %s", projectName, date, line)
 }
 
+// MovedOut is a path pattern a setup's answers kept but put in another
+// order: kept in place as a comment, and appended in the setup's block in the
+// order the answers give.
+func MovedOut(line, projectName, date string) string {
+	return fmt.Sprintf("# moved below by armis-cli project setup (%s, %s): %s", projectName, date, line)
+}
+
+// LastOccurrences keeps each pattern once, where it last occurs: a later
+// pattern wins in gitignore's order, so an earlier copy never applies.
+func LastOccurrences(patterns []string) []string {
+	var out []string
+	for i, p := range patterns {
+		if !slices.Contains(patterns[i+1:], p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // belowMinimum are the severities below min, most severe first.
 func belowMinimum(minSeverity string) []string {
 	i := slices.Index(Severities, minSeverity)
@@ -372,24 +391,23 @@ func ParseCWEs(v string) ([]int, error) {
 }
 
 // ParsePathExcludes splits gitignore patterns on commas and line ends, trimmed
-// and each once, in the order given (a later pattern wins in .armisignore).
+// and each once, where it last occurs (a later pattern wins in .armisignore).
 // "\," is a comma within a pattern, as JoinPathExcludes writes one.
 func ParsePathExcludes(v string) ([]string, error) {
-	seen := map[string]bool{}
-	var out []string
+	var all []string
 	for _, line := range strings.Split(v, "\n") {
 		for _, part := range splitUnescapedCommas(line) {
 			p := strings.TrimSpace(part)
-			if p == "" || seen[p] {
+			if p == "" {
 				continue
 			}
 			if err := ValidatePathExclude(p); err != nil {
 				return nil, err
 			}
-			seen[p] = true
-			out = append(out, p)
+			all = append(all, p)
 		}
 	}
+	out := LastOccurrences(all)
 	if len(out) > MaxPathExcludes {
 		return nil, fmt.Errorf("%d path excludes: a project takes at most %d", len(out), MaxPathExcludes)
 	}
@@ -467,6 +485,8 @@ func ValidatePathExclude(p string) error {
 // exclude.
 const maxPatternWildcards = 32
 
+const danglingBackslash = "it ends with a backslash that escapes nothing"
+
 // gitignoreProblem is why the API can't compile p as a gitignore pattern, or
 // "" when it can.
 func gitignoreProblem(p string) string {
@@ -474,7 +494,7 @@ func gitignoreProblem(p string) string {
 		return fmt.Sprintf("it holds more than %d wildcards", maxPatternWildcards)
 	}
 	if trailing := len(p) - len(strings.TrimRight(p, `\`)); trailing%2 == 1 {
-		return "it ends with a backslash that escapes nothing"
+		return danglingBackslash
 	}
 	rest := strings.TrimPrefix(p, "!")
 	if strings.HasSuffix(rest, "/") && !strings.HasSuffix(rest, `\/`) {
@@ -486,7 +506,91 @@ func gitignoreProblem(p string) string {
 	if rest == "" {
 		return "it names no path"
 	}
+	return bracketProblem(strings.TrimPrefix(p, "!"))
+}
+
+// posixClasses are the [:name:] classes git's wildmatch, and the API, know.
+var posixClasses = map[string]bool{
+	"alnum": true, "alpha": true, "blank": true, "cntrl": true, "digit": true, "graph": true,
+	"lower": true, "print": true, "punct": true, "space": true, "upper": true, "xdigit": true,
+}
+
+// bracketProblem reads line's [...] classes as git's wildmatch does, and the
+// API compiles them: an unclosed class, or an unknown [:name:], matches
+// nothing, so the API refuses it.
+func bracketProblem(line string) string {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			i++ // the escaped character; a trailing one is gitignoreProblem's
+		case '[':
+			end, problem := scanBracket(line, i)
+			if problem != "" {
+				return problem
+			}
+			i = end - 1
+		}
+	}
 	return ""
+}
+
+// scanBracket reads the class that opens at line[start], and returns the
+// index after its ']'.
+func scanBracket(line string, start int) (int, string) {
+	const unclosed = "it has a [ that is never closed"
+	n := len(line)
+	i := start + 1
+	if i < n && (line[i] == '!' || line[i] == '^') {
+		i++
+	}
+	// first: a ']' right after the '[' (and its negation) is a member.
+	// member: a character a '-' after it would start a range from.
+	first, member := true, false
+	for i < n && (line[i] != ']' || first) {
+		first = false
+		c := line[i]
+		switch {
+		case c == '\\':
+			if i+1 >= n {
+				return 0, danglingBackslash
+			}
+			member = true
+			i += 2
+		case c == '-' && member && i+1 < n && line[i+1] != ']':
+			i++
+			if line[i] == '\\' {
+				if i+1 >= n {
+					return 0, danglingBackslash
+				}
+				i++
+			}
+			member = false
+			i++
+		case c == '[' && strings.HasPrefix(line[i:], "[:"):
+			closing := strings.IndexByte(line[i+2:], ']')
+			if closing < 0 {
+				return 0, unclosed
+			}
+			closing += i + 2
+			if line[closing-1] != ':' || closing-1 < i+2 {
+				member = true
+				i++
+				continue
+			}
+			if name := line[i+2 : closing-1]; !posixClasses[name] {
+				return 0, fmt.Sprintf("it names [:%s:], a character class gitignore doesn't know", name)
+			}
+			member = false
+			i = closing + 1
+		default:
+			member = true
+			i++
+		}
+	}
+	if i >= n {
+		return 0, unclosed
+	}
+	return i + 1, ""
 }
 
 func isInvisible(r rune) bool {

@@ -324,6 +324,9 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 	var published *project.Resolution
 	var publishedRun *model.ProjectRun
 	var resolveErr error
+	// appSecOff: the tenant has no AppSec projects, so the scan runs and
+	// gates unpublished.
+	appSecOff := false
 	if decision.Publish {
 		scanner = scanner.WithProjectResolver(func(ctx context.Context, ignore repo.IgnoreSummary) (string, string, bool, error) {
 			// A project this run creates gets --project-label's labels and
@@ -347,10 +350,23 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 				if err != nil {
 					return nil, err
 				}
+				if choice.edit != nil {
+					if err := repo.CheckArmisignoreEdit(ignore, *choice.edit); err != nil {
+						return nil, fmt.Errorf("the setup can't change .armisignore, so nothing was created: %w", err)
+					}
+				}
 				edit = choice.edit
 				return choice.setup, nil
 			}
 			published, resolveErr = project.Resolve(ctx, client, tid, projectName, opts)
+			if errors.Is(resolveErr, project.ErrProjectsUnavailable) {
+				// A tenant id no tenant has fails the upload next, with an
+				// error of its own.
+				cli.PrintWarning(fmt.Sprintf("--project %s: AppSec projects are not enabled for this tenant, so this "+
+					"scan is not published. It still runs and gates as usual.", projectName))
+				resolveErr, published, appSecOff = nil, nil, true
+				return "", "", false, nil
+			}
 			if resolveErr != nil {
 				return "", "", false, resolveErr
 			}
@@ -377,24 +393,20 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 		// A project lookup or create failure keeps its own message, not
 		// handleScanError's "scan failed:" prefix.
 		if resolveErr != nil {
-			if errors.Is(resolveErr, project.ErrSetupCancelled) {
-				if ctx.Err() != nil {
-					fmt.Fprintln(os.Stderr) // end the line the terminal echoed ^C on
-				}
-				fmt.Fprintln(os.Stderr, "Project setup cancelled: nothing was created or uploaded.")
-				return ErrScanCancelled
-			}
-			return resolveErr
+			return projectResolveError(ctx, resolveErr)
 		}
 		return handleScanError(ctx, err)
 	}
 
-	if asyncScan {
-		return renderAsyncAccepted(cmd, result, published, decision, publishedRun)
-	}
 	// The JSON results name the project and run, as the --async record does,
 	// so a pipeline can link the run.
 	result.Project = publishedProject(published, decision, publishedRun)
+	if appSecOff {
+		result.Project = unpublishedProject(projectName, decision)
+	}
+	if asyncScan {
+		return renderAsyncAccepted(cmd, result)
+	}
 
 	// Resolve output destination and format (handles file creation, format auto-detection, colors)
 	outputCfg, err := cmdutil.ResolveOutput(cmd, outputFile, format, colorFlag)
@@ -418,6 +430,26 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 	}
 
 	return bomExit(result, formatScanResult(formatter, result, reportWriter(outputCfg.Writer), opts, minSeverity, failOnSeverities))
+}
+
+// projectResolveError is the command's error for a project lookup or
+// create that failed: a cancelled setup, or Ctrl-C (SIGTERM) while the API
+// was asked, is ErrScanCancelled (exit 130); any other keeps its own message.
+func projectResolveError(ctx context.Context, err error) error {
+	switch {
+	case errors.Is(err, project.ErrSetupCancelled):
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr) // end the line the terminal echoed ^C on
+		}
+		fmt.Fprintln(os.Stderr, "Project setup cancelled: nothing was created or uploaded.")
+		return ErrScanCancelled
+	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
+		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(os.Stderr, "Cancelled: nothing was uploaded.")
+		return ErrScanCancelled
+	default:
+		return err
+	}
 }
 
 // repoArg returns the repository path of scan repo and bom repo: the
