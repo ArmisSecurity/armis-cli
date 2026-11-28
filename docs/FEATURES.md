@@ -464,7 +464,7 @@ Exclude files and directories from scans using `.armisignore` files.
 
 ### Usage
 
-Create a `.armisignore` file in your repository root:
+Create a `.armisignore` file at the root of the folder you scan (the path given to `scan repo`):
 
 ```text
 # Exclude build outputs

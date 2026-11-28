@@ -156,7 +156,10 @@ jobs:
 | `artifact-retention-days` | number | `30` | Days to retain artifacts |
 | `image-tarball` | string | | Path to image tarball (for image scans) |
 | `scan-timeout` | number | `60` | Scan timeout in minutes |
-| `include-files` | string | | Comma-separated list of file paths to scan (for targeted scanning) |
+| `include-files` | string | | Comma-separated list of file paths to scan (for targeted scanning). Not with `project`: a scan of only some files can't be published, so the scan fails |
+| `project` | string | | Publish the scan to this Armis AppSec project, created on first use (repo scans only; see [Publish Scans to a Project](#publish-scans-to-a-project)). Empty leaves the scan unpublished |
+| `project-labels` | string | | Comma-separated labels for a project this run creates (needs `project`). An existing project keeps its labels |
+| `category` | string | `armis-security-scan` | The GitHub Code Scanning category of the SARIF upload; give each workflow its own, so one's upload doesn't close another's alerts |
 | `region` | string | | Armis cloud region (overrides auto-discovery) |
 | `build-from-source` | boolean | `false` | Build CLI from source instead of release (for testing) |
 
@@ -192,6 +195,8 @@ permissions:
 **GitHub Code Scanning**: Findings appear in the Security tab, inline in PR diffs, and as check annotations.
 
 **Artifacts**: SARIF results are stored for the configured retention period, enabling historical analysis.
+
+**A failed scan fails the job**: a scan that ends in an error, with incomplete results or cancelled fails the job whatever `fail-on` is, and nothing is uploaded, posted or stored. See [Exit Codes](#exit-codes). That includes a pull request from a fork, which gets no secrets; to skip those, add `if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository` to the calling job.
 
 ---
 
@@ -257,8 +262,9 @@ jobs:
 | `image-tarball` | No | | Path to image tarball (image scans) |
 | `output-file` | No | | File path for results |
 | `scan-timeout` | No | `60` | Timeout in minutes |
-| `include-files` | No | | Comma-separated file paths to scan |
-| `project` | No | | Publish the scan to this Armis project, created on first use (repo scans only; see [Publish Scans to a Project](#publish-scans-to-a-project)) |
+| `include-files` | No | | Comma-separated file paths to scan. Not with `project`: a scan of only some files can't be published, so the CLI exits `1` |
+| `project` | No | | Publish the scan to this Armis project, created on first use (repo scans only; not with `include-files`; see [Publish Scans to a Project](#publish-scans-to-a-project)). Empty passes no `--project`, so the scan runs unpublished, without a warning |
+| `project-labels` | No | | Comma-separated labels for a project this run creates (needs `project`; at most 20). An existing project keeps its labels |
 | `build-from-source` | No | `false` | Build from source (testing) |
 
 \* One authentication method is required: either `client-id` + `client-secret` (recommended) or `api-token` + `tenant-id` (legacy).
@@ -333,11 +339,14 @@ id, or why Armis did not record one; the scan runs and gates either way. See
 [Publish to a Project](../README.md#publish-to-a-project).
 
 A recorded run's findings are read from AppSec, so the job's output and
-`--fail-on` match the run in the Armis UI. The project's Armis scan filters
-apply on the server: a finding they suppress (below the severity threshold, or
-by a severity, category or CWE) is left out of the output and of `--fail-on`,
-and `--show-suppressed` shows it with its filter. The repository's root
-`.armisignore` still applies on top.
+`--fail-on` match the run in the Armis UI, except on findings the verifier
+graded low or medium exploitability: as on an unpublished scan, the output and
+`--fail-on` leave them out unless `--include-non-exploitable` is passed, and
+the UI counts them as open. The project's Armis scan filters apply on the
+server: a finding they suppress (below the severity threshold, or by a
+severity, category or CWE) is left out of the output and of `--fail-on`, and
+`--show-suppressed` shows it with its filter. The `.armisignore` at the root of
+the scanned folder still applies on top.
 
 The step exits `2`, never `0`, on findings it couldn't read:
 
@@ -349,7 +358,11 @@ The step exits `2`, never `0`, on findings it couldn't read:
   recorded them within `--scan-timeout`, or could not serve them (the warning
   says which);
 - Armis kept only the 50,000 most severe of the run's findings, and a
-  `--fail-on` level is left undecided by the ones it kept.
+  `--fail-on` level is left undecided by the ones it kept;
+- Armis recorded the run as partial, because a scanner failed, and the
+  findings read pass `--fail-on`, which the failed scanner's could have failed
+  (the warning names it, and the JSON results carry `partial`). A gate the
+  findings read fail fails as usual, and `--fail-on ""` only warns.
 
 A recorded run's findings hold what the findings history keeps, which is less
 than an unpublished scan's:
@@ -375,8 +388,8 @@ than an unpublished scan's:
     ARMIS_CLIENT_SECRET: ${{ secrets.ARMIS_CLIENT_SECRET }}
 ```
 
-With the GitHub Action, set the `project` input, and optionally
-`project-labels` for a project the run creates:
+With the GitHub Action, or the reusable workflow, set the `project` input, and
+optionally `project-labels` for a project the run creates:
 
 ```yaml
 - uses: ArmisSecurity/armis-cli@v1
@@ -390,19 +403,34 @@ With the GitHub Action, set the `project` input, and optionally
 
 A pipeline never asks questions. When its run creates the project, the project
 gets `--project-label`'s labels (the Action's `project-labels`) and the scan
-filters the repository's committed `.armisignore` states: its path patterns as
-path excludes, its `category:` and `cwe:` lines as suppressions, and its
-severity lines as a minimum severity and severities to suppress. The file is
-left as it is, and without one the project uses the tenant's filters. Filters
-a project can't take (more than 200 path patterns, or one longer than 256
-characters) fail the step before anything is created or uploaded.
+filters stated in the `.armisignore` at the root of the scanned folder (the
+path given to `scan repo`): its path patterns as path excludes, its `category:`
+and `cwe:` lines as suppressions, and its severity lines as a minimum severity
+and severities to suppress. The file is left as it is.
+
+A file that states any filter sets every kind of filter on the project: a kind
+it doesn't state is set to none (no minimum severity, no path excludes, nothing
+suppressed), not to the tenant's, so none of the tenant's global filters apply
+to the project. Without the file, or with one that states no filter, the
+project uses all of the tenant's filters. An admin can change the project's
+filters later in the AppSec UI.
+
+Filters a project can't take fail the step before anything is created or
+uploaded: more than 200 path patterns, or a pattern longer than 256
+characters, with more than 32 wildcards (`*`, `?`, `[`), with a control,
+format or line-separator character, or one Armis can't apply as a gitignore
+pattern, such as one that names no path (a lone `!`, `!/`, `/` or `//`),
+ends in a backslash that escapes nothing, or has an unclosed `[` or an
+unknown `[:class:]`. A UTF-16 `.armisignore` is ignored with a warning: save
+it as UTF-8.
 
 To choose the filters once, run the first scan from a terminal:
 `armis-cli scan . --project checkout-service --report`. It asks the questions
 the AppSec UI asks, each starting from `.armisignore`. On Create, the project
 gets the answers, and `.armisignore` changes to state them too: new filters
 appended, dropped ones commented out. Commit the file. A run never changes an
-existing project: its labels and filters stay whatever the pipeline passes.
+existing project's labels or filters; when the `--project-label` values it
+passes differ from the project's labels, the CLI only warns.
 
 To publish without blocking the pipeline, use `--async`. The command returns
 once the scan is accepted and exits `0` without evaluating `--fail-on`. Pair it
@@ -418,11 +446,18 @@ Notes:
 - Credentials must carry the `admin` or `developer` role to find or create
   projects. Use client credentials from VIPR's External API Credentials screen.
 - Partial scans (`--changed`, `--include-files`) cannot be published, since
-  they would under-report the project's findings. Run them without `--project`
-  for PR gating, and publish a full scan from your default branch.
+  they would under-report the project's findings: in CI, `--project` with
+  either fails the step (exit `1`), and so do the Action's and the reusable
+  workflow's `project` and `include-files` inputs together. Run them without
+  `--project` for PR gating, and publish a full scan from your default branch.
 - An invalid project name fails the step before anything is uploaded. The
-  error names the rule it broke and shows a valid example. A missing CI
-  variable that renders as an empty value or `null` is caught the same way.
+  error names the rule it broke and shows a valid example. On the command
+  line, `--project "$VAR"` with a CI variable that renders as an empty value or
+  `null` is caught the same way. The Action's `project` input is different: an
+  empty value passes no `--project`, so the scan runs unpublished, without a
+  warning (`null` is still refused as a name).
+- On a tenant without AppSec projects, the scan is not published: the CLI
+  warns, and the step runs and gates as usual.
 - Runs on a developer machine are not published unless `--report` is passed.
   CI is detected from `CI` and provider variables. That includes
   `TF_BUILD`, so Azure Pipelines is recognized even though it does not set
@@ -521,7 +556,9 @@ jobs:
 
 **Key points:**
 
-- Set `fail-on` to empty string for monitoring without blocking
+- Set `fail-on` to empty string for monitoring without blocking. A scan that
+  ends in an error or with incomplete results still fails the job, and
+  uploads nothing
 - Disable PR comments since there's no PR context
 - Increase timeout for comprehensive scans
 - Results still uploaded to GitHub Code Scanning
@@ -798,7 +835,7 @@ pipeline {
                         --project my-service `
                         --format junit `
                         --fail-on HIGH,CRITICAL `
-                        > scan-results.xml
+                        --output scan-results.xml
                 '''
                 junit 'scan-results.xml'
             }
@@ -812,6 +849,9 @@ pipeline {
     }
 }
 ```
+
+`--output` writes the report as UTF-8. Windows PowerShell 5.1's `>` would save
+it as UTF-16, under the report's UTF-8 XML header.
 
 ---
 
@@ -872,7 +912,7 @@ steps:
         --project my-service `
         --format junit `
         --fail-on HIGH,CRITICAL `
-        > $(Build.ArtifactStagingDirectory)\scan-results.xml
+        --output $(Build.ArtifactStagingDirectory)\scan-results.xml
     displayName: 'Install Armis CLI and Run Security Scan'
     env:
       ARMIS_CLIENT_ID: $(ARMIS_CLIENT_ID)
@@ -884,6 +924,9 @@ steps:
       testResultsFiles: '**/scan-results.xml'
     condition: always()
 ```
+
+As on a Jenkins Windows agent, `--output` keeps the report UTF-8, where
+Windows PowerShell 5.1's `>` would save it as UTF-16.
 
 ---
 
@@ -1012,17 +1055,23 @@ Configure `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` as [secured repository var
 | `0` | Scan completed, no findings above threshold, or an `--async` scan was accepted |
 | `--exit-code` value (default `1`) | Scan completed, findings exceed `fail-on` threshold |
 | `1` | Error (invalid flags, authentication, network, timeout, failed scan) |
-| `2` | Scan completed, but its results or a requested BOM could not be downloaded |
-| `130` | Scan cancelled (Ctrl+C) |
+| `2` | Results incomplete: the scan completed, but its results could not be downloaded, a recorded run's findings could not all be read or the run is partial, or a requested BOM could not be downloaded |
+| `130` | Scan cancelled (Ctrl+C or SIGTERM) |
 
 With the default `--exit-code 1`, findings and errors share exit code `1`; set
 `--exit-code` to another value to tell them apart.
 
 **Distinguishing findings from errors:**
-The reusable workflow's "Check for Failures" step differentiates between:
+The reusable workflow runs the scan with `exit-code` 3, so its "Check for
+Failures" step tells a failed `fail-on` gate from a failed scan:
 
-- Scans that failed (timeout, API error) - always fails the workflow
-- Scans that found vulnerabilities - fails based on `fail-on` setting
+- A scan that ended in an error (exit `1`: authentication, a timeout, an API
+  error), with incomplete results (exit `2`) or cancelled fails the job,
+  whatever `fail-on` is. Nothing is uploaded to Code Scanning, posted to the
+  PR or stored as an artifact, so an empty or partial report can't close open
+  alerts.
+- A scan that completed has its SARIF report uploaded, posted and stored, and
+  fails the job when its findings fail `fail-on`.
 
 ---
 

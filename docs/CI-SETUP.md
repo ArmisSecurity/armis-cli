@@ -118,9 +118,9 @@ Edit `.github/workflows/cli-self-scan.yml`:
 
 ### Adding Exclusions
 
-To exclude certain paths from scans, create a `.armisignore` file in your
-repository root (gitignore-compatible syntax). Matching files are excluded
-before the upload archive is created:
+To exclude certain paths from scans, create a `.armisignore` file at the root
+of the folder you scan, the path given to `scan repo` (gitignore-compatible
+syntax). Matching files are excluded before the upload archive is created:
 
 ```text
 test/*

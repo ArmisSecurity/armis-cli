@@ -47,6 +47,11 @@ jobs:
       upload-artifact: true              # Upload SARIF as artifact (default: true)
       artifact-retention-days: 30        # Days to retain artifacts (default: 30)
 
+      # Publish each scan as a run of an Armis AppSec project, created on the
+      # first run (repo scans only; not with include-files)
+      # project: my-service
+      # project-labels: team-payments    # Labels for a project this run creates
+
       # Advanced options
       # scan-timeout: 60                 # Timeout in minutes (default: 60)
       # include-files: ''                # Comma-separated file paths for targeted scanning

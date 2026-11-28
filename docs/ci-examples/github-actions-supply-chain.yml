@@ -16,8 +16,9 @@
 # Notes:
 #   - By default `check` reports only packages that are NEW versus the base
 #     branch lockfile. On PRs this focuses the result on what the PR introduces.
-#   - Findings are MEDIUM/HIGH severity, so --fail-on medium is required to gate
-#     the build (the default --fail-on is CRITICAL, which these never reach).
+#   - Findings are MEDIUM/HIGH severity. --fail-on defaults to medium for
+#     `check`, which fails the build on both; it is set below to make the gate
+#     explicit. Use --fail-on high to fail on HIGH findings only.
 #   - Add --fail-open if you would rather pass than block when the registry is
 #     temporarily unreachable.
 
