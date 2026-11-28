@@ -38,7 +38,9 @@ const (
 // recorded of it: the "project" of the scan's JSON results, and of the
 // --async record of an accepted scan.
 type PublishedProject struct {
-	ProjectID string `json:"project_id"`
+	// ProjectID is left out when the tenant has no AppSec projects (reason
+	// disabled), so there is no project to name.
+	ProjectID string `json:"project_id,omitempty"`
 	Name      string `json:"name"`
 	Created   bool   `json:"created"`
 	// Labels are the labels a project this run created got.
@@ -74,6 +76,11 @@ type Project struct {
 	CreatedAt *string `json:"created_at"`
 	// Tags are the project's labels (the UI's Project Labels).
 	Tags []string `json:"tags"`
+	// The project's own scan filters, as the create request sets them: a nil
+	// threshold or list inherits the tenant's.
+	SeverityThreshold *string             `json:"severity_threshold"`
+	Suppressions      ProjectSuppressions `json:"suppressions"`
+	PathExcludes      []string            `json:"path_excludes"`
 }
 
 // ProjectCreateRequest is the body of POST /api/v1/appsec/projects. The API

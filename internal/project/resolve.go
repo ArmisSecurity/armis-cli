@@ -1,6 +1,7 @@
 package project
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -240,6 +241,13 @@ func Resolve(ctx context.Context, client API, tenantID, name string, opts Resolv
 				return nil, explain(getErr, tenantID, "check")
 			}
 			switch {
+			case p.Name == name && (len(labels) > 0 || filters != nil) && holdsRequest(p, labels, filters):
+				// This run's own create, whose answer was lost after it took
+				// effect (a 5xx or a timeout, retried into this 409), or
+				// another run's with the very same labels and filters: either
+				// way the project holds what this run asked for. A run that
+				// asked for none can't tell, and reads as the race below.
+				return &Resolution{Project: *p, Created: true, Setup: setup, Labels: labels, Filters: filters}, nil
 			case p.Name == name:
 				res := &Resolution{Project: *p, Setup: setup}
 				if len(labels) > 0 {
@@ -255,6 +263,36 @@ func Resolve(ctx context.Context, client API, tenantID, name string, opts Resolv
 		}
 	}
 	return nil, explain(err, tenantID, "create")
+}
+
+// holdsRequest reports whether project p holds exactly the labels and scan
+// filters a create of it asked for (nil filters: none of its own).
+func holdsRequest(p *model.Project, labels []string, filters *Filters) bool {
+	if !SameLabels(p.Tags, labels) {
+		return false
+	}
+	if filters == nil {
+		return p.SeverityThreshold == nil && p.Suppressions.Severities == nil && p.Suppressions.Categories == nil &&
+			p.Suppressions.CWEs == nil && len(p.PathExcludes) == 0
+	}
+	threshold, suppressions, paths := filters.createFields()
+	return p.SeverityThreshold != nil && strings.EqualFold(*p.SeverityThreshold, *threshold) &&
+		sameSet(p.Suppressions.Severities, suppressions.Severities) &&
+		sameSet(p.Suppressions.Categories, suppressions.Categories) &&
+		sameSet(p.Suppressions.CWEs, suppressions.CWEs) &&
+		slices.Equal(p.PathExcludes, *paths)
+}
+
+// sameSet reports whether a and b hold the same values, in any order, a nil
+// list (inherit) never matching a set one.
+func sameSet[T cmp.Ordered](a, b []T) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(slices.Compact(a), slices.Compact(b))
 }
 
 // create creates the project as a ci_cd project with labels and, unless

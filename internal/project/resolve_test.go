@@ -1014,3 +1014,72 @@ func TestResolve_AnInvalidNameTheAPIRefusesKeepsItsMessage(t *testing.T) {
 		}
 	}
 }
+
+// The create took effect but its answer was lost (a 502), and its retry got
+// the 409 of the very project it made: the project holds this run's labels
+// and filters, so this run created it, and its setup applies.
+func TestResolve_ALostCreateAnswerIsThisRunsOwnCreate(t *testing.T) {
+	stored := map[string]model.Project{}
+	f := &fakeAPI{
+		pages: map[string]model.ProjectListResponse{"": page("")},
+		createFn: func(req model.ProjectCreateRequest) (*model.Project, error) {
+			if p, ok := stored[req.Name]; ok {
+				return nil, conflict(p.ProjectID)
+			}
+			p := proj(winnerID, req.Name, model.ProjectStatusActive)
+			p.Tags, p.SeverityThreshold, p.Suppressions, p.PathExcludes = req.Tags, req.SeverityThreshold,
+				*req.Suppressions, *req.PathExcludes
+			stored[req.Name] = p
+			// The client retried a 502 that came after the create took
+			// effect: what it sees is the retry's answer.
+			return nil, conflict(p.ProjectID)
+		},
+		getFn: func(id string) (*model.Project, error) {
+			for _, p := range stored {
+				if p.ProjectID == id {
+					return &p, nil
+				}
+			}
+			return nil, &api.AppSecError{StatusCode: http.StatusNotFound}
+		},
+	}
+	setup := &Setup{Labels: []string{"pci"}, Filters: &Filters{MinSeverity: "MEDIUM", CWEs: []int{79},
+		PathExcludes: []string{"vendor/"}}}
+	res, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{
+		Configure: func(context.Context, string) (*Setup, error) { return setup, nil },
+	})
+	if err != nil || !res.Created || res.Filters != setup.Filters || strings.Join(res.Labels, ",") != "pci" ||
+		res.LabelsSkipped != "" {
+		t.Fatalf("res %+v, err %v; want this run's own create, its setup applied", res, err)
+	}
+}
+
+// A 409 for a project with other labels or filters is another run's: none of
+// this run's setup applies. A run that asked for no labels or filters can't
+// tell its own create from another's, and reads as the race.
+func TestResolve_A409ForAnotherSetupIsTheRace(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		labels []string
+		held   model.Project
+	}{
+		{"other labels", []string{"pci"}, model.Project{Tags: []string{"ops"}}},
+		{"no labels asked", nil, model.Project{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeAPI{
+				pages:    map[string]model.ProjectListResponse{"": page("")},
+				createFn: func(model.ProjectCreateRequest) (*model.Project, error) { return nil, conflict(winnerID) },
+				getFn: func(id string) (*model.Project, error) {
+					p := tt.held
+					p.ProjectID, p.Name, p.Status, p.ProjectType = id, testName, model.ProjectStatusActive, model.ProjectTypeCICD
+					return &p, nil
+				},
+			}
+			res, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{Labels: tt.labels})
+			if err != nil || res.Created || res.Project.ProjectID != winnerID {
+				t.Fatalf("res %+v, err %v; want the winner, adopted", res, err)
+			}
+		})
+	}
+}
