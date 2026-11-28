@@ -3,7 +3,10 @@ package repo
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // maxBranchLength is the longest branch name Armis files a run under.
@@ -13,24 +16,28 @@ const maxBranchLength = 255
 // most specific first: a pull or merge request's source branch before the
 // branch a build ran on. A value may be a full ref ("refs/heads/main").
 // GitHub Actions' own come first, and Jenkins' last, in ciBranch.
-var ciBranchVars = []string{
-	"CI_MERGE_REQUEST_SOURCE_BRANCH_NAME",    // GitLab, merge request pipelines
-	"CI_COMMIT_BRANCH",                       // GitLab, branch pipelines
-	"SYSTEM_PULLREQUEST_SOURCEBRANCH",        // Azure Pipelines, pull requests
-	"BUILD_SOURCEBRANCH",                     // Azure Pipelines
-	"BITBUCKET_BRANCH",                       // Bitbucket Pipelines
-	"CIRCLE_BRANCH",                          // CircleCI
-	"BUILDKITE_BRANCH",                       // Buildkite
-	"TRAVIS_PULL_REQUEST_BRANCH",             // Travis CI, pull requests
-	"TRAVIS_BRANCH",                          // Travis CI
-	"DRONE_SOURCE_BRANCH",                    // Drone, pull requests
-	"DRONE_BRANCH",                           // Drone
-	"CODEBUILD_WEBHOOK_HEAD_REF",             // AWS CodeBuild
-	"SEMAPHORE_GIT_PR_BRANCH",                // Semaphore, pull requests
-	"SEMAPHORE_GIT_BRANCH",                   // Semaphore
-	"APPVEYOR_PULL_REQUEST_HEAD_REPO_BRANCH", // AppVeyor, pull requests
-	"APPVEYOR_REPO_BRANCH",                   // AppVeyor
-	"BITRISE_GIT_BRANCH",                     // Bitrise
+//
+// tag is the variable the same CI sets on a tag's build, whose branch
+// variable then names the tag (Travis CI, Buildkite) or another branch, so
+// the build is filed under no branch.
+var ciBranchVars = []struct{ name, tag string }{
+	{"CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "CI_COMMIT_TAG"},             // GitLab, merge request pipelines
+	{"CI_COMMIT_BRANCH", "CI_COMMIT_TAG"},                                // GitLab, branch pipelines
+	{"SYSTEM_PULLREQUEST_SOURCEBRANCH", ""},                              // Azure Pipelines, pull requests
+	{"BUILD_SOURCEBRANCH", ""},                                           // Azure Pipelines (refs/tags/… is no branch)
+	{"BITBUCKET_BRANCH", "BITBUCKET_TAG"},                                // Bitbucket Pipelines
+	{"CIRCLE_BRANCH", "CIRCLE_TAG"},                                      // CircleCI
+	{"BUILDKITE_BRANCH", "BUILDKITE_TAG"},                                // Buildkite
+	{"TRAVIS_PULL_REQUEST_BRANCH", "TRAVIS_TAG"},                         // Travis CI, pull requests
+	{"TRAVIS_BRANCH", "TRAVIS_TAG"},                                      // Travis CI
+	{"DRONE_SOURCE_BRANCH", "DRONE_TAG"},                                 // Drone, pull requests
+	{"DRONE_BRANCH", "DRONE_TAG"},                                        // Drone
+	{"CODEBUILD_WEBHOOK_HEAD_REF", ""},                                   // AWS CodeBuild (refs/tags/… is no branch)
+	{"SEMAPHORE_GIT_PR_BRANCH", "SEMAPHORE_GIT_TAG_NAME"},                // Semaphore, pull requests
+	{"SEMAPHORE_GIT_BRANCH", "SEMAPHORE_GIT_TAG_NAME"},                   // Semaphore
+	{"APPVEYOR_PULL_REQUEST_HEAD_REPO_BRANCH", "APPVEYOR_REPO_TAG_NAME"}, // AppVeyor, pull requests
+	{"APPVEYOR_REPO_BRANCH", "APPVEYOR_REPO_TAG_NAME"},                   // AppVeyor
+	{"BITRISE_GIT_BRANCH", "BITRISE_GIT_TAG"},                            // Bitrise
 }
 
 // The Jenkins variables jenkinsBranch reads.
@@ -57,7 +64,13 @@ func ciBranchEnvVars() []string {
 		"GITHUB_HEAD_REF", "GITHUB_REF_TYPE", "GITHUB_REF_NAME",
 		jenkinsChangeBranch, jenkinsChangeID, jenkinsTagName, jenkinsBranchName, jenkinsGitBranch,
 	}
-	return append(vars, ciBranchVars...)
+	for _, v := range ciBranchVars {
+		vars = append(vars, v.name)
+		if v.tag != "" && !slices.Contains(vars, v.tag) {
+			vars = append(vars, v.tag)
+		}
+	}
+	return vars
 }
 
 // DetectBranch returns the branch of the tree at scanPath, which a published
@@ -88,8 +101,11 @@ func ciBranch(getenv func(string) string) string {
 			return branch
 		}
 	}
-	for _, name := range ciBranchVars {
-		if branch := branchOfRef(getenv(name)); branch != "" {
+	for _, v := range ciBranchVars {
+		if v.tag != "" && strings.TrimSpace(getenv(v.tag)) != "" {
+			continue
+		}
+		if branch := branchOfRef(getenv(v.name)); branch != "" {
 			return branch
 		}
 	}
@@ -136,7 +152,7 @@ func branchOfRef(value string) string {
 func ValidateBranch(name string) error {
 	if !validBranch(name) {
 		return fmt.Errorf("%q is not a branch name git accepts (git check-ref-format --branch): use at most %d "+
-			"printable ASCII characters, with no spaces, no ~ ^ : ? * [ \\, no \"..\" or \"@{\", and no part that "+
+			"bytes of visible characters, with no spaces, no ~ ^ : ? * [ \\, no \"..\" or \"@{\", and no part that "+
 			"starts with \".\" or \"-\" or ends with \".lock\"", name, maxBranchLength)
 	}
 	return nil
@@ -145,6 +161,21 @@ func ValidateBranch(name string) error {
 // validBranch reports whether name is a branch name `git check-ref-format
 // --branch` accepts, of at most maxBranchLength printable ASCII characters:
 // the rule the server holds a run's branch to, with nothing it might refuse.
+// branchRune reports whether a branch name may hold r, as Armis takes one:
+// printable ASCII but a space and ~ ^ : ? * [ \, or a visible non-ASCII
+// character (letters such as ü or 中). Spaces, format characters such as
+// zero-width ones, and variation selectors are refused, as is invalid UTF-8.
+func branchRune(r rune, size int) bool {
+	switch {
+	case r == utf8.RuneError && size <= 1:
+		return false
+	case r < utf8.RuneSelf:
+		return r > ' ' && r != 0x7f && !strings.ContainsRune("~^:?*[\\", r)
+	default:
+		return unicode.IsGraphic(r) && !unicode.Is(unicode.Zs, r) && !unicode.Is(unicode.Variation_Selector, r)
+	}
+}
+
 func validBranch(name string) bool {
 	if name == "" || len(name) > maxBranchLength {
 		return false
@@ -152,11 +183,12 @@ func validBranch(name string) bool {
 	if name == "@" || name == "HEAD" || strings.HasPrefix(name, "-") {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c <= ' ' || c >= 0x7f || strings.IndexByte("~^:?*[\\", c) >= 0 {
+	for i := 0; i < len(name); {
+		r, size := utf8.DecodeRuneInString(name[i:])
+		if !branchRune(r, size) {
 			return false
 		}
+		i += size
 	}
 	if strings.Contains(name, "..") || strings.Contains(name, "@{") || strings.HasSuffix(name, ".") {
 		return false
