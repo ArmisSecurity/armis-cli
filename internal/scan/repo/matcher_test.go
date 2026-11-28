@@ -255,3 +255,41 @@ func TestRecomputeSummary(t *testing.T) {
 		t.Errorf("BySeverity[LOW] = %d, want 0", summary.BySeverity[model.SeverityLow])
 	}
 }
+
+// A category: directive names the finding's category, as the Armis scan
+// filters' category directive does, not the type the CLI derives for it.
+func TestMatchFinding_CategoryIsTheFindingsCategory(t *testing.T) {
+	dependency := model.Finding{
+		Type: model.FindingTypeVulnerability, FindingCategory: "CODE_PACKAGE_VULNERABILITY", CVEs: []string{"CVE-2023-1"},
+	}
+	credential := model.Finding{Type: model.FindingTypeSecret, FindingCategory: "CODE_VULNERABILITY"}
+	leaked := model.Finding{Type: model.FindingTypeSecret, FindingCategory: "SECRET_EXPOSURE"}
+	policy := model.Finding{Type: model.FindingTypeMisconfig, FindingCategory: "POLICY_VIOLATION"}
+	legacy := model.Finding{Type: model.FindingTypeSecret, FindingCategory: "secret"}
+	for _, tt := range []struct {
+		name     string
+		finding  model.Finding
+		category string
+		want     bool
+	}{
+		{"a dependency CVE is sca", dependency, "sca", true},
+		{"a dependency CVE is not sast", dependency, "sast", false},
+		{"a code scanner's credential is sast", credential, "sast", true},
+		{"a code scanner's credential is not secrets", credential, "secrets", false},
+		{"a leaked secret is secrets", leaked, "secrets", true},
+		{"a policy violation is iac", policy, "iac", true},
+		{"a category the vocabulary doesn't name falls back to the type", legacy, "secrets", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config := NewSuppressionConfig()
+			config.Add(SuppressionDirective{Type: DirectiveCategory, Value: tt.category})
+			if got := MatchFinding(tt.finding, config).Matched; got != tt.want {
+				t.Errorf("category:%s matched %v, want %v", tt.category, got, tt.want)
+			}
+			inline := &InlineDirective{Category: tt.category}
+			if got := matchesInlineDirective(tt.finding, inline); got != tt.want {
+				t.Errorf("inline category:%s matched %v, want %v", tt.category, got, tt.want)
+			}
+		})
+	}
+}

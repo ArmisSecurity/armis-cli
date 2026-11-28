@@ -18,6 +18,31 @@ var categoryToFindingType = map[string]model.FindingType{
 	"license": model.FindingTypeLicense,
 }
 
+// categoryDirectiveOf maps each finding category that .armisignore's
+// category: vocabulary names (validCategories) to its directive value.
+var categoryDirectiveOf = func() map[string]string {
+	of := map[string]string{}
+	for directive, categories := range validCategories {
+		for _, category := range categories {
+			of[category] = directive
+		}
+	}
+	return of
+}()
+
+// categoryMatches reports whether a category: directive's value names the
+// finding's category, as the Armis scan filters' category directive does: a
+// dependency vulnerability is sca with or without a CVE, and a credential a
+// code scanner reported is sast. A finding whose category the vocabulary
+// doesn't name falls back to its type.
+func categoryMatches(finding model.Finding, value string) bool {
+	if directive, ok := categoryDirectiveOf[strings.ToUpper(finding.FindingCategory)]; ok {
+		return directive == value
+	}
+	expected, ok := categoryToFindingType[value]
+	return ok && finding.Type == expected
+}
+
 // MatchResult describes the first directive that matched a finding.
 type MatchResult struct {
 	Matched   bool
@@ -37,8 +62,7 @@ func MatchFinding(finding model.Finding, config *SuppressionConfig) MatchResult 
 	}
 
 	for _, d := range config.Categories {
-		expected, ok := categoryToFindingType[d.Value]
-		if ok && finding.Type == expected {
+		if categoryMatches(finding, d.Value) {
 			return MatchResult{Matched: true, Directive: d}
 		}
 	}
