@@ -50,6 +50,7 @@ func (c *Client) ListProjectRunFindings(ctx context.Context, tenantID, projectID
 		return nil, fmt.Errorf("page %d is outside 1..%d", page, MaxProjectRunFindingsPages)
 	}
 	params := url.Values{}
+	// armis:ignore cwe:20 reason:tenantID is the CLI's own configured tenant (ARMIS_TENANT_ID or --tenant-id), sent as on every API call; url.Values encodes it, and the API takes a JWT caller's tenant from the token and checks any other credential's access to this one, so it reaches no tenant the credentials don't allow
 	params.Set("tenant_id", tenantID)
 	params.Set("page", strconv.Itoa(page))
 	params.Set("page_size", strconv.Itoa(ProjectRunFindingsPageSize))
@@ -76,6 +77,7 @@ func (c *Client) ProjectRunCoverage(ctx context.Context, tenantID, projectID, ru
 		return nil, fmt.Errorf("invalid run id %q", runID)
 	}
 	params := url.Values{}
+	// armis:ignore cwe:20 reason:tenantID is the CLI's own configured tenant (ARMIS_TENANT_ID or --tenant-id), sent as on every API call; url.Values encodes it, and the API takes a JWT caller's tenant from the token and checks any other credential's access to this one, so it reaches no tenant the credentials don't allow
 	params.Set("tenant_id", tenantID)
 	var out model.RunCoverage
 	if err := c.doAppSec(ctx, http.MethodGet, projectsPath+"/"+projectID+"/scans/"+runID, params, nil, http.StatusOK, &out); err != nil {

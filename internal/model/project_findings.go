@@ -199,6 +199,7 @@ func (c *RunFindingClassification) UnmarshalJSON(data []byte) error {
 		OWASPCategories json.RawMessage `json:"owasp_categories"`
 		CWEs            json.RawMessage `json:"cwes"`
 	}
+	// armis:ignore cwe:253 reason:deliberately lenient, as the doc comment says: the classification only titles OWASP categories for display (CWE matching reads Identifiers.CWEs), so a shape the CLI can't decode drops those titles and never a finding, severity, suppression or --fail-on result
 	if json.Unmarshal(data, &raw) != nil {
 		return nil
 	}
