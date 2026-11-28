@@ -114,8 +114,8 @@ func (e *NameError) Broken(rule Rule) bool {
 //     caught rather than becoming a project;
 //   - not a reserved word (null, nil, none, undefined).
 //
-// The first two rules mirror the API; the last two are the CLI's own, because
-// the API accepts `.`, `--sync` and `null` as names.
+// The API enforces the same rules for a CLI project; checking them here fails
+// before any I/O.
 func ValidateName(name string) error {
 	if strings.TrimSpace(name) == "" {
 		msg := "it is empty; a project name needs 1 to 64 characters"

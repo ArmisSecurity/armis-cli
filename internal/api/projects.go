@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -55,18 +56,23 @@ type InvalidField struct {
 	Type  string
 }
 
-// RefusesField reports whether the error is a 422 that refuses field as one
-// the API doesn't declare, as a server that predates the field answers.
-func (e *AppSecError) RefusesField(field string) bool {
+// RefusedFields are the body fields a 422 refuses as ones the API doesn't
+// declare (extra_forbidden), as a server that predates them answers: each by
+// its top-level name ("suppressions" for "suppressions.cwes"), once.
+func (e *AppSecError) RefusedFields() []string {
 	if e == nil || e.StatusCode != http.StatusUnprocessableEntity {
-		return false
+		return nil
 	}
+	var fields []string
 	for _, f := range e.Invalid {
-		if f.Field == field && f.Type == "extra_forbidden" {
-			return true
+		if f.Type != "extra_forbidden" {
+			continue
+		}
+		if top, _, _ := strings.Cut(f.Field, "."); top != "" && !slices.Contains(fields, top) {
+			fields = append(fields, top)
 		}
 	}
-	return false
+	return fields
 }
 
 // Error renders the status, code and detail.
@@ -199,7 +205,7 @@ func (c *Client) doAppSec(ctx context.Context, method, path string, params url.V
 
 	var reqBody io.Reader
 	if body != nil {
-		// armis:ignore cwe:770 reason:the only body is CreateProject's request: a name ValidateName caps at 64 characters, the constant project type, and at most 20 labels of 64 characters that Resolve normalizes; the GET calls send none
+		// armis:ignore cwe:770 reason:the only body is CreateProject's request: a name ValidateName caps at 64 characters, the constant project type, at most 20 labels of 64 characters that Resolve normalizes, and scan filters Resolve validates against the API's limits (at most 200 path excludes of 256 characters, 5 severities, 5 categories, 100 CWEs); the GET calls send none
 		bodyBytes, err := json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("failed to marshal request: %w", err)

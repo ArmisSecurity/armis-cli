@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -65,40 +68,23 @@ const (
 	setupEdit   = "edit"
 )
 
-// setupQuestions are the filter questions a setup asks: those the scan's
-// .armisignore doesn't already answer. Labels are always asked.
-type setupQuestions struct {
-	Severity, Paths, Categories, CWEs bool
-}
+// The ends of the questions' titles: the filters are the project's and the
+// .armisignore's alike, the labels the project's alone.
+const (
+	inArmisignore = " (also applied in .armisignore)"
+	onProjectOnly = " (stored on the project only)"
+)
 
-// questionsFor skips what the .armisignore answers. A severity: directive
-// answers both the minimum severity and the severities to suppress, which
-// both write severity: lines.
-func questionsFor(ignore repo.IgnoreSummary) setupQuestions {
-	return setupQuestions{
-		Severity:   !ignore.Severities,
-		Paths:      !ignore.Paths,
-		Categories: !ignore.Categories,
-		CWEs:       !ignore.CWEs,
-	}
-}
+// clearAnswer is the answer that empties a question's answer, where an empty
+// line keeps it (huh's accessible mode).
+const clearAnswer = "-"
 
-// skipped names what the .armisignore answers, for the line that says so.
-func (q setupQuestions) skipped() []string {
-	var out []string
-	if !q.Severity {
-		out = append(out, "minimum severity and severity")
-	}
-	if !q.Paths {
-		out = append(out, "path excludes")
-	}
-	if !q.Categories {
-		out = append(out, "categories")
-	}
-	if !q.CWEs {
-		out = append(out, "CWEs")
-	}
-	return out
+// setupChoice is what a project setup decided: the project's labels and scan
+// filters, and how the scanned folder's .armisignore changes once the
+// project is created (nil leaves the file as it is).
+type setupChoice struct {
+	setup *project.Setup
+	edit  *repo.ArmisignoreEdit
 }
 
 // setupAnswers are the setup's answers, as the form holds them.
@@ -111,56 +97,72 @@ type setupAnswers struct {
 	Labels       string
 }
 
-// toSetup turns the answers into a Setup, with the checks the form's fields
-// run, keeping only the questions asked.
-func (a setupAnswers) toSetup(q setupQuestions) (*project.Setup, error) {
-	labels, err := project.NormalizeLabels([]string{a.Labels})
+// newSetupAnswers are the answers the form starts from: f, and labels.
+func newSetupAnswers(f project.Filters, labels []string) setupAnswers {
+	cwes := make([]string, len(f.CWEs))
+	for i, n := range f.CWEs {
+		cwes[i] = strconv.Itoa(n)
+	}
+	return setupAnswers{
+		MinSeverity:  cmp.Or(f.MinSeverity, "INFO"),
+		PathExcludes: project.JoinPathExcludes(f.PathExcludes),
+		Severities:   slices.Clone(f.Severities),
+		Categories:   slices.Clone(f.Categories),
+		CWEs:         strings.Join(cwes, ", "),
+		Labels:       strings.Join(labels, ", "),
+	}
+}
+
+// cleared is an input's answer, with clearAnswer read as none.
+func cleared(v string) string {
+	if strings.TrimSpace(v) == clearAnswer {
+		return ""
+	}
+	return v
+}
+
+// parse turns the answers into the project's filters and labels, with the
+// checks the form's fields run.
+func (a setupAnswers) parse() (project.Filters, []string, error) {
+	labels, err := project.NormalizeLabels([]string{cleared(a.Labels)})
 	if err != nil {
-		return nil, err
+		return project.Filters{}, nil, err
 	}
 	var f project.Filters
-	if q.Severity {
-		if a.MinSeverity != "" {
-			if f.MinSeverity, err = project.ParseSeverity(a.MinSeverity); err != nil {
-				return nil, err
-			}
-		}
-		for _, s := range a.Severities {
-			sev, err := project.ParseSeverity(s)
-			if err != nil {
-				return nil, err
-			}
-			f.Severities = append(f.Severities, sev)
-		}
+	if f.MinSeverity, err = project.ParseSeverity(a.MinSeverity); err != nil {
+		return project.Filters{}, nil, err
 	}
-	if q.Paths {
-		if f.PathExcludes, err = project.ParsePathExcludes(a.PathExcludes); err != nil {
-			return nil, err
-		}
+	if f.PathExcludes, err = project.ParsePathExcludes(cleared(a.PathExcludes)); err != nil {
+		return project.Filters{}, nil, err
 	}
-	if q.Categories {
-		for _, c := range a.Categories {
-			cat, err := project.ParseCategory(c)
-			if err != nil {
-				return nil, err
-			}
-			f.Categories = append(f.Categories, cat)
+	for _, s := range a.Severities {
+		sev, err := project.ParseSeverity(s)
+		if err != nil {
+			return project.Filters{}, nil, err
 		}
+		f.Severities = append(f.Severities, sev)
 	}
-	if q.CWEs {
-		if f.CWEs, err = project.ParseCWEs(a.CWEs); err != nil {
-			return nil, err
+	for _, c := range a.Categories {
+		cat, err := project.ParseCategory(c)
+		if err != nil {
+			return project.Filters{}, nil, err
 		}
+		f.Categories = append(f.Categories, cat)
 	}
-	return &project.Setup{Labels: labels, Filters: f}, nil
+	if f.CWEs, err = project.ParseCWEs(cleared(a.CWEs)); err != nil {
+		return project.Filters{}, nil, err
+	}
+	return f, labels, nil
 }
 
 // askProjectSetup runs the first-time setup of the project name, which the
 // lookup didn't find: Set up now (the AppSec UI's CLI wizard's Scan Filters,
-// those the .armisignore doesn't answer, then labels), Use defaults, or
-// Cancel. It renders on stderr (setupOut); stdout keeps the scan's results.
-// Ctrl-C and a cancelled ctx (SIGINT, SIGTERM) cancel the setup.
-func askProjectSetup(ctx context.Context, name string, ignore repo.IgnoreSummary, flagLabels []string) (*project.Setup, error) {
+// then labels, each starting from the scanned folder's .armisignore), Use
+// defaults, or Cancel. It renders on stderr (setupOut); stdout keeps the
+// scan's results. Ctrl-C and a cancelled ctx (SIGINT, SIGTERM) cancel the
+// setup. now dates the lines it writes.
+func askProjectSetup(ctx context.Context, name string, ignore repo.IgnoreSummary, flagLabels []string,
+	now time.Time) (*setupChoice, error) {
 	theme := cmdutil.GetInstallTheme()
 	accessible := !cli.ColorsEnabled()
 	run := func(groups ...*huh.Group) error {
@@ -175,39 +177,32 @@ func askProjectSetup(ctx context.Context, name string, ignore repo.IgnoreSummary
 		return nil
 	}
 
-	choice := setupNow
-	if err := run(huh.NewGroup(huh.NewSelect[string]().
-		Title(fmt.Sprintf("Project %q doesn't exist in this tenant yet. Set it up now?", name)).
-		Options(
-			huh.NewOption("Set up now", setupNow),
-			huh.NewOption("Use defaults", setupDefaults),
-			huh.NewOption("Cancel", setupCancel),
-		).
-		Value(&choice))); err != nil {
-		return nil, err
-	}
-	switch choice {
-	case setupDefaults:
-		return &project.Setup{Labels: flagLabels}, nil
-	case setupCancel:
-		return nil, project.ErrSetupCancelled
+	defaults, err := askSetupOrDefaults(run, name, ignore, flagLabels)
+	if defaults != nil || err != nil {
+		return defaults, err
 	}
 
-	q := questionsFor(ignore)
-	if skipped := q.skipped(); len(skipped) > 0 {
-		_, _ = fmt.Fprintf(setupOut, "Using .armisignore for: %s\n\n", strings.Join(skipped, ", "))
+	start, fromFile := fileFilters(ignore)
+	if fromFile {
+		_, _ = fmt.Fprintf(setupOut, "The answers start from %s.\n\n", filepath.Join(ignore.Root, ".armisignore"))
+	} else {
+		start = project.Filters{MinSeverity: project.DefaultMinSeverity}
 	}
-	answers := setupAnswers{MinSeverity: project.DefaultMinSeverity, Labels: strings.Join(flagLabels, ", ")}
+	answers := newSetupAnswers(start, flagLabels)
+	date := now.Format(time.DateOnly)
 	for {
-		if err := run(setupGroups(&answers, q)...); err != nil {
+		if err := run(setupGroups(&answers, accessible)...); err != nil {
 			return nil, err
 		}
-		setup, err := answers.toSetup(q)
+		filters, labels, err := answers.parse()
 		if err != nil {
 			// The fields' validators already ran; this would be a bug.
 			return nil, fmt.Errorf("project setup: %w", err)
 		}
-		printSetupSummary(setupOut, name, setup, ignore, time.Now())
+		plan := planArmisignore(ignore, filters, name, date)
+		filters.PathExcludes = plan.pathExcludes
+		setup := &project.Setup{Labels: labels, Filters: &filters}
+		printSetupSummary(setupOut, name, setup, ignore, plan.edit)
 
 		next := setupCreate
 		if err := run(huh.NewGroup(huh.NewSelect[string]().
@@ -222,10 +217,42 @@ func askProjectSetup(ctx context.Context, name string, ignore repo.IgnoreSummary
 		}
 		switch next {
 		case setupCreate:
-			return setup, nil
+			return &setupChoice{setup: setup, edit: &plan.edit}, nil
 		case setupCancel:
 			return nil, project.ErrSetupCancelled
 		}
+	}
+}
+
+// askSetupOrDefaults asks "Set it up now?". Use defaults returns the default
+// setup; Set up now returns none, for the questions to follow. A
+// .armisignore whose filters the project can't take as they are leaves only
+// Set up now and Cancel to choose from.
+func askSetupOrDefaults(run func(...*huh.Group) error, name string, ignore repo.IgnoreSummary,
+	flagLabels []string) (*setupChoice, error) {
+	for {
+		choice := setupNow
+		if err := run(huh.NewGroup(huh.NewSelect[string]().
+			Title(fmt.Sprintf("Project %q doesn't exist in this tenant yet. Set it up now?", name)).
+			Options(
+				huh.NewOption("Set up now", setupNow),
+				huh.NewOption("Use defaults", setupDefaults),
+				huh.NewOption("Cancel", setupCancel),
+			).
+			Value(&choice))); err != nil {
+			return nil, err
+		}
+		switch choice {
+		case setupNow:
+			return nil, nil
+		case setupCancel:
+			return nil, project.ErrSetupCancelled
+		}
+		setup, err := defaultSetup(ignore, flagLabels)
+		if err == nil {
+			return &setupChoice{setup: setup}, nil
+		}
+		_, _ = fmt.Fprintf(setupOut, "%v. Set up now lets you choose what to keep.\n\n", err)
 	}
 }
 
@@ -258,95 +285,133 @@ func runForm(ctx context.Context, form *huh.Form, accessible bool) error {
 	}
 }
 
-// setupGroups are the setup's questions, one per page, with the UI's copy.
-func setupGroups(a *setupAnswers, q setupQuestions) []*huh.Group {
-	var groups []*huh.Group
-	if q.Severity {
+// setupGroups are the setup's questions, one per page, with the UI's copy,
+// each starting from its answer in a.
+func setupGroups(a *setupAnswers, accessible bool) []*huh.Group {
+	// Each field gets options of its own: a multi-select marks its own as
+	// selected.
+	severities := func() []huh.Option[string] {
 		options := make([]huh.Option[string], 0, len(project.Severities))
 		for _, s := range project.Severities {
 			options = append(options, huh.NewOption(titleCase(s), s))
 		}
-		groups = append(groups,
-			huh.NewGroup(huh.NewSelect[string]().
-				Title("Minimum severity").
-				Description("Findings below it are still scanned, but hidden from reports and --fail-on.").
-				Options(options...).
-				Value(&a.MinSeverity)),
-		)
+		return options
 	}
-	if q.Paths {
-		groups = append(groups, huh.NewGroup(huh.NewInput().
-			Title("Path excludes (optional)").
-			Description("Gitignore syntax, comma-separated; prefix with ! to re-include a path. These files never reach the scan.").
+	categories := make([]huh.Option[string], 0, len(project.Categories))
+	for _, c := range project.Categories {
+		categories = append(categories, huh.NewOption(categoryNames[c], c))
+	}
+
+	minimum := huh.NewSelect[string]().
+		Title("Minimum severity" + inArmisignore).
+		Description("Findings below it are still scanned, but hidden from reports and --fail-on. Info hides none.").
+		Options(severities()...).
+		Value(&a.MinSeverity)
+	minimumGroup := huh.NewGroup(minimum)
+	if accessible {
+		// An accessible select doesn't show the answer Enter keeps.
+		note := huh.NewNote().Description(fmt.Sprintf("Now: %s (Enter keeps it)", titleCase(a.MinSeverity)))
+		minimumGroup = huh.NewGroup(note, minimum)
+	}
+
+	return []*huh.Group{
+		minimumGroup,
+		inputGroup(accessible, huh.NewInput().
+			Title("Path excludes"+inArmisignore).
+			Description(`Gitignore syntax, comma-separated (\, for a comma in a pattern); prefix with ! to re-include a path. `+
+				"These files never reach the scan.").
 			Placeholder("node_modules/, *.generated.go").
 			Value(&a.PathExcludes).
-			Validate(func(v string) error { _, err := project.ParsePathExcludes(v); return err })))
-	}
-	if q.Severity {
-		options := make([]huh.Option[string], 0, len(project.Severities))
-		for _, s := range project.Severities {
-			options = append(options, huh.NewOption(titleCase(s), s))
-		}
-		groups = append(groups, huh.NewGroup(huh.NewMultiSelect[string]().
-			Title("Suppress by severity (optional)").
+			Validate(answerValidator(a.PathExcludes, accessible, func(v string) error {
+				_, err := project.ParsePathExcludes(v)
+				return err
+			}))),
+		huh.NewGroup(huh.NewMultiSelect[string]().
+			Title("Suppress by severity" + inArmisignore).
 			Description("Findings with these severities are still scanned, but hidden from reports and --fail-on.").
-			Options(options...).
+			Options(severities()...).
 			Filterable(false).
-			Value(&a.Severities)))
-	}
-	if q.Categories {
-		labels := map[string]string{"sast": "SAST", "secrets": "Secrets", "iac": "IaC", "sca": "SCA", "license": "License"}
-		options := make([]huh.Option[string], 0, len(project.Categories))
-		for _, c := range project.Categories {
-			options = append(options, huh.NewOption(labels[c], c))
-		}
-		groups = append(groups, huh.NewGroup(huh.NewMultiSelect[string]().
-			Title("Suppress by scanner category (optional)").
+			Value(&a.Severities)),
+		huh.NewGroup(huh.NewMultiSelect[string]().
+			Title("Suppress by scanner category" + inArmisignore).
 			Description("Findings from these scanners are still scanned, but hidden from reports and --fail-on.").
-			Options(options...).
+			Options(categories...).
 			Filterable(false).
-			Value(&a.Categories)))
-	}
-	if q.CWEs {
-		groups = append(groups, huh.NewGroup(huh.NewInput().
-			Title("Suppress by CWE ID (optional)").
+			Value(&a.Categories)),
+		inputGroup(accessible, huh.NewInput().
+			Title("Suppress by CWE ID"+inArmisignore).
 			Description("Comma-separated, such as 79, CWE-1333. Still scanned, just hidden from reports and --fail-on.").
 			Placeholder("79, CWE-1333").
 			Value(&a.CWEs).
-			Validate(func(v string) error { _, err := project.ParseCWEs(v); return err })))
+			Validate(answerValidator(a.CWEs, accessible, func(v string) error {
+				_, err := project.ParseCWEs(v)
+				return err
+			}))),
+		inputGroup(accessible, huh.NewInput().
+			Title("Project labels"+onProjectOnly).
+			Description(fmt.Sprintf("Comma-separated; at most %d, of letters, digits and @ # . _ : / + -.", project.MaxLabels)).
+			Placeholder("team-payments, pci").
+			Value(&a.Labels).
+			Validate(answerValidator(a.Labels, accessible, func(v string) error {
+				_, err := project.NormalizeLabels([]string{v})
+				return err
+			}))),
 	}
-	groups = append(groups, huh.NewGroup(huh.NewInput().
-		Title("Project labels (optional)").
-		Description(fmt.Sprintf("Comma-separated, stored on the project; at most %d.", project.MaxLabels)).
-		Placeholder("team-payments, pci").
-		Value(&a.Labels).
-		Validate(func(v string) error { _, err := project.NormalizeLabels([]string{v}); return err })))
-	return groups
 }
 
-// printSetupSummary shows what Create will do: the project's labels, and the
-// lines it adds to the .armisignore.
-func printSetupSummary(w io.Writer, name string, setup *project.Setup, ignore repo.IgnoreSummary, now time.Time) {
-	labels := "(none)"
-	if len(setup.Labels) > 0 {
-		labels = strings.Join(setup.Labels, ", ")
+// inputGroup is a page with input. In accessible mode the input's answer
+// isn't shown, and an empty line keeps it, so a note before the input says
+// what it is and how to empty it.
+func inputGroup(accessible bool, input *huh.Input) *huh.Group {
+	current, _ := input.GetValue().(string)
+	if !accessible || strings.TrimSpace(current) == "" {
+		return huh.NewGroup(input)
 	}
-	_, _ = fmt.Fprintf(w, "\n  %s, a CLI / CI-CD project\n    Labels   %s\n\n", name, labels)
+	note := huh.NewNote().Description(fmt.Sprintf("Now: %s (Enter keeps it; %s empties it)", current, clearAnswer))
+	return huh.NewGroup(note, input)
+}
 
-	lines := setup.Filters.Lines(name, now.Format(time.DateOnly))
+// answerValidator checks an input's answer with check, clearAnswer read as
+// none. In accessible mode an empty line keeps the current answer, so that
+// is what it checks.
+func answerValidator(current string, accessible bool, check func(string) error) func(string) error {
+	return func(v string) error {
+		if accessible && strings.TrimSpace(v) == "" {
+			v = current
+		}
+		return check(cleared(v))
+	}
+}
+
+// printSetupSummary shows what Create does: the settings the project is
+// created with, and the exact changes to the scanned folder's .armisignore,
+// which then states the same filters.
+func printSetupSummary(w io.Writer, name string, setup *project.Setup, ignore repo.IgnoreSummary, edit repo.ArmisignoreEdit) {
+	_, _ = fmt.Fprintf(w, "\n  %s, a CLI / CI-CD project\n\n  Sent to Armis with the project:\n", name)
+	var settings [][2]string
+	if setup.Filters != nil {
+		settings = filterSettings(*setup.Filters, nil)
+	}
+	settings = append(settings, [2]string{"Labels", joinOrNone(setup.Labels, ", ")})
+	for _, s := range settings {
+		_, _ = fmt.Fprintf(w, "    %-17s %s\n", s[0], s[1])
+	}
+	_, _ = fmt.Fprintln(w)
+
 	path := filepath.Join(ignore.Root, ".armisignore")
 	switch {
-	case len(lines) == 0:
-		_, _ = fmt.Fprintf(w, "  No filters to add to %s.\n\n", path)
+	case edit.Empty() && ignore.RootFile:
+		_, _ = fmt.Fprintf(w, "  No changes to %s: it states these filters already.\n\n", path)
+		return
+	case edit.Empty():
+		_, _ = fmt.Fprintf(w, "  No %s is written: these filters need no lines.\n\n", path)
 		return
 	case ignore.RootFile:
-		_, _ = fmt.Fprintf(w, "  Adds to %s (appended; your lines are kept):\n", path)
+		_, _ = fmt.Fprintf(w, "  Changes to %s (your other lines are kept):\n", path)
 	default:
 		_, _ = fmt.Fprintf(w, "  Creates %s:\n", path)
 	}
-	for _, line := range lines {
-		_, _ = fmt.Fprintf(w, "    %s\n", line)
-	}
+	printArmisignoreChanges(w, ignore, edit, "    ")
 	_, _ = fmt.Fprintln(w)
 }
 
@@ -358,33 +423,52 @@ func titleCase(s string) string {
 	return s[:1] + strings.ToLower(s[1:])
 }
 
-// writeSetupFilters writes a first-time setup's filters to the scanned
-// folder's .armisignore and says so. It reports whether it wrote them, so the
-// scan reloads its ignore rules. A write that fails leaves the scan as it
-// was, with a warning that holds the lines to add by hand.
-func writeSetupFilters(res *project.Resolution, ignore repo.IgnoreSummary, now time.Time) bool {
-	if res == nil || res.Setup == nil {
-		return false
-	}
-	lines := res.Setup.Filters.Lines(res.Project.Name, now.Format(time.DateOnly))
-	if len(lines) == 0 {
+// writeSetupEdit makes a setup's change to the scanned folder's .armisignore,
+// once the project is created with the same filters, and says so. It reports
+// whether it changed the file, so the scan reloads its ignore rules. Another
+// run that created the project first, with its own filters, leaves the file
+// as it is. A write that fails leaves the scan as it was, with a warning
+// that holds the changes to make by hand.
+func writeSetupEdit(res *project.Resolution, ignore repo.IgnoreSummary, edit *repo.ArmisignoreEdit) bool {
+	if res == nil || edit == nil || edit.Empty() {
 		return false
 	}
 	path := filepath.Join(ignore.Root, ".armisignore")
-	created, err := repo.WriteArmisignoreBlock(ignore.Root, lines)
-	if err != nil {
-		cli.PrintWarning(fmt.Sprintf("could not write %s (%v): this scan doesn't apply the setup's filters. "+
-			"Add these lines to it:\n%s", path, err, strings.Join(lines, "\n")))
+	if !res.Created {
+		cli.PrintWarning(fmt.Sprintf("another run created project %q first, with scan filters of its own: "+
+			"this setup's filters were not applied, and %s was left as it was", res.Project.Name, path))
 		return false
 	}
-	verb := "Added"
-	if created {
-		verb = "Wrote"
+	created, err := repo.WriteArmisignoreEdit(ignore, *edit)
+	if err != nil {
+		var changes strings.Builder
+		printArmisignoreChanges(&changes, ignore, *edit, "")
+		cli.PrintWarning(fmt.Sprintf("could not change %s (%v): the project has the setup's filters, but this scan "+
+			"doesn't apply them. Make these changes to it:\n%s", path, err, strings.TrimSuffix(changes.String(), "\n")))
+		return false
+	}
+	var did string
+	switch {
+	case created:
+		did = fmt.Sprintf("Wrote %s to %s", lineCount(len(edit.Append)), path)
+	case len(edit.Replace) == 0:
+		did = fmt.Sprintf("Added %s to %s", lineCount(len(edit.Append)), path)
+	case len(edit.Append) == 0:
+		did = fmt.Sprintf("Commented out %s of %s", lineCount(len(edit.Replace)), path)
+	default:
+		did = fmt.Sprintf("Added %s to %s, and commented out %d", lineCount(len(edit.Append)), path, len(edit.Replace))
 	}
 	styles := output.GetStyles()
-	fmt.Fprintf(os.Stderr, "%s\n", styles.MutedText.Render(fmt.Sprintf(
-		"%s %d lines to %s (commit it, so CI scans apply the same filters)", verb, len(lines), path)))
+	fmt.Fprintf(os.Stderr, "%s\n", styles.MutedText.Render(did+" (commit it, so CI scans apply the same filters)"))
 	return true
+}
+
+// lineCount is "1 line" or "n lines".
+func lineCount(n int) string {
+	if n == 1 {
+		return "1 line"
+	}
+	return fmt.Sprintf("%d lines", n)
 }
 
 // labelsSkippedWarning explains why the labels asked for were not applied,
@@ -407,4 +491,30 @@ func labelsSkippedWarning(res *project.Resolution) string {
 	default:
 		return ""
 	}
+}
+
+// filterFieldNames are the scan filter fields of a create, as the user knows
+// them.
+var filterFieldNames = map[string]string{
+	project.FieldSeverityThreshold: "minimum severity",
+	project.FieldSuppressions:      "suppressions",
+	project.FieldPathExcludes:      "path excludes",
+}
+
+// filtersSkippedWarning explains which scan filters a server took none of on
+// create, or returns "".
+func filtersSkippedWarning(res *project.Resolution) string {
+	if len(res.FiltersSkipped) == 0 {
+		return ""
+	}
+	names := make([]string, len(res.FiltersSkipped))
+	for i, f := range res.FiltersSkipped {
+		names[i] = cmp.Or(filterFieldNames[f], f)
+	}
+	list := strings.Join(names, ", ")
+	if n := len(names); n > 1 {
+		list = strings.Join(names[:n-1], ", ") + " and " + names[n-1]
+	}
+	return fmt.Sprintf("this Armis server takes no %s on a new project: %q was created without them, "+
+		"and .armisignore still applies its own to the CLI's scans", list, res.Project.Name)
 }

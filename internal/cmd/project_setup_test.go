@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -20,85 +21,217 @@ import (
 	"github.com/ArmisSecurity/armis-cli/internal/testutil"
 )
 
-func TestQuestionsFor_SkipsWhatTheArmisignoreAnswers(t *testing.T) {
-	all := questionsFor(repo.IgnoreSummary{})
-	if all != (setupQuestions{Severity: true, Paths: true, Categories: true, CWEs: true}) || len(all.skipped()) != 0 {
-		t.Errorf("no .armisignore: %+v, skipped %q", all, all.skipped())
-	}
-	some := questionsFor(repo.IgnoreSummary{RootFile: true, Severities: true, Paths: true})
-	if some.Severity || some.Paths || !some.Categories || !some.CWEs {
-		t.Errorf("severity and path lines: %+v", some)
-	}
-	if got := strings.Join(some.skipped(), ", "); got != "minimum severity and severity, path excludes" {
-		t.Errorf("skipped = %q", got)
-	}
-}
-
-func TestSetupAnswers_ToSetup(t *testing.T) {
-	a := setupAnswers{
-		MinSeverity:  "medium",
-		PathExcludes: "node_modules/, dist/",
-		Severities:   []string{"critical"},
-		Categories:   []string{"license"},
-		CWEs:         "CWE-89, 79",
-		Labels:       "Team-A, pci",
-	}
-	got, err := a.toSetup(setupQuestions{Severity: true, Paths: true, Categories: true, CWEs: true})
-	if err != nil {
-		t.Fatalf("toSetup: %v", err)
-	}
-	want := project.Filters{
-		MinSeverity: "MEDIUM", PathExcludes: []string{"node_modules/", "dist/"},
-		Severities: []string{"CRITICAL"}, Categories: []string{"license"}, CWEs: []int{79, 89},
-	}
-	if !slices.Equal(got.Labels, []string{"team-a", "pci"}) || got.Filters.MinSeverity != want.MinSeverity ||
-		!slices.Equal(got.Filters.PathExcludes, want.PathExcludes) || !slices.Equal(got.Filters.Severities, want.Severities) ||
-		!slices.Equal(got.Filters.Categories, want.Categories) || !slices.Equal(got.Filters.CWEs, want.CWEs) {
-		t.Errorf("toSetup = %+v", got)
-	}
-
-	// The questions the .armisignore answered keep nothing, whatever the form held.
-	got, err = a.toSetup(setupQuestions{Categories: true})
-	if err != nil {
-		t.Fatalf("only categories asked: %v", err)
-	}
-	if got.Filters.MinSeverity != "" || got.Filters.PathExcludes != nil || got.Filters.CWEs != nil || len(got.Filters.Categories) != 1 {
-		t.Errorf("only categories asked: %+v", got.Filters)
-	}
-
-	if _, err := (setupAnswers{CWEs: "nope"}).toSetup(setupQuestions{CWEs: true}); err == nil {
-		t.Error("an invalid CWE should fail")
-	}
-}
+// setupDay is the day the form tests run on: the date in the lines they plan.
+var setupDay = time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
 
 // repoArmisignore is the .armisignore of the tests' made-up folder /repo as
 // the summary names it, with this OS's path separator.
 var repoArmisignore = filepath.Join("/repo", ".armisignore")
 
+// rootFile is the summary of a root .armisignore of /repo holding entries,
+// as the scanner reads one.
+func rootFile(entries ...repo.IgnoreEntry) repo.IgnoreSummary {
+	return repo.IgnoreSummary{Root: "/repo", RootFile: true, Entries: entries}
+}
+
+// pathEntry and directive are lines of a root .armisignore, by their index.
+func pathEntry(i int, pattern string) repo.IgnoreEntry {
+	return repo.IgnoreEntry{Index: i, Value: pattern, Line: pattern}
+}
+
+func directive(i int, kind repo.DirectiveType, value, line string) repo.IgnoreEntry {
+	return repo.IgnoreEntry{Index: i, Type: kind, Value: value, Line: line}
+}
+
+// someArmisignore holds a filter of each kind, and a rule, which is no
+// project setting.
+var someArmisignore = rootFile(
+	pathEntry(0, "vendor/"),
+	directive(1, repo.DirectiveSeverity, "LOW", "severity:LOW"),
+	directive(2, repo.DirectiveSeverity, "INFO", "severity:INFO"),
+	directive(3, repo.DirectiveCategory, "license", "category:license"),
+	directive(4, repo.DirectiveCWE, "79", "cwe:CWE-79 -- tracked in JIRA-1"),
+	directive(5, repo.DirectiveRule, "G304", "rule:G304"),
+)
+
+// removed is line as a setup on setupDay comments it out.
+func removed(line string) string {
+	return project.CommentedOut(line, testProjectName, setupDay.Format(time.DateOnly))
+}
+
+func TestFileFilters_AreWhatTheArmisignoreStates(t *testing.T) {
+	if _, ok := fileFilters(repo.IgnoreSummary{Root: "/repo"}); ok {
+		t.Error("no file states filters")
+	}
+	if _, ok := fileFilters(rootFile(directive(0, repo.DirectiveRule, "G304", "rule:G304"),
+		directive(1, repo.DirectiveCWE, "0", "cwe:0"))); ok {
+		t.Error("a rule, and a CWE no finding has, are no project settings")
+	}
+
+	got, ok := fileFilters(someArmisignore)
+	want := project.Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"vendor/"},
+		Categories: []string{"license"}, CWEs: []int{79}}
+	if !ok || got.MinSeverity != want.MinSeverity || !slices.Equal(got.PathExcludes, want.PathExcludes) ||
+		got.Severities != nil || !slices.Equal(got.Categories, want.Categories) || !slices.Equal(got.CWEs, want.CWEs) {
+		t.Errorf("fileFilters = %+v, %v", got, ok)
+	}
+
+	// Severity lines that aren't "everything below" a minimum are severities
+	// to suppress; a path pattern counts where it last applies.
+	got, _ = fileFilters(rootFile(
+		pathEntry(0, "a/"), pathEntry(1, "!a/keep"), pathEntry(2, "a/"),
+		directive(3, repo.DirectiveSeverity, "CRITICAL", "severity:CRITICAL"),
+		directive(4, repo.DirectiveCategory, "sca", "category:sca"), directive(5, repo.DirectiveCategory, "sast", "category:SAST"),
+		directive(6, repo.DirectiveCWE, "89", "cwe:89"), directive(7, repo.DirectiveCWE, "79", "cwe:79"),
+		directive(8, repo.DirectiveCWE, "89", "cwe:CWE-89"),
+	))
+	if got.MinSeverity != "INFO" || !slices.Equal(got.Severities, []string{"CRITICAL"}) ||
+		!slices.Equal(got.PathExcludes, []string{"!a/keep", "a/"}) ||
+		!slices.Equal(got.Categories, []string{"sast", "sca"}) || !slices.Equal(got.CWEs, []int{79, 89}) {
+		t.Errorf("fileFilters = %+v", got)
+	}
+}
+
+func TestPlanArmisignore(t *testing.T) {
+	date := setupDay.Format(time.DateOnly)
+
+	t.Run("no file: everything is added", func(t *testing.T) {
+		f := project.Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"dist/"}, CWEs: []int{79}}
+		plan := planArmisignore(repo.IgnoreSummary{Root: "/repo"}, f, testProjectName, date)
+		want := project.Block{PathExcludes: []string{"dist/"}, Severities: []string{"LOW", "INFO"},
+			MinSeverity: "MEDIUM", CWEs: []int{79}}.Lines(testProjectName, date)
+		if plan.edit.Replace != nil || !slices.Equal(plan.edit.Append, want) || !slices.Equal(plan.pathExcludes, []string{"dist/"}) {
+			t.Errorf("plan = %+v", plan)
+		}
+	})
+
+	t.Run("the file's own answers change nothing", func(t *testing.T) {
+		f, _ := fileFilters(someArmisignore)
+		if plan := planArmisignore(someArmisignore, f, testProjectName, date); !plan.edit.Empty() {
+			t.Errorf("plan = %+v", plan.edit)
+		}
+	})
+
+	t.Run("what the answers drop is commented out, what they add is appended", func(t *testing.T) {
+		// Minimum Low (keeps severity:INFO), excludes tests/ instead of
+		// vendor/, no category, CWE 89 instead of 79.
+		f := project.Filters{MinSeverity: "LOW", PathExcludes: []string{"tests/"}, CWEs: []int{89}}
+		plan := planArmisignore(someArmisignore, f, testProjectName, date)
+		wantReplace := map[int]string{
+			0: removed("vendor/"),
+			1: removed("severity:LOW"),
+			3: removed("category:license"),
+			4: removed("cwe:CWE-79 -- tracked in JIRA-1"),
+		}
+		if len(plan.edit.Replace) != len(wantReplace) {
+			t.Errorf("replace = %v", plan.edit.Replace)
+		}
+		for i, text := range wantReplace {
+			if plan.edit.Replace[i] != text {
+				t.Errorf("line %d: %q, want %q", i+1, plan.edit.Replace[i], text)
+			}
+		}
+		wantAppend := project.Block{PathExcludes: []string{"tests/"}, MinSeverity: "LOW", CWEs: []int{89}}.Lines(testProjectName, date)
+		if !slices.Equal(plan.edit.Append, wantAppend) {
+			t.Errorf("append = %q", plan.edit.Append)
+		}
+		if !slices.Equal(plan.pathExcludes, []string{"tests/"}) {
+			t.Errorf("path excludes = %q", plan.pathExcludes)
+		}
+	})
+
+	t.Run("the project's path excludes follow the file's order", func(t *testing.T) {
+		ignore := rootFile(pathEntry(0, "b/"), pathEntry(1, "!b/keep"), pathEntry(2, "old/"))
+		f := project.Filters{PathExcludes: []string{"new/", "!b/keep", "b/"}}
+		plan := planArmisignore(ignore, f, testProjectName, date)
+		if !slices.Equal(plan.pathExcludes, []string{"b/", "!b/keep", "new/"}) || plan.edit.Replace[2] != removed("old/") {
+			t.Errorf("plan = %+v", plan)
+		}
+	})
+}
+
+func TestDefaultSetup(t *testing.T) {
+	setup, err := defaultSetup(repo.IgnoreSummary{Root: "/repo"}, []string{"pci"})
+	if err != nil || setup.Filters != nil || !slices.Equal(setup.Labels, []string{"pci"}) {
+		t.Errorf("no file: %+v, %v", setup, err)
+	}
+	setup, err = defaultSetup(someArmisignore, nil)
+	if err != nil || setup.Filters == nil || setup.Filters.MinSeverity != "MEDIUM" || !slices.Equal(setup.Filters.CWEs, []int{79}) {
+		t.Errorf("a file: %+v, %v", setup, err)
+	}
+
+	// What the project can't take fails, rather than leave it and the file apart.
+	var many []repo.IgnoreEntry
+	for i := 0; i <= project.MaxPathExcludes; i++ {
+		many = append(many, pathEntry(i, fmt.Sprintf("dir%d/", i)))
+	}
+	_, err = defaultSetup(rootFile(many...), nil)
+	var filtersErr *armisignoreFiltersError
+	if !errors.As(err, &filtersErr) || !strings.Contains(err.Error(),
+		"the filters of "+repoArmisignore+" can't go to a new project as they are: 201 path excludes: a project takes at most 200") {
+		t.Errorf("201 path patterns: err = %v", err)
+	}
+}
+
 func TestPrintSetupSummary(t *testing.T) {
-	now := time.Date(2026, 11, 26, 9, 0, 0, 0, time.UTC)
-	setup := &project.Setup{Labels: []string{"pci"}, Filters: project.Filters{PathExcludes: []string{"dist/"}}}
+	date := setupDay.Format(time.DateOnly)
+	f := project.Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"dist/"}, Severities: []string{"CRITICAL"},
+		Categories: []string{"license", "iac"}, CWEs: []int{79, 89}}
+	setup := &project.Setup{Labels: []string{"pci"}, Filters: &f}
 
 	var buf bytes.Buffer
-	printSetupSummary(&buf, "payments-api", setup, repo.IgnoreSummary{Root: "/repo"}, now)
+	ignore := repo.IgnoreSummary{Root: "/repo"}
+	printSetupSummary(&buf, testProjectName, setup, ignore, planArmisignore(ignore, f, testProjectName, date).edit)
 	out := buf.String()
-	for _, want := range []string{"payments-api, a CLI / CI-CD project", "Labels   pci", "Creates " + repoArmisignore + ":",
-		"# armis-cli project setup: payments-api, 2026-11-26", "dist/"} {
+	for _, want := range []string{
+		"checkout-service, a CLI / CI-CD project",
+		"Sent to Armis with the project:",
+		"Minimum severity  Medium (hides Low, Info)",
+		"Suppressed        severities Critical; categories License, IaC; CWEs 79, 89",
+		"Path excludes     dist/",
+		"Labels            pci",
+		"Creates " + repoArmisignore + ":",
+		"+ # armis-cli project setup: checkout-service, 2026-11-28",
+		"+ dist/",
+		"+ severity:CRITICAL",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("summary missing %q:\n%s", want, out)
 		}
 	}
 
+	// Changes to an existing file: each line commented out, then what is appended.
 	buf.Reset()
-	printSetupSummary(&buf, "p", setup, repo.IgnoreSummary{Root: "/repo", RootFile: true}, now)
-	if !strings.Contains(buf.String(), "Adds to "+repoArmisignore+" (appended; your lines are kept):") {
-		t.Errorf("an existing file: %s", buf.String())
+	f = project.Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"vendor/", "tests/"}, Categories: []string{"license"}}
+	printSetupSummary(&buf, testProjectName, &project.Setup{Filters: &f}, someArmisignore,
+		planArmisignore(someArmisignore, f, testProjectName, date).edit)
+	out = buf.String()
+	for _, want := range []string{
+		"Changes to " + repoArmisignore + " (your other lines are kept):",
+		"line 5:\n      - cwe:CWE-79 -- tracked in JIRA-1\n      + " + removed("cwe:CWE-79 -- tracked in JIRA-1"),
+		"appended:\n      + # armis-cli project setup: checkout-service, 2026-11-28",
+		"+ tests/",
+		"Suppressed        categories License",
+		"Labels            none",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("summary missing %q:\n%s", want, out)
+		}
 	}
 
+	// No change at all, with or without a file.
 	buf.Reset()
-	printSetupSummary(&buf, "p", &project.Setup{}, repo.IgnoreSummary{Root: "/repo"}, now)
-	if !strings.Contains(buf.String(), "No filters to add") || !strings.Contains(buf.String(), "Labels   (none)") {
-		t.Errorf("nothing to add: %s", buf.String())
+	same, _ := fileFilters(someArmisignore)
+	printSetupSummary(&buf, "p", &project.Setup{Filters: &same}, someArmisignore, repo.ArmisignoreEdit{})
+	if !strings.Contains(buf.String(), "No changes to "+repoArmisignore+": it states these filters already.") {
+		t.Errorf("no change: %s", buf.String())
+	}
+	buf.Reset()
+	none := project.Filters{MinSeverity: "INFO"}
+	printSetupSummary(&buf, "p", &project.Setup{Filters: &none}, ignore, repo.ArmisignoreEdit{})
+	if !strings.Contains(buf.String(), "No "+repoArmisignore+" is written") ||
+		!strings.Contains(buf.String(), "Minimum severity  Info (hides none)") || !strings.Contains(buf.String(), "Suppressed        none") {
+		t.Errorf("nothing to write: %s", buf.String())
 	}
 }
 
@@ -136,28 +269,63 @@ func TestSetupAllowed(t *testing.T) {
 	}
 }
 
-// setupForm makes the setup's questions answer setup, recording what they got.
-func setupForm(t *testing.T, setup *project.Setup, err error) *[]repo.IgnoreSummary {
+// answerSetup makes the setup's questions answer as answer does, and records
+// what the setup was given.
+func answerSetup(t *testing.T, answer func(name string, ignore repo.IgnoreSummary, now time.Time) (*setupChoice, error)) *[]repo.IgnoreSummary {
 	t.Helper()
 	var seen []repo.IgnoreSummary
 	isInteractive = func() bool { return true }
-	runSetupForm = func(_ context.Context, name string, ignore repo.IgnoreSummary, _ []string) (*project.Setup, error) {
+	runSetupForm = func(_ context.Context, name string, ignore repo.IgnoreSummary, _ []string, now time.Time) (*setupChoice, error) {
 		if name != testProjectName {
 			t.Errorf("setup asked for %q, want %q", name, testProjectName)
 		}
 		seen = append(seen, ignore)
-		return setup, err
+		return answer(name, ignore, now)
 	}
 	return &seen
+}
+
+// creates answers the setup with labels and filters, and Create, as the form
+// does: the .armisignore changes to state them.
+func creates(labels []string, f project.Filters) func(string, repo.IgnoreSummary, time.Time) (*setupChoice, error) {
+	return func(name string, ignore repo.IgnoreSummary, now time.Time) (*setupChoice, error) {
+		plan := planArmisignore(ignore, f, name, now.Format(time.DateOnly))
+		f.PathExcludes = plan.pathExcludes
+		return &setupChoice{setup: &project.Setup{Labels: labels, Filters: &f}, edit: &plan.edit}, nil
+	}
+}
+
+// readArmisignore is dir's .armisignore, "" when there is none.
+func readArmisignore(t *testing.T, dir string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, ".armisignore")) //nolint:gosec // test path
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func writeArmisignore(t *testing.T, dir, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, ".armisignore"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// createBodies are the bodies of the run's project creates.
+func (e *projectScanEnv) createBodies() []string {
+	var out []string
+	for _, r := range e.rec.Matching(http.MethodPost, projectsPathPart) {
+		out = append(out, string(r.Body))
+	}
+	return out
 }
 
 func TestProjectScan_FirstRunSetsUpTheProject(t *testing.T) {
 	env := setupProjectScan(t, testutil.MockAPIConfig{})
 	projectName, reportScan = testProjectName, true
-	seen := setupForm(t, &project.Setup{
-		Labels:  []string{"team-a"},
-		Filters: project.Filters{PathExcludes: []string{"secret/"}, CWEs: []int{79}},
-	}, nil)
+	seen := answerSetup(t, creates([]string{"team-a"},
+		project.Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"secret/"}, CWEs: []int{79}}))
 
 	dir := newScanDir(t)
 	_, stderr, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) })
@@ -168,21 +336,22 @@ func TestProjectScan_FirstRunSetsUpTheProject(t *testing.T) {
 		t.Fatalf("the setup saw %+v, want the folder once, without an .armisignore", *seen)
 	}
 
-	creates := env.rec.Matching(http.MethodPost, projectsPathPart)
-	if len(creates) != 1 || string(creates[0].Body) != `{"name":"checkout-service","project_type":"ci_cd","tags":["team-a"]}` {
-		t.Fatalf("creates = %+v", creates)
+	// The project gets every filter the setup decided, and the file states them.
+	want := `{"name":"checkout-service","project_type":"ci_cd","tags":["team-a"],"severity_threshold":"medium",` +
+		`"suppressions":{"severities":[],"categories":[],"cwes":[79]},"path_excludes":["secret/"]}`
+	if got := env.createBodies(); len(got) != 1 || got[0] != want {
+		t.Fatalf("creates = %q\nwant      %s", got, want)
 	}
-	written, err := os.ReadFile(filepath.Join(dir, ".armisignore")) //nolint:gosec // test path
-	if err != nil {
-		t.Fatalf("read .armisignore: %v", err)
-	}
-	for _, want := range []string{"# armis-cli project setup: checkout-service,", "secret/", "cwe:79", "# end armis-cli project setup"} {
-		if !strings.Contains(string(written), want) {
-			t.Errorf(".armisignore missing %q:\n%s", want, written)
+	written := readArmisignore(t, dir)
+	for _, line := range []string{"# armis-cli project setup: checkout-service,", "secret/", "severity:LOW", "severity:INFO",
+		"cwe:79", "# end armis-cli project setup"} {
+		if !strings.Contains(written, line) {
+			t.Errorf(".armisignore missing %q:\n%s", line, written)
 		}
 	}
-	for _, want := range []string{"Created project", "with labels team-a", "lines to " + filepath.Join(dir, ".armisignore"),
-		"commit it, so CI scans apply the same filters"} {
+	for _, want := range []string{"Created project", "with labels team-a",
+		"Its scan filters: minimum severity: Medium (hides Low, Info); suppressed: CWEs 79; path excludes: secret/",
+		"Wrote 10 lines to " + filepath.Join(dir, ".armisignore"), "commit it, so CI scans apply the same filters"} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("stderr missing %q:\n%s", want, stderr)
 		}
@@ -192,28 +361,87 @@ func TestProjectScan_FirstRunSetsUpTheProject(t *testing.T) {
 	}
 }
 
-func TestProjectScan_UseDefaultsCreatesAsBefore(t *testing.T) {
+// The setup starts from the folder's .armisignore and changes it to state the
+// answers: what they drop is commented out, what they add appended, and the
+// user's other lines are kept.
+func TestProjectScan_SetupKeepsTheArmisignoreAndTheProjectAligned(t *testing.T) {
 	env := setupProjectScan(t, testutil.MockAPIConfig{})
 	projectName, reportScan = testProjectName, true
-	setupForm(t, &project.Setup{}, nil)
-
 	dir := newScanDir(t)
-	if _, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) }); err != nil {
+	writeArmisignore(t, dir, "# ours\nvendor/\nseverity:LOW\ncwe:79\nrule:G304\n")
+
+	var started project.Filters
+	var date string
+	answerSetup(t, func(name string, ignore repo.IgnoreSummary, now time.Time) (*setupChoice, error) {
+		started, _ = fileFilters(ignore)
+		date = now.Format(time.DateOnly)
+		// Keep vendor/ and severity:LOW, drop CWE 79, suppress license findings.
+		return creates(nil, project.Filters{MinSeverity: "INFO", PathExcludes: []string{"vendor/"},
+			Severities: []string{"LOW"}, Categories: []string{"license"}})(name, ignore, now)
+	})
+	_, stderr, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) })
+	if err != nil {
 		t.Fatalf("scan failed: %v", err)
 	}
-	creates := env.rec.Matching(http.MethodPost, projectsPathPart)
-	if len(creates) != 1 || string(creates[0].Body) != `{"name":"checkout-service","project_type":"ci_cd"}` {
-		t.Errorf("creates = %+v", creates)
+	if started.MinSeverity != "INFO" || !slices.Equal(started.Severities, []string{"LOW"}) ||
+		!slices.Equal(started.PathExcludes, []string{"vendor/"}) || !slices.Equal(started.CWEs, []int{79}) {
+		t.Errorf("the setup started from %+v", started)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".armisignore")); !os.IsNotExist(err) {
-		t.Errorf("defaults must write no .armisignore: %v", err)
+
+	want := "# ours\nvendor/\nseverity:LOW\n" + project.CommentedOut("cwe:79", testProjectName, date) + "\nrule:G304\n\n" +
+		strings.Join(project.Block{Categories: []string{"license"}}.Lines(testProjectName, date), "\n") + "\n"
+	if got := readArmisignore(t, dir); got != want {
+		t.Errorf(".armisignore =\n%s\nwant\n%s", got, want)
+	}
+	wantBody := `{"name":"checkout-service","project_type":"ci_cd","severity_threshold":"info",` +
+		`"suppressions":{"severities":["low"],"categories":["license"],"cwes":[]},"path_excludes":["vendor/"]}`
+	if got := env.createBodies(); len(got) != 1 || got[0] != wantBody {
+		t.Errorf("creates = %q\nwant      %s", got, wantBody)
+	}
+	if !strings.Contains(stderr, "Added 4 lines to "+filepath.Join(dir, ".armisignore")+", and commented out 1") {
+		t.Errorf("stderr:\n%s", stderr)
+	}
+}
+
+func TestProjectScan_UseDefaultsCreatesWithTheArmisignoresFilters(t *testing.T) {
+	for _, tt := range []struct {
+		name, armisignore, want string
+	}{
+		{"no file", "", `{"name":"checkout-service","project_type":"ci_cd"}`},
+		{"a file", "vendor/\nseverity:LOW\nseverity:INFO\ncwe:CWE-79\nrule:G304\n",
+			`{"name":"checkout-service","project_type":"ci_cd","severity_threshold":"medium",` +
+				`"suppressions":{"severities":[],"categories":[],"cwes":[79]},"path_excludes":["vendor/"]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := setupProjectScan(t, testutil.MockAPIConfig{})
+			projectName, reportScan = testProjectName, true
+			answerSetup(t, func(_ string, ignore repo.IgnoreSummary, _ time.Time) (*setupChoice, error) {
+				setup, err := defaultSetup(ignore, nil)
+				return &setupChoice{setup: setup}, err
+			})
+			dir := newScanDir(t)
+			if tt.armisignore != "" {
+				writeArmisignore(t, dir, tt.armisignore)
+			}
+			if _, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) }); err != nil {
+				t.Fatalf("scan failed: %v", err)
+			}
+			if got := env.createBodies(); len(got) != 1 || got[0] != tt.want {
+				t.Errorf("creates = %q\nwant      %s", got, tt.want)
+			}
+			if got := readArmisignore(t, dir); got != tt.armisignore {
+				t.Errorf("defaults must leave .armisignore as it was: %q", got)
+			}
+		})
 	}
 }
 
 func TestProjectScan_ACancelledSetupStopsEverything(t *testing.T) {
 	env := setupProjectScan(t, testutil.MockAPIConfig{})
 	projectName, reportScan = testProjectName, true
-	setupForm(t, nil, project.ErrSetupCancelled)
+	answerSetup(t, func(string, repo.IgnoreSummary, time.Time) (*setupChoice, error) {
+		return nil, project.ErrSetupCancelled
+	})
 
 	dir := newScanDir(t)
 	_, stderr, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) })
@@ -249,31 +477,145 @@ func TestProjectScan_NoInputNeverAsks(t *testing.T) {
 			if _, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{newScanDir(t)}) }); err != nil {
 				t.Fatalf("scan failed: %v", err)
 			}
-			creates := env.rec.Matching(http.MethodPost, projectsPathPart)
-			if len(creates) != 1 || string(creates[0].Body) != `{"name":"checkout-service","project_type":"ci_cd","tags":["pci"]}` {
-				t.Errorf("creates = %+v", creates)
+			if got := env.createBodies(); len(got) != 1 || got[0] != `{"name":"checkout-service","project_type":"ci_cd","tags":["pci"]}` {
+				t.Errorf("creates = %q", got)
 			}
 		})
 	}
 }
 
-func TestProjectScan_CICreatesWithItsLabels(t *testing.T) {
+// CI asks nothing: a project it creates gets the filters the committed
+// .armisignore states, and the file is left as it is.
+func TestProjectScan_CICreatesWithItsLabelsAndTheArmisignoresFilters(t *testing.T) {
 	env := setupProjectScan(t, testutil.MockAPIConfig{})
 	t.Setenv("GITHUB_ACTIONS", "true")
 	projectName = testProjectName
 	projectLabels = []string{"team-a,team-b", "Team-A"}
 	isInteractive = func() bool { return true } // CI never asks, terminal or not
+	dir := newScanDir(t)
+	const armisignore = "\xEF\xBB\xBFdist/\r\nseverity:CRITICAL\r\ncategory:secrets\r\n"
+	writeArmisignore(t, dir, armisignore)
 
-	_, stderr, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{newScanDir(t)}) })
+	_, stderr, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) })
 	if err != nil {
 		t.Fatalf("scan failed: %v", err)
 	}
-	creates := env.rec.Matching(http.MethodPost, projectsPathPart)
-	if len(creates) != 1 || string(creates[0].Body) != `{"name":"checkout-service","project_type":"ci_cd","tags":["team-a","team-b"]}` {
-		t.Errorf("creates = %+v", creates)
+	want := `{"name":"checkout-service","project_type":"ci_cd","tags":["team-a","team-b"],"severity_threshold":"info",` +
+		`"suppressions":{"severities":["critical"],"categories":["secrets"],"cwes":[]},"path_excludes":["dist/"]}`
+	if got := env.createBodies(); len(got) != 1 || got[0] != want {
+		t.Errorf("creates = %q\nwant      %s", got, want)
 	}
-	if !strings.Contains(stderr, "with labels team-a, team-b") {
+	if got := readArmisignore(t, dir); got != armisignore {
+		t.Errorf("CI must leave .armisignore as it was: %q", got)
+	}
+	for _, want := range []string{"with labels team-a, team-b",
+		"Its scan filters: minimum severity: Info (hides none); suppressed: severities Critical; categories Secrets; path excludes: dist/"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr)
+		}
+	}
+}
+
+// An .armisignore a new project can't take as it is fails the run before
+// anything is created or uploaded; an existing project is never at stake.
+func TestProjectScan_AnArmisignoreTheProjectCantTakeFailsBeforeTheCreate(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i <= project.MaxPathExcludes; i++ {
+		fmt.Fprintf(&b, "dir%d/\n", i)
+	}
+
+	env := setupProjectScan(t, testutil.MockAPIConfig{})
+	t.Setenv("CI", "true")
+	projectName = testProjectName
+	dir := newScanDir(t)
+	writeArmisignore(t, dir, b.String())
+	_, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) })
+	if err == nil || !strings.Contains(err.Error(), "201 path excludes: a project takes at most 200, so nothing was created") ||
+		!strings.Contains(err.Error(), "create the project from a terminal (with --report)") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := len(env.createBodies()) + len(env.rec.Matching("", "/ingest/")); n != 0 {
+		t.Errorf("%d create or ingest requests, want none", n)
+	}
+
+	source := "cli"
+	env = setupProjectScan(t, testutil.MockAPIConfig{Projects: []model.Project{{ProjectID: "p_existing", Name: testProjectName,
+		ProjectType: model.ProjectTypeCICD, Status: model.ProjectStatusActive, Source: &source}}})
+	t.Setenv("CI", "true")
+	projectName = testProjectName
+	if _, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) }); err != nil {
+		t.Fatalf("an existing project: %v", err)
+	}
+	if body, _ := env.scanBody(t); body.ProjectID != "p_existing" {
+		t.Errorf("project_id = %q", body.ProjectID)
+	}
+}
+
+// A server that predates the filters on create still gets the project, with
+// a warning; the interactive setup still writes .armisignore.
+func TestProjectScan_AServerWithoutFiltersOnCreate(t *testing.T) {
+	undeclared := []string{project.FieldSeverityThreshold, project.FieldSuppressions, project.FieldPathExcludes}
+
+	env := setupProjectScan(t, testutil.MockAPIConfig{ProjectCreateUndeclared: undeclared})
+	projectName, reportScan = testProjectName, true
+	answerSetup(t, creates([]string{"pci"}, project.Filters{MinSeverity: "HIGH", CWEs: []int{89}}))
+	dir := newScanDir(t)
+	_, stderr, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) })
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	bodies := env.createBodies()
+	if len(bodies) != 2 || bodies[1] != `{"name":"checkout-service","project_type":"ci_cd","tags":["pci"]}` {
+		t.Errorf("creates = %q", bodies)
+	}
+	for _, want := range []string{"with labels pci",
+		`this Armis server takes no minimum severity, suppressions and path excludes on a new project: "checkout-service" was created without them`} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, "Its scan filters:") {
+		t.Errorf("no filters went to the project:\n%s", stderr)
+	}
+	if got := readArmisignore(t, dir); !strings.Contains(got, "cwe:89") || !strings.Contains(got, "severity:MEDIUM") {
+		t.Errorf(".armisignore =\n%s", got)
+	}
+}
+
+// Another run created the project first: it keeps its own filters, so the
+// setup's change to .armisignore is not made.
+func TestWriteSetupEdit_ARaceLeavesTheFile(t *testing.T) {
+	dir := t.TempDir()
+	edit := &repo.ArmisignoreEdit{Append: []string{"dist/"}}
+	res := &project.Resolution{Project: model.Project{Name: testProjectName}}
+	var changed bool
+	stderr := testutil.CaptureStderr(t, func() { changed = writeSetupEdit(res, repo.IgnoreSummary{Root: dir}, edit) })
+	if changed || readArmisignore(t, dir) != "" {
+		t.Error("a race must leave .armisignore as it was")
+	}
+	if !strings.Contains(stderr, `another run created project "checkout-service" first, with scan filters of its own`) {
 		t.Errorf("stderr:\n%s", stderr)
+	}
+}
+
+// A write that fails leaves the project's filters, and says what to change.
+func TestWriteSetupEdit_AFailedWriteSaysWhatToChange(t *testing.T) {
+	dir := t.TempDir()
+	writeArmisignore(t, dir, "vendor/\n")
+	ignore := repo.IgnoreSummary{Root: dir, RootFile: true, Entries: []repo.IgnoreEntry{pathEntry(0, "vendor/")}}
+	edit := &repo.ArmisignoreEdit{Replace: map[int]string{0: removed("vendor/")}, Append: []string{"dist/"}}
+	res := &project.Resolution{Project: model.Project{Name: testProjectName}, Created: true}
+	var changed bool
+	// The summary holds no read of the file: it counts as changed since.
+	stderr := testutil.CaptureStderr(t, func() { changed = writeSetupEdit(res, ignore, edit) })
+	if changed || readArmisignore(t, dir) != "vendor/\n" {
+		t.Error("a failed write must leave .armisignore as it was")
+	}
+	for _, want := range []string{"could not change", "changed since the scan read it",
+		"Make these changes to it:\nline 1:\n  - vendor/\n  + " + removed("vendor/") + "\nappended:\n  + dist/"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr)
+		}
 	}
 }
 
@@ -304,28 +646,6 @@ func TestProjectScan_AnExistingProjectKeepsItsLabels(t *testing.T) {
 	}
 }
 
-func TestProjectScan_SetupSeesAndExtendsAnExistingArmisignore(t *testing.T) {
-	setupProjectScan(t, testutil.MockAPIConfig{})
-	projectName, reportScan = testProjectName, true
-	seen := setupForm(t, &project.Setup{Filters: project.Filters{Categories: []string{"license"}}}, nil)
-
-	dir := newScanDir(t)
-	if err := os.WriteFile(filepath.Join(dir, ".armisignore"), []byte("vendor/\nseverity:LOW\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{dir}) }); err != nil {
-		t.Fatalf("scan failed: %v", err)
-	}
-	if got := (*seen)[0]; !got.RootFile || !got.Paths || !got.Severities || got.Categories || got.CWEs {
-		t.Errorf("the setup saw %+v", got)
-	}
-	written, _ := os.ReadFile(filepath.Join(dir, ".armisignore")) //nolint:gosec // test path
-	if !strings.HasPrefix(string(written), "vendor/\nseverity:LOW\n\n# armis-cli project setup:") ||
-		!strings.Contains(string(written), "category:license") {
-		t.Errorf(".armisignore =\n%s", written)
-	}
-}
-
 func TestProjectLabelFlag_IsCheckedBeforeAnything(t *testing.T) {
 	env := setupProjectScan(t, testutil.MockAPIConfig{})
 	projectLabels = []string{"pci"}
@@ -334,10 +654,18 @@ func TestProjectLabelFlag_IsCheckedBeforeAnything(t *testing.T) {
 		t.Errorf("without --project: err = %v", err)
 	}
 
-	projectName, projectLabels = testProjectName, []string{strings.Repeat("a", project.MaxLabelLength+1)}
-	if _, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{newScanDir(t)}) }); err == nil ||
-		!strings.Contains(err.Error(), "invalid --project-label") {
-		t.Errorf("a long label: err = %v", err)
+	// Labels the API refuses fail here, not at the create.
+	for _, tt := range []struct{ label, want string }{
+		{strings.Repeat("a", project.MaxLabelLength+1), "longer than 64 characters"},
+		{"has space", `label "has space" holds a space`},
+		{"ünï", `label "ünï" holds 'ü'`},
+		{"-x", "must start with a letter, a digit, @ or #"},
+	} {
+		projectName, projectLabels = testProjectName, []string{tt.label}
+		_, _, err := runScan(t, func() error { return scanRepoCmd.RunE(scanRepoCmd, []string{newScanDir(t)}) })
+		if err == nil || !strings.Contains(err.Error(), "invalid --project-label") || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%q: err = %v", tt.label, err)
+		}
 	}
 	if n := len(env.rec.Requests()); n != 0 {
 		t.Errorf("requests before the flags were checked: %d", n)
@@ -363,8 +691,9 @@ func (r *lineReader) Read(p []byte) (int, error) {
 }
 
 // askWith runs the real setup form in huh's accessible mode (the tests' colors
-// are off), feeding it lines, and returns what it decided and printed.
-func askWith(t *testing.T, ignore repo.IgnoreSummary, flagLabels []string, lines ...string) (*project.Setup, string, error) {
+// are off) on setupDay, feeding it lines, and returns what it decided and
+// printed.
+func askWith(t *testing.T, ignore repo.IgnoreSummary, flagLabels []string, lines ...string) (*setupChoice, string, error) {
 	t.Helper()
 	keep(t, &setupIn)
 	keep(t, &setupOut)
@@ -375,8 +704,8 @@ func askWith(t *testing.T, ignore repo.IgnoreSummary, flagLabels []string, lines
 	}
 	setupIn = &lineReader{pending: pending}
 	setupOut = &out
-	setup, err := askProjectSetup(t.Context(), testProjectName, ignore, flagLabels)
-	return setup, out.String(), err
+	choice, err := askProjectSetup(t.Context(), testProjectName, ignore, flagLabels, setupDay)
+	return choice, out.String(), err
 }
 
 // idleTerminal is a terminal no one types on: Read waits until it is closed,
@@ -406,7 +735,7 @@ func TestAskProjectSetup_AnEndedContextStopsAWaitingQuestion(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	errc := make(chan error, 1)
 	go func() {
-		_, err := askProjectSetup(ctx, testProjectName, repo.IgnoreSummary{Root: "/repo"}, nil)
+		_, err := askProjectSetup(ctx, testProjectName, repo.IgnoreSummary{Root: "/repo"}, nil, setupDay)
 		errc <- err
 	}()
 	<-terminal.reading // the first question waits on its line
@@ -421,14 +750,14 @@ func TestAskProjectSetup_AnEndedContextStopsAWaitingQuestion(t *testing.T) {
 	}
 
 	// A context that has already ended asks nothing.
-	if _, err := askProjectSetup(ctx, testProjectName, repo.IgnoreSummary{Root: "/repo"}, nil); !errors.Is(err, project.ErrSetupCancelled) {
+	if _, err := askProjectSetup(ctx, testProjectName, repo.IgnoreSummary{Root: "/repo"}, nil, setupDay); !errors.Is(err, project.ErrSetupCancelled) {
 		t.Errorf("an ended context: err = %v, want ErrSetupCancelled", err)
 	}
 }
 
 func TestAskProjectSetup_TheQuestionsOneByOne(t *testing.T) {
 	setupProjectScan(t, testutil.MockAPIConfig{}) // colors off: accessible mode
-	setup, out, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil,
+	choice, out, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil,
 		"1",              // Set up now
 		"",               // Minimum severity: keep Medium
 		"#bad",           // Path excludes: refused, asked again
@@ -436,34 +765,151 @@ func TestAskProjectSetup_TheQuestionsOneByOne(t *testing.T) {
 		"1", "0",         // Suppress by severity: Critical, done
 		"5", "0", // Suppress by category: License, done
 		"CWE-79",      // Suppress by CWE ID
-		"Team-A, pci", // Project labels
+		"has space",   // Project labels: refused, asked again
+		"Team-A, pci", //   then accepted
 		"1",           // Create the project
 	)
 	if err != nil {
 		t.Fatalf("ask: %v\n%s", err, out)
 	}
+	setup := choice.setup
 	want := project.Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"secret/", "dist/"},
 		Severities: []string{"CRITICAL"}, Categories: []string{"license"}, CWEs: []int{79}}
-	if !slices.Equal(setup.Labels, []string{"team-a", "pci"}) || setup.Filters.MinSeverity != want.MinSeverity ||
+	if !slices.Equal(setup.Labels, []string{"team-a", "pci"}) || setup.Filters == nil || setup.Filters.MinSeverity != want.MinSeverity ||
 		!slices.Equal(setup.Filters.PathExcludes, want.PathExcludes) || !slices.Equal(setup.Filters.Severities, want.Severities) ||
 		!slices.Equal(setup.Filters.Categories, want.Categories) || !slices.Equal(setup.Filters.CWEs, want.CWEs) {
-		t.Errorf("setup = %+v", setup)
+		t.Errorf("setup = %+v, filters %+v", setup, setup.Filters)
 	}
-	for _, q := range []string{`Project "checkout-service" doesn't exist in this tenant yet. Set it up now?`, "Minimum severity",
-		"Path excludes (optional)", "starts with #", "Suppress by severity (optional)", "Suppress by scanner category (optional)",
-		"Suppress by CWE ID (optional)", "Project labels (optional)", "Creates " + repoArmisignore + ":", "Create the project?"} {
+	wantAppend := planArmisignore(repo.IgnoreSummary{Root: "/repo"}, want, testProjectName, "2026-11-28").edit.Append
+	if choice.edit == nil || choice.edit.Replace != nil || !slices.Equal(choice.edit.Append, wantAppend) {
+		t.Errorf("edit = %+v", choice.edit)
+	}
+	for _, q := range []string{`Project "checkout-service" doesn't exist in this tenant yet. Set it up now?`,
+		"Minimum severity (also applied in .armisignore)",
+		"Path excludes (also applied in .armisignore)", "starts with #",
+		"Suppress by severity (also applied in .armisignore)",
+		"Suppress by scanner category (also applied in .armisignore)",
+		"Suppress by CWE ID (also applied in .armisignore)",
+		"Project labels (stored on the project only)", `label "has space" holds a space`,
+		"Sent to Armis with the project:", "Creates " + repoArmisignore + ":", "Create the project?"} {
 		if !strings.Contains(out, q) {
 			t.Errorf("the form never showed %q:\n%s", q, out)
 		}
+	}
+	if strings.Contains(out, "The answers start from") {
+		t.Errorf("there is no .armisignore to start from:\n%s", out)
+	}
+}
+
+// Every question starts from the .armisignore: Enter through them all keeps
+// the file's filters, and changes nothing.
+func TestAskProjectSetup_StartsFromTheArmisignore(t *testing.T) {
+	setupProjectScan(t, testutil.MockAPIConfig{})
+	choice, out, err := askWith(t, someArmisignore, []string{"from-flag"},
+		"1", // Set up now
+		"",  // Minimum severity: Medium, from severity:LOW and severity:INFO
+		"",  // Path excludes: vendor/
+		"0", // Suppress by severity: none
+		"0", // Suppress by category: License
+		"",  // Suppress by CWE ID: 79
+		"",  // Project labels: from-flag
+		"1", // Create the project
+	)
+	if err != nil {
+		t.Fatalf("ask: %v\n%s", err, out)
+	}
+	want, _ := fileFilters(someArmisignore)
+	got := choice.setup.Filters
+	if got.MinSeverity != want.MinSeverity || !slices.Equal(got.PathExcludes, want.PathExcludes) || got.Severities != nil ||
+		!slices.Equal(got.Categories, want.Categories) || !slices.Equal(got.CWEs, want.CWEs) ||
+		!slices.Equal(choice.setup.Labels, []string{"from-flag"}) {
+		t.Errorf("setup = %+v, filters %+v", choice.setup, got)
+	}
+	if choice.edit == nil || !choice.edit.Empty() {
+		t.Errorf("edit = %+v, want none", choice.edit)
+	}
+	for _, want := range []string{"The answers start from " + repoArmisignore + ".",
+		"Now: vendor/ (Enter keeps it; - empties it)", "Now: 79 (Enter keeps it; - empties it)",
+		"Now: from-flag (Enter keeps it; - empties it)", "5. ✓ License",
+		"No changes to " + repoArmisignore + ": it states these filters already."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the form never showed %q:\n%s", want, out)
+		}
+	}
+}
+
+// An answer the user takes out of what the .armisignore pre-filled is
+// commented out of it, never deleted.
+func TestAskProjectSetup_WhatTheAnswersDropIsCommentedOut(t *testing.T) {
+	setupProjectScan(t, testutil.MockAPIConfig{})
+	choice, out, err := askWith(t, someArmisignore, nil,
+		"1",      // Set up now
+		"4",      // Minimum severity: Low, which hides only Info
+		"-",      // Path excludes: none
+		"0",      // Suppress by severity: none
+		"5", "0", // Suppress by category: License off
+		"-", // Suppress by CWE ID: none
+		"",  // Project labels: none
+		"1", // Create the project
+	)
+	if err != nil {
+		t.Fatalf("ask: %v\n%s", err, out)
+	}
+	f := choice.setup.Filters
+	if f.MinSeverity != "LOW" || f.PathExcludes != nil || f.Categories != nil || f.CWEs != nil {
+		t.Errorf("filters = %+v", f)
+	}
+	wantReplace := map[int]string{0: removed("vendor/"), 1: removed("severity:LOW"), 3: removed("category:license"),
+		4: removed("cwe:CWE-79 -- tracked in JIRA-1")}
+	if choice.edit == nil || len(choice.edit.Replace) != len(wantReplace) || choice.edit.Append != nil {
+		t.Fatalf("edit = %+v", choice.edit)
+	}
+	for i, text := range wantReplace {
+		if choice.edit.Replace[i] != text {
+			t.Errorf("line %d: %q, want %q", i+1, choice.edit.Replace[i], text)
+		}
+	}
+	if !strings.Contains(out, "line 1:\n      - vendor/\n      + "+removed("vendor/")) {
+		t.Errorf("the summary doesn't show the change:\n%s", out)
+	}
+}
+
+// What the .armisignore holds that a project can't take is asked again, even
+// when Enter keeps it.
+func TestAskProjectSetup_APrefilledAnswerTheProjectCantTakeIsAskedAgain(t *testing.T) {
+	setupProjectScan(t, testutil.MockAPIConfig{})
+	var many []repo.IgnoreEntry
+	for i := 0; i <= project.MaxPathExcludes; i++ {
+		many = append(many, pathEntry(i, fmt.Sprintf("dir%d/", i)))
+	}
+	ignore := rootFile(many...)
+
+	// Use defaults can't take them as they are: only Set up now can.
+	choice, out, err := askWith(t, ignore, nil, "2", "1", "", "", "dir0/", "0", "0", "", "", "1")
+	if err != nil {
+		t.Fatalf("ask: %v\n%s", err, out)
+	}
+	for _, want := range []string{"201 path excludes: a project takes at most 200. Set up now lets you choose what to keep.",
+		"201 path excludes: a project takes at most 200\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the form never said %q:\n%s", want, out)
+		}
+	}
+	if !slices.Equal(choice.setup.Filters.PathExcludes, []string{"dir0/"}) || len(choice.edit.Replace) != project.MaxPathExcludes {
+		t.Errorf("path excludes %q, %d lines commented out", choice.setup.Filters.PathExcludes, len(choice.edit.Replace))
 	}
 }
 
 func TestAskProjectSetup_DefaultsCancelAndEdit(t *testing.T) {
 	setupProjectScan(t, testutil.MockAPIConfig{})
 
-	setup, _, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, []string{"from-flag"}, "2") // Use defaults
-	if err != nil || !setup.Filters.Empty() || !slices.Equal(setup.Labels, []string{"from-flag"}) {
-		t.Errorf("Use defaults = %+v, %v", setup, err)
+	choice, _, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, []string{"from-flag"}, "2") // Use defaults
+	if err != nil || choice.setup.Filters != nil || choice.edit != nil || !slices.Equal(choice.setup.Labels, []string{"from-flag"}) {
+		t.Errorf("Use defaults = %+v, %v", choice, err)
+	}
+	choice, _, err = askWith(t, someArmisignore, nil, "2") // Use defaults, from the file
+	if err != nil || choice.setup.Filters == nil || choice.setup.Filters.MinSeverity != "MEDIUM" || choice.edit != nil {
+		t.Errorf("Use defaults with a file = %+v, %v", choice, err)
 	}
 
 	if _, _, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil, "3"); !errors.Is(err, project.ErrSetupCancelled) { // Cancel
@@ -471,32 +917,13 @@ func TestAskProjectSetup_DefaultsCancelAndEdit(t *testing.T) {
 	}
 
 	// Edit goes round again with the answers kept, then Create; Cancel at the summary cancels.
-	setup, _, err = askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil,
+	choice, _, err = askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil,
 		"1", "", "", "0", "0", "", "first", "2",
 		"", "", "0", "0", "", "second", "1")
-	if err != nil || !slices.Equal(setup.Labels, []string{"second"}) {
-		t.Errorf("Edit = %+v, %v", setup, err)
+	if err != nil || !slices.Equal(choice.setup.Labels, []string{"second"}) {
+		t.Errorf("Edit = %+v, %v", choice, err)
 	}
 	if _, _, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil, "1", "", "", "0", "0", "", "", "3"); !errors.Is(err, project.ErrSetupCancelled) {
 		t.Errorf("Cancel at the summary = %v", err)
-	}
-}
-
-func TestAskProjectSetup_SkipsWhatTheArmisignoreAnswers(t *testing.T) {
-	setupProjectScan(t, testutil.MockAPIConfig{})
-	ignore := repo.IgnoreSummary{Root: "/repo", RootFile: true, Severities: true, Paths: true}
-	// Only categories, CWEs and labels are asked.
-	setup, out, err := askWith(t, ignore, nil, "1", "2", "0", "89", "", "1")
-	if err != nil {
-		t.Fatalf("ask: %v\n%s", err, out)
-	}
-	if setup.Filters.MinSeverity != "" || setup.Filters.PathExcludes != nil ||
-		!slices.Equal(setup.Filters.Categories, []string{"secrets"}) || !slices.Equal(setup.Filters.CWEs, []int{89}) {
-		t.Errorf("setup = %+v", setup.Filters)
-	}
-	if !strings.Contains(out, "Using .armisignore for: minimum severity and severity, path excludes") ||
-		strings.Contains(out, "Minimum severity") || strings.Contains(out, "Path excludes (optional)") ||
-		!strings.Contains(out, "Adds to "+repoArmisignore+" (appended; your lines are kept):") {
-		t.Errorf("out:\n%s", out)
 	}
 }

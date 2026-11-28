@@ -2,9 +2,11 @@ package project
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -273,7 +275,10 @@ func TestResolve_StatusWarnings(t *testing.T) {
 		project model.Project
 		want    string
 	}{
-		{"archived", proj("p_1", testName, model.ProjectStatusArchived), "is archived"},
+		// The AppSec UI has no lifecycle actions: the API's resume does it.
+		{"archived", proj("p_1", testName, model.ProjectStatusArchived),
+			"is archived: this scan still runs and gates, but it is not recorded as a run. " +
+				"An admin can resume the project through the AppSec API (POST /api/v1/appsec/projects/p_1:resume)"},
 		{"not a CLI project", scm, "is not a CLI project (it is a scm project)"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -343,13 +348,17 @@ func TestResolve_RefusesCaseOnlyMatch(t *testing.T) {
 		t.Errorf("existing = %v", caseErr.Existing)
 	}
 	msg := err.Error()
-	for _, want := range []string{`no project is named "svc"`, "case-sensitive", "--project Svc"} {
+	for _, want := range []string{`no project is named "svc"`, "Armis compares project names ignoring case",
+		`can't create "svc"`, "--project Svc"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message missing %q: %s", want, msg)
 		}
 	}
+	if strings.Contains(msg, "case-sensitive") {
+		t.Errorf("names are compared ignoring case: %s", msg)
+	}
 	if len(f.createCalls) != 0 {
-		t.Error("a case-only match must not create a near-duplicate")
+		t.Error("a case-only match must not try a create the API refuses")
 	}
 }
 
@@ -702,9 +711,9 @@ func TestResolve_ConfigureRunsOnlyWhenCreating(t *testing.T) {
 		t.Fatalf("existing project: res %+v, err %v, setup called %v, creates %d", res, err, called, len(f.createCalls))
 	}
 
-	// A missing one runs the setup once, and is created with its labels.
+	// A missing one runs the setup once, and is created with its labels and filters.
 	f = &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}}
-	setup := &Setup{Labels: []string{"team-a"}, Filters: Filters{CWEs: []int{79}}}
+	setup := &Setup{Labels: []string{"team-a"}, Filters: &Filters{MinSeverity: "HIGH", CWEs: []int{79}}}
 	var gotName string
 	res, err = Resolve(ctx, f, testTenant, testName, ResolveOptions{
 		Labels: []string{"from-flag"},
@@ -720,6 +729,95 @@ func TestResolve_ConfigureRunsOnlyWhenCreating(t *testing.T) {
 		strings.Join(res.Labels, ",") != "team-a" || res.LabelsSkipped != "" {
 		t.Errorf("created with %+v; resolution labels %q, skipped %q", f.createCalls, res.Labels, res.LabelsSkipped)
 	}
+	if res.Filters != setup.Filters || res.FiltersSkipped != nil {
+		t.Errorf("filters %+v, skipped %q", res.Filters, res.FiltersSkipped)
+	}
+}
+
+// createBody is the JSON a create request sends.
+func createBody(t *testing.T, req model.ProjectCreateRequest) string {
+	t.Helper()
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return string(raw)
+}
+
+// A setup's filters go on the create, every one of them: an empty list
+// suppresses nothing, where an omitted one would inherit the tenant's.
+func TestResolve_CreatesTheProjectWithItsFilters(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		filters *Filters
+		want    string
+	}{
+		{
+			name: "every filter",
+			filters: &Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"tests/", "vendor/**"},
+				Severities: []string{"CRITICAL", "LOW"}, Categories: []string{"license"}, CWEs: []int{79}},
+			// LOW is below the minimum: the threshold hides it.
+			want: `{"name":"svc","project_type":"ci_cd","tags":["x"],"severity_threshold":"medium",` +
+				`"suppressions":{"severities":["critical"],"categories":["license"],"cwes":[79]},"path_excludes":["tests/","vendor/**"]}`,
+		},
+		{
+			name:    "none",
+			filters: &Filters{},
+			want: `{"name":"svc","project_type":"ci_cd","tags":["x"],"severity_threshold":"info",` +
+				`"suppressions":{"severities":[],"categories":[],"cwes":[]},"path_excludes":[]}`,
+		},
+		{
+			name: "no setup filters: the project inherits the tenant's",
+			want: `{"name":"svc","project_type":"ci_cd","tags":["x"]}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}}
+			_, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{
+				Configure: func(context.Context, string) (*Setup, error) {
+					return &Setup{Labels: []string{"x"}, Filters: tt.filters}, nil
+				},
+			})
+			if err != nil || len(f.createCalls) != 1 {
+				t.Fatalf("err %v, creates %d", err, len(f.createCalls))
+			}
+			if got := createBody(t, f.createCalls[0]); got != tt.want {
+				t.Errorf("body = %s\nwant   %s", got, tt.want)
+			}
+		})
+	}
+}
+
+// Filters past the API's limits fail before anything is created, whoever
+// built them.
+func TestResolve_InvalidFiltersCreateNothing(t *testing.T) {
+	many := make([]string, MaxPathExcludes+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("dir%d/", i)
+	}
+	for name, filters := range map[string]*Filters{
+		"too many path excludes":  {PathExcludes: many},
+		"a path exclude too long": {PathExcludes: []string{strings.Repeat("a", MaxPathExcludeLength+1)}},
+		"a CWE out of range":      {CWEs: []int{10000}},
+		"an unknown category":     {Categories: []string{"secret"}},
+		"an unknown severity":     {MinSeverity: "URGENT"},
+	} {
+		f := &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}}
+		_, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{
+			Configure: func(context.Context, string) (*Setup, error) { return &Setup{Filters: filters}, nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid project scan filters") || len(f.createCalls) != 0 {
+			t.Errorf("%s: err %v after %d creates", name, err, len(f.createCalls))
+		}
+	}
+	// At the limits, they go.
+	f := &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}}
+	limit := &Filters{PathExcludes: many[:MaxPathExcludes], CWEs: []int{1, 9999}}
+	if _, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{
+		Configure: func(context.Context, string) (*Setup, error) { return &Setup{Filters: limit}, nil },
+	}); err != nil || len(f.createCalls) != 1 {
+		t.Errorf("at the limits: err %v after %d creates", err, len(f.createCalls))
+	}
 }
 
 func TestResolve_ANilSetupIsTheDefaults(t *testing.T) {
@@ -728,7 +826,8 @@ func TestResolve_ANilSetupIsTheDefaults(t *testing.T) {
 		Labels:    []string{"from-flag"},
 		Configure: func(context.Context, string) (*Setup, error) { return nil, nil },
 	})
-	if err != nil || !res.Created || res.Setup != nil || strings.Join(f.createCalls[0].Tags, ",") != "from-flag" {
+	if err != nil || !res.Created || res.Setup != nil || strings.Join(f.createCalls[0].Tags, ",") != "from-flag" ||
+		f.createCalls[0].SeverityThreshold != nil || res.Filters != nil {
 		t.Errorf("res %+v, err %v, creates %+v; want a create with the flag's labels and no setup", res, err, f.createCalls)
 	}
 }
@@ -777,7 +876,9 @@ func TestResolve_LeavesAnExistingProjectsLabels(t *testing.T) {
 	}
 }
 
-func TestResolve_ARaceKeepsTheSetupButNotTheLabels(t *testing.T) {
+// Another run created the project first: it keeps that run's labels and
+// filters, and this one's setup is reported, not applied.
+func TestResolve_ARaceAppliesNoneOfTheSetup(t *testing.T) {
 	f := &fakeAPI{
 		pages:    map[string]model.ProjectListResponse{"": page("")},
 		createFn: func(model.ProjectCreateRequest) (*model.Project, error) { return nil, conflict(winnerID) },
@@ -786,30 +887,50 @@ func TestResolve_ARaceKeepsTheSetupButNotTheLabels(t *testing.T) {
 			return &p, nil
 		},
 	}
-	setup := &Setup{Labels: []string{"pci"}, Filters: Filters{CWEs: []int{79}}}
+	setup := &Setup{Labels: []string{"pci"}, Filters: &Filters{CWEs: []int{79}}}
 	res, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{
 		Configure: func(context.Context, string) (*Setup, error) { return setup, nil },
 	})
 	if err != nil || res.Project.ProjectID != winnerID || res.Created {
 		t.Fatalf("res %+v, err %v; want the winner, adopted", res, err)
 	}
-	// The filters belong to the repository, so they are still written; the
-	// labels were not applied.
-	if res.Setup != setup || res.LabelsSkipped != LabelsSkippedRace || strings.Join(res.RequestedLabels, ",") != "pci" {
+	if res.Setup != setup || res.Filters != nil || res.Labels != nil ||
+		res.LabelsSkipped != LabelsSkippedRace || strings.Join(res.RequestedLabels, ",") != "pci" {
 		t.Errorf("res %+v", res)
 	}
 }
 
-func TestResolve_AServerWithoutLabelsGetsTheProjectWithoutThem(t *testing.T) {
-	f := &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}}
-	f.createFn = func(req model.ProjectCreateRequest) (*model.Project, error) {
-		if len(req.Tags) > 0 {
-			return nil, &api.AppSecError{StatusCode: http.StatusUnprocessableEntity,
-				Invalid: []api.InvalidField{{Field: "tags", Type: "extra_forbidden"}}}
+// extraForbidden is the 422 a server answers to create fields it predates.
+func extraForbidden(fields ...string) error {
+	invalid := make([]api.InvalidField, len(fields))
+	for i, f := range fields {
+		invalid[i] = api.InvalidField{Field: f, Type: "extra_forbidden"}
+	}
+	return &api.AppSecError{StatusCode: http.StatusUnprocessableEntity, Invalid: invalid}
+}
+
+// predating answers as a server that declares none of fields: it refuses
+// every one of them the request carries, as FastAPI does, in one 422.
+func predating(fields ...string) func(req model.ProjectCreateRequest) (*model.Project, error) {
+	return func(req model.ProjectCreateRequest) (*model.Project, error) {
+		carried := map[string]bool{fieldTags: req.Tags != nil, FieldSeverityThreshold: req.SeverityThreshold != nil,
+			FieldSuppressions: req.Suppressions != nil, FieldPathExcludes: req.PathExcludes != nil}
+		var refused []string
+		for _, f := range fields {
+			if carried[strings.Split(f, ".")[0]] {
+				refused = append(refused, f)
+			}
+		}
+		if len(refused) > 0 {
+			return nil, extraForbidden(refused...)
 		}
 		p := proj("p_created", req.Name, model.ProjectStatusActive)
 		return &p, nil
 	}
+}
+
+func TestResolve_AServerWithoutLabelsGetsTheProjectWithoutThem(t *testing.T) {
+	f := &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}, createFn: predating(fieldTags)}
 	res, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{Labels: []string{"pci"}})
 	if err != nil || !res.Created || len(f.createCalls) != 2 || f.createCalls[1].Tags != nil {
 		t.Fatalf("res %+v, err %v, creates %+v", res, err, f.createCalls)
@@ -826,5 +947,70 @@ func TestResolve_AServerWithoutLabelsGetsTheProjectWithoutThem(t *testing.T) {
 	}
 	if _, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{Labels: []string{"pci"}}); err == nil || len(f.createCalls) != 1 {
 		t.Errorf("err %v after %d creates; want the 422, once", err, len(f.createCalls))
+	}
+}
+
+// A server that predates the filters on create still creates the project,
+// without the fields it refuses, and says which.
+func TestResolve_AServerWithoutFiltersGetsTheProjectWithoutThem(t *testing.T) {
+	setup := &Setup{Labels: []string{"pci"}, Filters: &Filters{MinSeverity: "MEDIUM", CWEs: []int{79}, PathExcludes: []string{"tests/"}}}
+	configure := func(context.Context, string) (*Setup, error) { return setup, nil }
+
+	// Labels and filters alike: one retry, without any of them.
+	f := &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")},
+		createFn: predating(fieldTags, FieldSeverityThreshold, FieldSuppressions, FieldPathExcludes)}
+	res, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{Configure: configure})
+	if err != nil || !res.Created || len(f.createCalls) != 2 {
+		t.Fatalf("res %+v, err %v, creates %d", res, err, len(f.createCalls))
+	}
+	if got := createBody(t, f.createCalls[1]); got != `{"name":"svc","project_type":"ci_cd"}` {
+		t.Errorf("retry body = %s", got)
+	}
+	if res.LabelsSkipped != LabelsSkippedUnsupported ||
+		!slices.Equal(res.FiltersSkipped, []string{FieldSeverityThreshold, FieldSuppressions, FieldPathExcludes}) {
+		t.Errorf("labels skipped %q, filters skipped %q", res.LabelsSkipped, res.FiltersSkipped)
+	}
+
+	// Only some, the suppressions by a field nested in them: the rest go.
+	f = &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}, createFn: predating("suppressions.cwes")}
+	res, err = Resolve(context.Background(), f, testTenant, testName, ResolveOptions{Configure: configure})
+	if err != nil || len(f.createCalls) != 2 {
+		t.Fatalf("res %+v, err %v, creates %d", res, err, len(f.createCalls))
+	}
+	retry := f.createCalls[1]
+	if retry.Suppressions != nil || retry.SeverityThreshold == nil || retry.PathExcludes == nil || retry.Tags == nil {
+		t.Errorf("retry = %s", createBody(t, retry))
+	}
+	if !slices.Equal(res.FiltersSkipped, []string{FieldSuppressions}) || res.LabelsSkipped != "" || res.Filters != setup.Filters {
+		t.Errorf("res %+v", res)
+	}
+
+	// A server that keeps refusing what it was not sent fails the create, once retried.
+	f = &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}}
+	f.createFn = func(model.ProjectCreateRequest) (*model.Project, error) {
+		return nil, extraForbidden(FieldPathExcludes)
+	}
+	if _, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{Configure: configure}); err == nil || len(f.createCalls) != 2 {
+		t.Errorf("err %v after %d creates; want the 422 after one retry", err, len(f.createCalls))
+	}
+}
+
+// The API refuses for a CLI project the names ValidateName refuses; were the
+// two to drift, the API's own words reach the user.
+func TestResolve_AnInvalidNameTheAPIRefusesKeepsItsMessage(t *testing.T) {
+	f := &fakeAPI{pages: map[string]model.ProjectListResponse{"": page("")}}
+	f.createFn = func(model.ProjectCreateRequest) (*model.Project, error) {
+		return nil, &api.AppSecError{StatusCode: http.StatusUnprocessableEntity, Code: "invalid_project_name",
+			Detail: "A CLI project's name must start and end with a letter or digit."}
+	}
+	_, err := Resolve(context.Background(), f, testTenant, testName, ResolveOptions{})
+	if err == nil || len(f.createCalls) != 1 {
+		t.Fatalf("err %v after %d creates; want the 422, once", err, len(f.createCalls))
+	}
+	for _, want := range []string{"could not create the project", "invalid_project_name",
+		"A CLI project's name must start and end with a letter or digit."} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("message missing %q: %v", want, err)
+		}
 	}
 }

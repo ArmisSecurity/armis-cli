@@ -84,6 +84,26 @@ type ProjectCreateRequest struct {
 	// Tags are the project's labels (the UI's Project Labels); omitted when
 	// there are none.
 	Tags []string `json:"tags,omitempty"`
+
+	// The project's own scan filters. Each one left nil is omitted, and the
+	// project inherits the tenant's.
+	//
+	// SeverityThreshold hides the findings below it: critical, high,
+	// medium, low, or info, which hides none.
+	SeverityThreshold *string              `json:"severity_threshold,omitempty"`
+	Suppressions      *ProjectSuppressions `json:"suppressions,omitempty"`
+	// PathExcludes are gitignore patterns, in the order they apply; an
+	// empty list excludes nothing.
+	PathExcludes *[]string `json:"path_excludes,omitempty"`
+}
+
+// ProjectSuppressions are the findings a project's scan filters suppress: by
+// severity (lowercase), by scanner category, and by CWE id. An empty list
+// suppresses nothing of its kind; a nil one (null) inherits the tenant's.
+type ProjectSuppressions struct {
+	Severities []string `json:"severities"`
+	Categories []string `json:"categories"`
+	CWEs       []int    `json:"cwes"`
 }
 
 // ProjectListPagination is the pagination block of GET /api/v1/appsec/projects.

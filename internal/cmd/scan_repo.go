@@ -68,7 +68,12 @@ shorthand for this command.
 By default a scan is local-only: findings are printed and --fail-on sets the
 exit code, like a linter, and nothing is published. With --project <name> a CI
 run is published as a run of that AppSec project, which is created on first
-use; a run on a developer machine is published only with --report.`,
+use; a run on a developer machine is published only with --report.
+
+A project created on first use gets the scan filters the root .armisignore
+states. In a terminal the CLI first asks how to set it up, each question
+starting from that file, and on Create the file changes to state the answers
+too.`,
 	Example: `  $ armis-cli scan repo .
   $ armis-cli scan repo . --format json
   $ armis-cli scan repo . --format sarif --fail-on HIGH,CRITICAL
@@ -123,11 +128,11 @@ func addRepoScanFlags(cmd *cobra.Command) {
 			"and does not evaluate --fail-on (follow up with 'armis-cli scan status')")
 	cmd.MarkFlagsMutuallyExclusive("sync", "async")
 	cmd.Flags().StringSliceVar(&projectLabels, "project-label", nil,
-		"Label a project this run creates (repeatable, or comma-separated; at most 20). "+
-			"An existing project's labels are left as they are")
+		"Label a project this run creates (repeatable, or comma-separated; at most 20, each of letters, "+
+			"digits and @ # . _ : / + -). An existing project's labels are left as they are")
 	cmd.Flags().BoolVar(&noInput, "no-input", false,
-		"Never ask questions: a project this run creates gets the defaults, and --project-label's labels "+
-			"(also ARMIS_NO_INPUT=1)")
+		"Never ask questions: a project this run creates gets the scan filters the root .armisignore states "+
+			"(none without one) and --project-label's labels (also ARMIS_NO_INPUT=1)")
 	cmd.Flags().StringVar(&runBranch, "branch", "",
 		"Branch a published run is filed under, instead of the one detected from the checkout or the CI "+
 			"variables (needs --project; a name git accepts as a branch)")
@@ -321,22 +326,36 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 	var resolveErr error
 	if decision.Publish {
 		scanner = scanner.WithProjectResolver(func(ctx context.Context, ignore repo.IgnoreSummary) (string, string, bool, error) {
-			// A project this run creates gets --project-label's labels. On a
-			// developer's terminal it first gets a setup: its filters go to
-			// the folder's .armisignore, which this scan then applies.
+			// A project this run creates gets --project-label's labels and
+			// the scan filters the folder's .armisignore states. On a
+			// developer's terminal it first gets a setup, which starts from
+			// that file and changes it to state the answers, so this scan
+			// applies them too.
+			var edit *repo.ArmisignoreEdit
 			opts := project.ResolveOptions{Labels: projectLabels}
-			if setupAllowed(decision) {
-				opts.Configure = func(ctx context.Context, name string) (*project.Setup, error) {
-					// armis:ignore cwe:20 reason:projectLabels were normalized by validatePublishFlags (project.NormalizeLabels: trimmed, lower-cased, at most 20 of 64 characters, no control characters) and only pre-fill the labels question; labels go to the create request's tags, never to .armisignore, whose lines come from the form's own validated answers
-					return runSetupForm(ctx, name, ignore, projectLabels)
+			opts.Configure = func(ctx context.Context, name string) (*project.Setup, error) {
+				if !setupAllowed(decision) {
+					setup, err := defaultSetup(ignore, projectLabels)
+					if err != nil {
+						return nil, fmt.Errorf("%w, so nothing was created. Trim them, or create the project from a "+
+							"terminal (with --report), where its setup lets you choose what to keep", err)
+					}
+					return setup, nil
 				}
+				// armis:ignore cwe:20 reason:projectLabels were normalized by validatePublishFlags (project.NormalizeLabels: trimmed, lower-cased, at most 20 of 64 characters of the API's label alphabet) and only pre-fill the labels question; labels go to the create request's tags, never to .armisignore, whose lines come from the form's own validated answers
+				choice, err := runSetupForm(ctx, name, ignore, projectLabels, time.Now())
+				if err != nil {
+					return nil, err
+				}
+				edit = choice.edit
+				return choice.setup, nil
 			}
 			published, resolveErr = project.Resolve(ctx, client, tid, projectName, opts)
 			if resolveErr != nil {
 				return "", "", false, resolveErr
 			}
 			announceProject(published, decision)
-			changed := writeSetupFilters(published, ignore, time.Now())
+			changed := writeSetupEdit(published, ignore, edit)
 			return published.Project.ProjectID, decision.Trigger, changed, nil
 		}).WithProjectRunReporter(func(run *model.ProjectRun) {
 			publishedRun = run

@@ -354,8 +354,8 @@ The step exits `2`, never `0`, on findings it couldn't read:
 A recorded run's findings hold what the findings history keeps, which is less
 than an unpublished scan's:
 
-- no columns, fix proposals (`proposed_fixes`, `vulnerable_code`,
-  `patch_files`) or OWASP titles;
+- no columns or fix proposals (`proposed_fixes`, `vulnerable_code`,
+  `patch_files`), and OWASP titles only from an Armis server that names them;
 - no `is_valid`: whether the verifier held a finding or its fix valid is left
   out of the JSON and SARIF, and the fix reads `Fix` rather than `Validated
   Fix` or `Proposed Fix`;
@@ -389,12 +389,20 @@ With the GitHub Action, set the `project` input, and optionally
 ```
 
 A pipeline never asks questions. When its run creates the project, the project
-gets `--project-label`'s labels (the Action's `project-labels`), and its filters
-come from the repository's committed `.armisignore`. To set the filters up once,
-run the first scan from a terminal (`armis-cli scan . --project checkout-service
---report`). It asks the questions the AppSec UI asks, writes the answers to
-`.armisignore`, and creates the project; commit the file. An existing project
-keeps its labels whatever the pipeline passes.
+gets `--project-label`'s labels (the Action's `project-labels`) and the scan
+filters the repository's committed `.armisignore` states: its path patterns as
+path excludes, its `category:` and `cwe:` lines as suppressions, and its
+severity lines as a minimum severity and severities to suppress. The file is
+left as it is, and without one the project uses the tenant's filters. Filters
+a project can't take (more than 200 path patterns, or one longer than 256
+characters) fail the step before anything is created or uploaded.
+
+To choose the filters once, run the first scan from a terminal:
+`armis-cli scan . --project checkout-service --report`. It asks the questions
+the AppSec UI asks, each starting from `.armisignore`. On Create, the project
+gets the answers, and `.armisignore` changes to state them too: new filters
+appended, dropped ones commented out. Commit the file. A run never changes an
+existing project: its labels and filters stay whatever the pipeline passes.
 
 To publish without blocking the pipeline, use `--async`. The command returns
 once the scan is accepted and exits `0` without evaluating `--fail-on`. Pair it

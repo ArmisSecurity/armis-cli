@@ -91,7 +91,7 @@ func setupProjectScan(t *testing.T, cfg testutil.MockAPIConfig) *projectScanEnv 
 	projectLabels, noInput, runBranch = nil, false, ""
 	// No test asks questions unless it says so.
 	isInteractive = func() bool { return false }
-	runSetupForm = func(context.Context, string, repo.IgnoreSummary, []string) (*project.Setup, error) {
+	runSetupForm = func(context.Context, string, repo.IgnoreSummary, []string, time.Time) (*setupChoice, error) {
 		t.Fatal("the project setup must not run here")
 		return nil, nil
 	}

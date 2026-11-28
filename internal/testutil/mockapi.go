@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,10 +86,14 @@ type MockAPIConfig struct {
 	SBOMScan map[string]interface{}
 	// Projects seeds the AppSec projects store behind /api/v1/appsec/projects.
 	// The mock behaves like the API: GET filters with `q` as a case-insensitive
-	// substring of the name, POST creates a ci_cd project (source "cli") and
-	// answers 409 project_name_conflict for a name taken in any status, and
-	// names are case-sensitive.
+	// substring of the name, POST creates a ci_cd project (source "cli"),
+	// answers 422 extra_forbidden for each body field it doesn't declare, and
+	// 409 project_name_conflict for a name taken in any status, compared
+	// ignoring case.
 	Projects []model.Project
+	// ProjectCreateUndeclared are create fields the mock doesn't declare, as a
+	// server that predates them, such as "tags" or "suppressions".
+	ProjectCreateUndeclared []string
 	// ProjectsDisabled makes every /api/v1/appsec/projects call return the bare
 	// 404 the API sends when the AppSec UI is not enabled for the tenant.
 	ProjectsDisabled bool
@@ -183,7 +188,7 @@ func (m *mockProjects) create(req model.ProjectCreateRequest) (model.Project, *m
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range m.projects {
-		if m.projects[i].Name == req.Name {
+		if strings.EqualFold(m.projects[i].Name, req.Name) {
 			return model.Project{}, &m.projects[i]
 		}
 	}
@@ -227,8 +232,14 @@ func projectSubroute(path string, config MockAPIConfig) func(r *http.Request) (i
 	return nil
 }
 
-// handleProjects serves /api/v1/appsec/projects[/{id}] from store.
-func handleProjects(t *testing.T, w http.ResponseWriter, r *http.Request, store *mockProjects, disabled bool) {
+// projectCreateFields are the body fields POST /api/v1/appsec/projects
+// declares.
+var projectCreateFields = []string{"name", "project_type", "tags", "severity_threshold", "suppressions", "path_excludes"}
+
+// handleProjects serves /api/v1/appsec/projects[/{id}] from store. The create
+// refuses the fields in undeclared, as a server that predates them.
+func handleProjects(t *testing.T, w http.ResponseWriter, r *http.Request, store *mockProjects, disabled bool,
+	undeclared []string) {
 	t.Helper()
 	AssertHasAuthorization(t, r)
 	if disabled {
@@ -266,15 +277,37 @@ func handleProjects(t *testing.T, w http.ResponseWriter, r *http.Request, store 
 			Pagination: model.ProjectListPagination{Page: 1, PageSize: 200, TotalItems: len(data), TotalPages: 1},
 		})
 	case id == "" && r.Method == http.MethodPost:
-		// As the API: a field the create doesn't declare is a 422.
-		var req model.ProjectCreateRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		// As the API: each field the create doesn't declare is a 422, in one
+		// answer.
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		var fields map[string]json.RawMessage
+		if err == nil {
+			err = json.Unmarshal(body, &fields)
+		}
+		if err != nil {
 			JSONResponse(t, w, http.StatusUnprocessableEntity, map[string]any{
-				detailKey: []map[string]any{validationDetail("extra_forbidden", []string{"body"}, err.Error())},
+				detailKey: []map[string]any{validationDetail("json_invalid", []string{"body"}, err.Error())},
 			})
 			return
+		}
+		var unknown []map[string]any
+		names := make([]string, 0, len(fields))
+		for name := range fields {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if !slices.Contains(projectCreateFields, name) || slices.Contains(undeclared, name) {
+				unknown = append(unknown, validationDetail("extra_forbidden", []string{"body", name}, "Extra inputs are not permitted"))
+			}
+		}
+		if len(unknown) > 0 {
+			JSONResponse(t, w, http.StatusUnprocessableEntity, map[string]any{detailKey: unknown})
+			return
+		}
+		var req model.ProjectCreateRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Errorf("decode the create body: %v", err)
 		}
 		created, existing := store.create(req)
 		if existing != nil {
@@ -363,7 +396,7 @@ func createMockHandler(t *testing.T, config MockAPIConfig) http.HandlerFunc {
 
 		// AppSec projects: GET/POST /api/v1/appsec/projects, GET .../{id}.
 		if strings.HasPrefix(r.URL.Path, "/api/v1/appsec/projects") {
-			handleProjects(t, w, r, projects, config.ProjectsDisabled)
+			handleProjects(t, w, r, projects, config.ProjectsDisabled, config.ProjectCreateUndeclared)
 			return
 		}
 

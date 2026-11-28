@@ -61,11 +61,11 @@ inputs:
     required: false
     default: ''
   project:
-    description: 'Publish the scan to this Armis AppSec project, created on first use (repo scans only). Empty keeps the scan local-only.'
+    description: 'Publish the scan to this Armis AppSec project, created on first use with the scan filters the root .armisignore states (repo scans only). Empty keeps the scan local-only.'
     required: false
     default: ''
   project-labels:
-    description: 'Comma-separated labels for a project this run creates (needs project; at most 20). An existing project keeps its labels.'
+    description: 'Comma-separated labels for a project this run creates (needs project; at most 20, each of letters, digits and @ # . _ : / + -). An existing project keeps its labels.'
     required: false
     default: ''
   build-from-source:

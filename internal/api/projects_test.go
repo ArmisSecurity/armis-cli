@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -217,6 +218,30 @@ func TestClient_CreateProject(t *testing.T) {
 		}
 		if p.ProjectID != "p_new" || p.Source == nil || *p.Source != "cli" {
 			t.Errorf("unexpected project: %+v", p)
+		}
+	})
+
+	// The scan filters go as the API declares them; an empty list is sent as
+	// [], which suppresses nothing, where null would inherit the tenant's.
+	t.Run("posts the scan filters", func(t *testing.T) {
+		t.Parallel()
+		var gotBody []byte
+		srv := testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			gotBody, _ = io.ReadAll(r.Body)
+			testutil.JSONResponse(t, w, http.StatusCreated, model.Project{ProjectID: "p_new", Name: "svc"})
+		})
+		threshold := "medium"
+		paths := []string{"tests/", "vendor/**"}
+		req := model.ProjectCreateRequest{Name: "svc", ProjectType: model.ProjectTypeCICD, Tags: []string{"x"},
+			SeverityThreshold: &threshold, PathExcludes: &paths,
+			Suppressions: &model.ProjectSuppressions{Severities: []string{"low"}, Categories: []string{}, CWEs: []int{79}}}
+		if _, err := newProjectsClient(t, srv.URL).CreateProject(context.Background(), testProjectsTenant, req); err != nil {
+			t.Fatalf("CreateProject failed: %v", err)
+		}
+		want := `{"name":"svc","project_type":"ci_cd","tags":["x"],"severity_threshold":"medium",` +
+			`"suppressions":{"severities":["low"],"categories":[],"cwes":[79]},"path_excludes":["tests/","vendor/**"]}`
+		if string(gotBody) != want {
+			t.Errorf("body = %s\nwant   %s", gotBody, want)
 		}
 	})
 
@@ -452,19 +477,23 @@ func TestClient_ProjectsDecodeError(t *testing.T) {
 func TestParseAppSecError_KeepsTheFieldsA422Names(t *testing.T) {
 	t.Parallel()
 	body := `{"detail":[{"type":"extra_forbidden","loc":["body","tags"],"msg":"Extra inputs are not permitted"},` +
-		`{"type":"string_too_long","loc":["body","name"],"msg":"String should have at most 64 characters"}]}`
+		`{"type":"string_too_long","loc":["body","name"],"msg":"String should have at most 64 characters"},` +
+		`{"type":"extra_forbidden","loc":["body","suppressions","cwes"],"msg":"Extra inputs are not permitted"},` +
+		`{"type":"extra_forbidden","loc":["body","suppressions","categories"],"msg":"Extra inputs are not permitted"}]}`
 	got := parseAppSecError(http.StatusUnprocessableEntity, []byte(body))
-	if len(got.Invalid) != 2 || got.Invalid[0] != (InvalidField{Field: "tags", Type: "extra_forbidden"}) {
+	if len(got.Invalid) != 4 || got.Invalid[0] != (InvalidField{Field: "tags", Type: "extra_forbidden"}) ||
+		got.Invalid[2] != (InvalidField{Field: "suppressions.cwes", Type: "extra_forbidden"}) {
 		t.Fatalf("invalid = %+v", got.Invalid)
 	}
-	if !got.RefusesField("tags") || got.RefusesField("name") || got.RefusesField("schedule") {
-		t.Errorf("RefusesField is wrong for %+v", got.Invalid)
+	// A nested field is refused by its top level; a field with another error isn't refused.
+	if refused := got.RefusedFields(); !slices.Equal(refused, []string{"tags", "suppressions"}) {
+		t.Errorf("RefusedFields = %q for %+v", refused, got.Invalid)
 	}
 	if !strings.Contains(got.Detail, "tags: Extra inputs are not permitted") {
 		t.Errorf("detail = %q", got.Detail)
 	}
 	conflict := &AppSecError{StatusCode: http.StatusConflict, Invalid: got.Invalid}
-	if conflict.RefusesField("tags") || (*AppSecError)(nil).RefusesField("tags") {
+	if conflict.RefusedFields() != nil || (*AppSecError)(nil).RefusedFields() != nil {
 		t.Error("only a 422 refuses a field")
 	}
 }

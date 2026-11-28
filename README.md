@@ -752,43 +752,78 @@ and `GO_PIPELINE_NAME`. Setting `CI` (or `CONTINUOUS_INTEGRATION`) to `false`,
 Later scans with the same name reuse it and never create a duplicate.
 A CLI project has no git integration behind it. It is listed with source
 `cli`, whether you scanned a git repository, a plain folder or a monorepo
-subfolder. Names are case-sensitive. If the only existing project differs
-from your name by case (`Checkout-Service` vs `checkout-service`), the scan
-stops instead of creating a near-duplicate. Finding or creating a project
-needs credentials with the `admin` or `developer` role.
+subfolder. Armis compares project names ignoring case, so a project can't be
+created next to one whose name differs from it only by case. When the only
+existing project differs from your name by case (`Checkout-Service` vs
+`checkout-service`), the scan stops and names the existing spelling to pass to
+`--project`. Finding or creating a project needs credentials with the `admin`
+or `developer` role.
 
-**Setting up a new project.** When the project doesn't exist yet and the scan
-runs in a terminal (a `--report` run on your machine, not CI), the CLI asks
-first: *Set up now*, *Use defaults* or *Cancel*.
+**Setting up a new project.** Unless you set it up in a terminal (below), a
+project the scan creates gets the scan filters of the scanned folder's root
+`.armisignore`, so the project and the file agree:
+
+- its path patterns are the project's path excludes;
+- its `category:` and `cwe:` lines are the findings it suppresses;
+- severity lines that hide everything below a severity are its minimum
+  severity (`severity:LOW` and `severity:INFO` are a minimum of Medium), and
+  any others are severities it suppresses.
+
+`rule:` lines, and nested `.armisignore` files, have no project setting: they
+stay in the files only. A folder without an `.armisignore`, or with one that
+states no filter, gets a project with no filters of its own, which uses the
+tenant's.
+
+When the project doesn't exist yet and the scan runs in a terminal (a
+`--report` run on your machine, not CI), the CLI asks first: *Set up now*, *Use
+defaults* or *Cancel*.
 
 *Set up now* asks, one question at a time, what the AppSec UI asks when it
 creates a CLI project:
 
-- the minimum severity (Medium unless you pick another); findings below it are
-  still scanned, but hidden from reports and `--fail-on`;
+- the minimum severity; findings below it are still scanned, but hidden from
+  reports and `--fail-on`;
 - path excludes, in gitignore syntax (`!` re-includes);
 - findings to suppress, by severity, by scanner category and by CWE;
 - the project's labels.
 
-A summary shows the labels and the exact lines it will write; then *Create the
-project*, *Edit* or *Cancel*. The filters go to the scanned folder's
-`.armisignore`: a new file, or a block appended to yours, whose lines are kept.
-The project is created with its labels, and this scan already applies the
-filters. Commit `.armisignore` so CI scans apply them too. No filter is sent to
-Armis: the `.armisignore` is where a CLI project's filters live.
+Each filter question starts from what your `.armisignore` states, and its
+title notes that the answer also goes to `.armisignore`. Without the file, the
+minimum severity starts at Medium and the others empty. The labels are stored
+on the project only. Enter keeps an answer, and `-` empties it.
 
-Questions your `.armisignore` already answers are skipped. A `severity:` line
-answers both severity questions, any path pattern answers the path excludes,
-and a `category:` or `cwe:` line answers its own question.
+A summary shows the settings sent to Armis and the exact changes to
+`.armisignore`; then *Create the project*, *Edit* or *Cancel*. On *Create*:
 
-*Use defaults* creates the project as is. *Cancel* (or Ctrl+C in a question)
-creates and uploads nothing, and exits `130`.
+- the project is created with the answers;
+- `.armisignore` changes to state the same filters. New ones are appended in a
+  marked block. One you took out is commented out in place, after a marker
+  that names the project and the date, and never deleted. Your other lines are
+  kept;
+- this scan already applies them. Commit `.armisignore`, so CI scans apply
+  them too.
+
+*Use defaults* creates the project with the filters of `.armisignore` as it
+is, and leaves the file as it is. *Cancel* (or Ctrl+C in a question) creates
+and uploads nothing, and exits `130`.
 
 In CI, without a terminal, or with `--no-input` (or `ARMIS_NO_INPUT=1`), the
-CLI asks nothing. `--project-label <label>` labels a project the run creates.
-Repeat it or separate labels with commas; at most 20 of 64 characters each.
-An existing project keeps its labels: when the ones you pass differ, the CLI
-warns and changes nothing.
+CLI asks nothing: the project gets the filters of `.armisignore` as it is, and
+the file is left as it is. When the project can't take them as they are (more
+than 200 path patterns, or one longer than 256 characters), the run fails
+before anything is created or uploaded: trim the file, or set the project up
+once from a terminal, where you choose what to keep. A run never changes an
+existing project.
+
+`--project-label <label>` labels a project the run creates. Repeat it or
+separate labels with commas: at most 20, each of up to 64 letters, digits and
+`@ # . _ : / + -`, starting with a letter, a digit, `@` or `#`. A label Armis
+would refuse fails before anything is uploaded. An existing project keeps its
+labels: when the ones you pass differ, the CLI warns and changes nothing.
+
+An Armis server that takes no labels or filters on a new project creates it
+without them, and the CLI warns; `.armisignore` still applies its filters to
+the CLI's scans.
 
 **Runs.** Once the scan starts, the CLI prints the run Armis recorded it as
 (`Recorded as run s_... of project checkout-service`). The run is filed under
@@ -802,7 +837,9 @@ still records the runs that name it. When Armis records no
 run, the scan still runs and gates as usual, and the CLI says why:
 
 - the tenant does not record CLI scans as project runs yet;
-- the project is archived (resume it in Armis to record runs again);
+- the project is archived (an admin can resume it with the AppSec API's
+  `POST /api/v1/appsec/projects/{project_id}:resume`, so it records runs
+  again);
 - the project is not a CLI project, such as one bound to a repository by a
   git integration (name a project of its own for CLI scans);
 - the project was deleted after the scan found it.
@@ -838,10 +875,10 @@ It exits `2` (results incomplete) when:
 
 A server that keeps no findings history for CLI runs, or a run recorded before
 it did, is read the way an unpublished scan is. A recorded run's findings hold
-what the findings history keeps: no columns, fix proposals or OWASP titles, no
-`is_valid` (whether the verifier held the finding or its fix valid is left out),
-and text within the history's caps (description 16 KiB, details and patch
-32 KiB, snippet 8 KiB, 20 URLs). A finding's category is its type's, so one the
+what the findings history keeps: no columns or fix proposals, OWASP titles
+only from a server that names them, no `is_valid` (whether the verifier held
+the finding or its fix valid is left out), and text within the history's caps
+(description 16 KiB, details and patch 32 KiB, snippet 8 KiB, 20 URLs). A finding's category is its type's, so one the
 normalizer filed under `POLICY_VIOLATION` or `UNKNOWN` gets another SARIF
 `ruleId` than on an unpublished scan. `--debug` prints the project's scan
 filters, written as an `.armisignore`.
@@ -1054,7 +1091,7 @@ Notes:
 - On a server that predates BOM-only scans, the command exits 1 after the
   upload with
   `this Armis server does not support BOM-only scans yet; run: armis-cli scan repo|image <target> [tenant flags] [upload flags] --bom <types> [--bom-format <format>] [--bom-output <dir>]`.
-  The command after `run: ` is the matching `scan repo` or `scan image` with
+  The command after `run:` is the matching `scan repo` or `scan image` with
   `--bom`, which runs a security scan as well. It names the target, the
   `--tenant-id`, `--region`, `--dev`, `--scan-timeout` and `--upload-timeout`
   flags you typed, `--include-files`,

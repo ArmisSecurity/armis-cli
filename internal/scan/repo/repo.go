@@ -126,10 +126,10 @@ func (s *Scanner) WithBranch(branch string) *Scanner {
 }
 
 // ProjectResolver finds or creates the project a published scan is recorded
-// on, and returns its id and the run's trigger. It gets what the scan's
-// .armisignore files hold, for a first-time project setup, and reports
-// whether it changed the root .armisignore: the scan then reloads it, so the
-// setup's filters already apply to this scan.
+// on, and returns its id and the run's trigger. It gets what the scan's root
+// .armisignore holds, for a first-time project setup, and reports whether it
+// changed that file: the scan then reloads it, so the setup's filters already
+// apply to this scan.
 type ProjectResolver func(ctx context.Context, ignore IgnoreSummary) (projectID, trigger string, ignoreChanged bool, err error)
 
 // WithProjectResolver publishes the scan to the project resolve returns. Scan
@@ -459,7 +459,7 @@ func (s *Scanner) planUpload(absPath string, warn bool) (*uploadPlan, error) {
 			return nil, fmt.Errorf("failed to load .armisignore: %w", loadErr)
 		}
 		plan.suppressionConfig = suppCfg
-		plan.ignore = summarizeIgnore(absPath, ignoreMatcher, suppCfg)
+		plan.ignore = summarizeIgnore(absPath)
 
 		rawSize, sizeErr := calculateDirSize(absPath, s.includeTests, ignoreMatcher)
 		if sizeErr != nil {

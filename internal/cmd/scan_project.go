@@ -112,10 +112,22 @@ func announceProject(res *project.Resolution, decision project.Decision) {
 		withLabels = " " + styles.MutedText.Render("with labels "+strings.Join(res.Labels, ", "))
 	}
 	fmt.Fprintf(os.Stderr, "%s %s %s%s\n", styles.MutedText.Render(verb), name, detail, withLabels)
+	if res.Filters != nil {
+		var parts []string
+		for _, s := range filterSettings(*res.Filters, res.FiltersSkipped) {
+			parts = append(parts, strings.ToLower(s[0][:1])+s[0][1:]+": "+s[1])
+		}
+		if len(parts) > 0 {
+			fmt.Fprintln(os.Stderr, styles.MutedText.Render("Its scan filters: "+strings.Join(parts, "; ")))
+		}
+	}
 	if warning != "" {
 		cli.PrintWarning(warning)
 	}
 	if skipped := labelsSkippedWarning(res); skipped != "" {
+		cli.PrintWarning(skipped)
+	}
+	if skipped := filtersSkippedWarning(res); skipped != "" {
 		cli.PrintWarning(skipped)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/ArmisSecurity/armis-cli/internal/api"
@@ -52,15 +53,31 @@ type Resolution struct {
 	Created bool
 	// Labels are the labels the project was created with.
 	Labels []string
+	// Filters are the scan filters the project was created with, except the
+	// FiltersSkipped, which the server took none of; nil when it was created
+	// without any.
+	Filters        *Filters
+	FiltersSkipped []string
 	// Setup is what the first-time setup decided, when Resolve ran it (also
-	// when another run then created the project first: its filters still
-	// belong to the repository).
+	// when another run then created the project first, and so applied none
+	// of it).
 	Setup *Setup
 	// LabelsSkipped says why the labels asked for were not applied (one of
 	// the LabelsSkipped* reasons), and RequestedLabels holds them.
 	LabelsSkipped   string
 	RequestedLabels []string
 }
+
+// The create fields that hold a project's scan filters (Resolution.
+// FiltersSkipped names those a server took none of).
+const (
+	FieldSeverityThreshold = "severity_threshold"
+	FieldSuppressions      = "suppressions"
+	FieldPathExcludes      = "path_excludes"
+)
+
+// fieldTags is the create field that holds a project's labels.
+const fieldTags = "tags"
 
 // Why the labels asked for were not applied (Resolution.LabelsSkipped).
 const (
@@ -81,8 +98,8 @@ type ResolveOptions struct {
 	// Configure, when set, runs the first-time setup once Resolve knows it
 	// is about to create the project, and returns its labels and filters (a
 	// nil Setup is the defaults: Labels, and no filters). It is never called
-	// for an existing project. ErrSetupCancelled stops the resolution before
-	// anything is created.
+	// for an existing project. An error, ErrSetupCancelled among them, stops
+	// the resolution before anything is created.
 	Configure func(ctx context.Context, name string) (*Setup, error)
 }
 
@@ -92,9 +109,14 @@ type ResolveOptions struct {
 func (r *Resolution) StatusWarning() string {
 	switch {
 	case r.Project.Status == model.ProjectStatusArchived:
+		id := r.Project.ProjectID
+		if !api.IsValidProjectID(id) {
+			id = "{project_id}"
+		}
 		return fmt.Sprintf("project %q is archived: this scan still runs and gates, "+
-			"but it is not recorded as a run; resume the project in Armis to record runs again "+
-			"(an archived project keeps its name reserved)", r.Project.Name)
+			"but it is not recorded as a run. An admin can resume the project through the AppSec API "+
+			"(POST /api/v1/appsec/projects/%s:resume) so it records runs again "+
+			"(an archived project keeps its name reserved)", r.Project.Name, id)
 	case r.Project.ProjectType != "" && r.Project.ProjectType != model.ProjectTypeCICD:
 		return fmt.Sprintf("project %q is not a CLI project (it is a %s project): this scan still "+
 			"runs and gates, but Armis records CLI scans only as runs of a CLI project; "+
@@ -105,8 +127,9 @@ func (r *Resolution) StatusWarning() string {
 }
 
 // CaseMismatchError reports that no project has the exact name, but some
-// differ from it only in case. Project names are case-sensitive and such
-// projects share a slug, so creating one would add a near-duplicate.
+// differ from it only in case. Armis compares project names ignoring case, so
+// it would refuse to create the name; and a scan publishes to another spelling
+// only when the user names it.
 type CaseMismatchError struct {
 	Name     string
 	Existing []string
@@ -118,15 +141,16 @@ func (e *CaseMismatchError) Error() string {
 		quoted[i] = fmt.Sprintf("%q", n)
 	}
 	return fmt.Sprintf("no project is named %q, but %s differs only in case. "+
-		"Project names are case-sensitive, so publishing would create a near-duplicate project. "+
-		"Use --project %s to publish to the existing project, or choose a distinct name",
-		e.Name, strings.Join(quoted, ", "), e.Existing[0])
+		"Armis compares project names ignoring case, so it can't create %q next to it. "+
+		"Use --project %s to publish to the existing project, or choose a name that differs by more than case",
+		e.Name, strings.Join(quoted, ", "), e.Name, e.Existing[0])
 }
 
-// Resolve returns the tenant's project named exactly name (case-sensitive, as
-// the API compares names), creating it when no project has that name. A
-// created project is a ci_cd project, which has no repository binding and
-// which the API labels with source "cli" — so a folder that is not a git
+// Resolve returns the tenant's project named exactly name, case included,
+// creating it when no project's name matches it. A name that matches existing
+// ones only ignoring case is refused with a *CaseMismatchError, which names
+// them. A created project is a ci_cd project, which has no repository binding
+// and which the API labels with source "cli" — so a folder that is not a git
 // repository gets the same kind of project as one that is.
 //
 // The name is validated with ValidateName first, whatever the caller already
@@ -164,13 +188,20 @@ func Resolve(ctx context.Context, client API, tenantID, name string, opts Resolv
 			labels = setup.Labels
 		}
 	}
-	// Normalized here too, so a create never carries labels past the API's
-	// limits, whoever built them.
+	// Checked here too, so a create never carries labels or filters past the
+	// API's limits, whoever built them.
 	if labels, err = NormalizeLabels(labels); err != nil {
 		return nil, fmt.Errorf("invalid project labels: %w", err)
 	}
+	var filters *Filters
+	if setup != nil && setup.Filters != nil {
+		if err := setup.Filters.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid project scan filters: %w", err)
+		}
+		filters = setup.Filters
+	}
 
-	created, skipped, err := create(ctx, client, tenantID, name, labels)
+	created, refused, err := create(ctx, client, tenantID, name, labels, filters)
 	if err == nil {
 		// Without a valid id the scan would go out unpublished (an empty
 		// project_id is omitted) while the CLI reported the project.
@@ -179,10 +210,18 @@ func Resolve(ctx context.Context, client API, tenantID, name string, opts Resolv
 				created.ProjectID)
 		}
 		res := &Resolution{Project: *created, Created: true, Setup: setup}
-		if skipped {
+		if slices.Contains(refused, fieldTags) {
 			res.LabelsSkipped, res.RequestedLabels = LabelsSkippedUnsupported, labels
 		} else {
 			res.Labels = labels
+		}
+		if filters != nil {
+			res.Filters = filters
+			for _, field := range []string{FieldSeverityThreshold, FieldSuppressions, FieldPathExcludes} {
+				if slices.Contains(refused, field) {
+					res.FiltersSkipped = append(res.FiltersSkipped, field)
+				}
+			}
 		}
 		return res, nil
 	}
@@ -218,19 +257,51 @@ func Resolve(ctx context.Context, client API, tenantID, name string, opts Resolv
 	return nil, explain(err, tenantID, "create")
 }
 
-// create creates the project as a ci_cd project with labels. A server that
-// takes no labels on create (a 422 refusing tags) gets the project without
-// them: skipped is then true.
-func create(ctx context.Context, client API, tenantID, name string, labels []string) (*model.Project, bool, error) {
+// create creates the project as a ci_cd project with labels and, unless
+// filters is nil, its scan filters. A server that predates some of those
+// fields refuses them (a 422 extra_forbidden): the create is retried without
+// them, and refused names them.
+func create(ctx context.Context, client API, tenantID, name string, labels []string, filters *Filters) (*model.Project, []string, error) {
 	req := model.ProjectCreateRequest{Name: name, ProjectType: model.ProjectTypeCICD, Tags: labels}
-	created, err := client.CreateProject(ctx, tenantID, req)
-	var apiErr *api.AppSecError
-	if err != nil && len(labels) > 0 && errors.As(err, &apiErr) && apiErr.RefusesField("tags") {
-		req.Tags = nil
-		created, err = client.CreateProject(ctx, tenantID, req)
-		return created, err == nil, err
+	if filters != nil {
+		req.SeverityThreshold, req.Suppressions, req.PathExcludes = filters.createFields()
 	}
-	return created, false, err
+	var refused []string
+	for {
+		created, err := client.CreateProject(ctx, tenantID, req)
+		var apiErr *api.AppSecError
+		if err == nil || !errors.As(err, &apiErr) {
+			return created, refused, err
+		}
+		// Each retry drops at least one field, so there are at most four.
+		dropped := dropRefused(&req, apiErr.RefusedFields())
+		if len(dropped) == 0 {
+			return nil, refused, err
+		}
+		refused = append(refused, dropped...)
+	}
+}
+
+// dropRefused clears the optional fields of req that fields names, and
+// returns those it cleared.
+func dropRefused(req *model.ProjectCreateRequest, fields []string) []string {
+	var dropped []string
+	for _, field := range fields {
+		switch {
+		case field == fieldTags && req.Tags != nil:
+			req.Tags = nil
+		case field == FieldSeverityThreshold && req.SeverityThreshold != nil:
+			req.SeverityThreshold = nil
+		case field == FieldSuppressions && req.Suppressions != nil:
+			req.Suppressions = nil
+		case field == FieldPathExcludes && req.PathExcludes != nil:
+			req.PathExcludes = nil
+		default:
+			continue
+		}
+		dropped = append(dropped, field)
+	}
+	return dropped
 }
 
 // lookupResult is what a name lookup found.
