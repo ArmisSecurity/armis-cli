@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -191,6 +192,7 @@ type keptFields struct {
 	CodeSnippet             string
 	SnippetStartLine        int
 	CVEs, CWEs              []string
+	OWASPCategories         []model.OWASPCategory
 	FindingCategory         string
 	Description             string
 	LongDescriptionMarkdown string
@@ -204,7 +206,7 @@ func kept(f model.Finding) keptFields {
 	k := keptFields{
 		Type: f.Type, Severity: f.Severity, File: f.File, StartLine: f.StartLine, EndLine: f.EndLine,
 		CodeSnippet: f.CodeSnippet, SnippetStartLine: f.SnippetStartLine, CVEs: f.CVEs, CWEs: f.CWEs,
-		FindingCategory: f.FindingCategory, Description: f.Description,
+		OWASPCategories: f.OWASPCategories, FindingCategory: f.FindingCategory, Description: f.Description,
 		LongDescriptionMarkdown: f.LongDescriptionMarkdown, URLs: f.URLs,
 	}
 	if f.Type == model.FindingTypeSecret {
@@ -431,6 +433,64 @@ func TestApplySuppression_LeavesTheServersSuppressions(t *testing.T) {
 			if !f.Suppressed || f.SuppressionInfo.Source != "armisignore" {
 				t.Errorf("the secret wasn't suppressed locally: %+v", f.SuppressionInfo)
 			}
+		}
+	}
+}
+
+// The classification titles the OWASP categories the identifiers name, so an
+// untitled finding is titled as on an unpublished scan. A server that serves
+// no classification leaves them untitled, as before.
+func TestConvertProjectRunFindings_TitlesTheOWASPCategories(t *testing.T) {
+	str := func(s string) *string { return &s }
+	identifiers := model.RunFindingIdentifiers{CWEs: []string{"CWE-89"}, OWASP: []string{"A03:2021", "A04:2021"}}
+	untitled := func(classification *model.RunFindingClassification) model.Finding {
+		t.Helper()
+		rows := []model.RunFinding{{FindingID: "f_1", Type: "sast", Severity: "high",
+			Detail: &model.RunFindingDetail{Identifiers: identifiers, Classification: classification}}}
+		findings, _ := convertProjectRunFindings(rows, false, false)
+		return findings[0]
+	}
+
+	got := untitled(&model.RunFindingClassification{
+		OWASPCategories: []model.RunFindingOWASPCategory{{ID: "A03:2021", Title: str("Injection")}, {ID: "A99:2021", Title: str("Other")}},
+		CWEs:            []model.RunFindingCWE{{ID: "CWE-89", Name: str("SQL Injection")}},
+	})
+	want := []model.OWASPCategory{{ID: "A03:2021", Title: "Injection"}, {ID: "A04:2021"}}
+	if !reflect.DeepEqual(got.OWASPCategories, want) || got.Title != "Injection (CWE-89)" {
+		t.Errorf("classified: categories %+v, title %q", got.OWASPCategories, got.Title)
+	}
+	// The CWEs keep the identifiers' ids: they make the SARIF ruleId.
+	if !reflect.DeepEqual(got.CWEs, []string{"CWE-89"}) {
+		t.Errorf("CWEs = %q", got.CWEs)
+	}
+
+	got = untitled(nil)
+	if !reflect.DeepEqual(got.OWASPCategories, []model.OWASPCategory{{ID: "A03:2021"}, {ID: "A04:2021"}}) || got.Title == "Injection (CWE-89)" {
+		t.Errorf("no classification: categories %+v, title %q", got.OWASPCategories, got.Title)
+	}
+}
+
+// A classification list of a shape the CLI doesn't expect reads as none, and
+// the rest of the row as before.
+func TestRunFindingDetail_AnUnexpectedClassificationReadsAsNone(t *testing.T) {
+	for _, tt := range []struct {
+		raw         string
+		owasp, cwes int
+	}{
+		{`{"cwes": [{"id": 89, "name": "SQL Injection"}], "owasp_categories": [{"id": "A03:2021", "title": "Injection"}]}`, 1, 0},
+		{`{"cwes": [{"id": "CWE-89", "name": null}], "owasp_categories": {"A03:2021": "Injection"}}`, 0, 1},
+		{`"A03:2021"`, 0, 0},
+		{`[]`, 0, 0},
+		{`{}`, 0, 0},
+	} {
+		var detail model.RunFindingDetail
+		body := `{"identifiers": {"owasp": ["A03:2021"]}, "classification": ` + tt.raw + `}`
+		if err := json.Unmarshal([]byte(body), &detail); err != nil {
+			t.Fatalf("%s: decode failed: %v", tt.raw, err)
+		}
+		c := detail.Classification
+		if c == nil || len(c.OWASPCategories) != tt.owasp || len(c.CWEs) != tt.cwes || len(detail.Identifiers.OWASP) != 1 {
+			t.Errorf("%s: detail = %+v, classification %+v", tt.raw, detail, c)
 		}
 	}
 }

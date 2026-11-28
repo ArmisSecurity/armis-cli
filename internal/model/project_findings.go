@@ -1,5 +1,7 @@
 package model
 
+import "encoding/json"
+
 // A recorded project run's findings, as the AppSec findings route serves them:
 // GET /api/v1/appsec/projects/{project_id}/scans/{run_id}/findings with
 // expand=detail. Only the fields the CLI reads are declared; the API may add
@@ -119,6 +121,9 @@ type RunFindingDetail struct {
 	DetailsMarkdown *string                   `json:"details_markdown"`
 	Location        *RunFindingDetailLocation `json:"location"`
 	Identifiers     RunFindingIdentifiers     `json:"identifiers"`
+	// Classification names the identifiers: the OWASP categories' titles and
+	// the CWEs' names. A server before it sends none.
+	Classification *RunFindingClassification `json:"classification"`
 	// Exploitability is low, medium, high or null.
 	Exploitability *string                `json:"exploitability"`
 	Evidence       *RunFindingEvidence    `json:"evidence"`
@@ -140,6 +145,47 @@ type RunFindingIdentifiers struct {
 	CVEs  []string `json:"cves"`
 	CWEs  []string `json:"cwes"`
 	OWASP []string `json:"owasp"`
+}
+
+// RunFindingClassification is a finding's OWASP categories, with their titles,
+// and its CWEs, with their names.
+type RunFindingClassification struct {
+	OWASPCategories []RunFindingOWASPCategory `json:"owasp_categories"`
+	CWEs            []RunFindingCWE           `json:"cwes"`
+}
+
+// UnmarshalJSON reads each list it can't decode as none: a classification
+// only names what the identifiers hold, so a shape the CLI doesn't expect must
+// not fail the read of the run's findings.
+func (c *RunFindingClassification) UnmarshalJSON(data []byte) error {
+	*c = RunFindingClassification{}
+	var raw struct {
+		OWASPCategories json.RawMessage `json:"owasp_categories"`
+		CWEs            json.RawMessage `json:"cwes"`
+	}
+	if json.Unmarshal(data, &raw) != nil {
+		return nil
+	}
+	if json.Unmarshal(raw.OWASPCategories, &c.OWASPCategories) != nil {
+		c.OWASPCategories = nil
+	}
+	if json.Unmarshal(raw.CWEs, &c.CWEs) != nil {
+		c.CWEs = nil
+	}
+	return nil
+}
+
+// RunFindingOWASPCategory is an OWASP category, such as A03:2021, with its
+// title.
+type RunFindingOWASPCategory struct {
+	ID    string  `json:"id"`
+	Title *string `json:"title"`
+}
+
+// RunFindingCWE is a CWE, such as CWE-89, with its name.
+type RunFindingCWE struct {
+	ID   string  `json:"id"`
+	Name *string `json:"name"`
 }
 
 // SnippetHiddenSensitive is the RunFindingEvidence.SnippetHiddenReason of a
