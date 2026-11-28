@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -271,6 +273,46 @@ func TestClient_CreateProject(t *testing.T) {
 			t.Errorf("message = %q", err.Error())
 		}
 	})
+}
+
+// Built as in production, the client waits out a 429 on an AppSec call and
+// sends it again, body included, so a create the rate limit refused isn't lost.
+func TestClient_CreateProjectWaitsOutRateLimit(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var bodies []string
+	srv := testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		testutil.JSONResponse(t, w, http.StatusCreated, model.Project{ProjectID: "p_new", Name: "svc"})
+	})
+	c, err := NewClient(srv.URL, testutil.NewTestAuthProvider(t.Name()), false, time.Minute, WithAllowLocalURLs(true))
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	p, err := c.CreateProject(context.Background(), testProjectsTenant,
+		model.ProjectCreateRequest{Name: "svc", ProjectType: model.ProjectTypeCICD})
+	if err != nil {
+		t.Fatalf("CreateProject failed: %v", err)
+	}
+	if p.ProjectID != "p_new" || calls.Load() != 2 {
+		t.Fatalf("got %+v after %d calls, want p_new after 2", p, calls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := `{"name":"svc","project_type":"ci_cd"}`
+	if len(bodies) != 2 || bodies[0] != want || bodies[1] != want {
+		t.Errorf("bodies = %q, want both %s", bodies, want)
+	}
 }
 
 func TestClient_GetProject(t *testing.T) {

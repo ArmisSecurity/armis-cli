@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ArmisSecurity/armis-cli/internal/cli"
 	"github.com/ArmisSecurity/armis-cli/internal/httpclient"
 	"github.com/ArmisSecurity/armis-cli/internal/model"
 	"github.com/ArmisSecurity/armis-cli/internal/util"
@@ -244,6 +245,9 @@ func NewClient(baseURL string, authProvider AuthHeaderProvider, debug bool, uplo
 		RetryWaitMin: 1 * time.Second,
 		RetryWaitMax: 10 * time.Second,
 		Timeout:      60 * time.Second,
+		OnRateLimit: func(wait time.Duration) {
+			cli.PrintWarningf("Armis is rate-limiting requests from this machine; retrying in %s", wait.Round(time.Second))
+		},
 	})
 
 	uploadHTTPClient := httpclient.NewClient(httpclient.Config{
