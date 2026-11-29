@@ -34,6 +34,14 @@ func TestNormalizeLabels(t *testing.T) {
 	if _, err := NormalizeLabels([]string{strings.Repeat("a", MaxLabelLength)}); err != nil {
 		t.Errorf("a label of exactly %d characters: %v", MaxLabelLength, err)
 	}
+	// Repeats don't count toward the limit; the 21st distinct label is refused.
+	repeated := append(append([]string{}, many[:MaxLabels]...), many[:MaxLabels]...)
+	if got, err := NormalizeLabels(repeated); err != nil || len(got) != MaxLabels {
+		t.Errorf("%d labels, each twice: %d kept, %v", MaxLabels, len(got), err)
+	}
+	if _, err := NormalizeLabels(many); err == nil || err.Error() != "more than 20 labels: a project takes at most 20" {
+		t.Errorf("the 21st distinct label: %v", err)
+	}
 }
 
 // Labels follow the API's rule, ^[A-Za-z0-9@#][A-Za-z0-9@#._:/+-]*$, so a
@@ -98,8 +106,13 @@ func TestParseCWEs(t *testing.T) {
 	for i := range ids {
 		ids[i] = fmt.Sprint(i + 1)
 	}
-	if _, err := ParseCWEs(strings.Join(ids, ",")); err == nil {
-		t.Errorf("%d CWEs: expected an error", len(ids))
+	if _, err := ParseCWEs(strings.Join(ids, ",")); err == nil || err.Error() != "more than 100 CWEs: a project takes at most 100" {
+		t.Errorf("%d CWEs: %v", len(ids), err)
+	}
+	// Repeats don't count toward the limit.
+	repeated := strings.Join(append(append([]string{}, ids[:MaxSetupCWEs]...), ids[:MaxSetupCWEs]...), ",")
+	if got, err := ParseCWEs(repeated); err != nil || len(got) != MaxSetupCWEs {
+		t.Errorf("%d CWEs, each twice: %d kept, %v", MaxSetupCWEs, len(got), err)
 	}
 }
 
@@ -149,6 +162,34 @@ func TestParsePathExcludes(t *testing.T) {
 	// The API counts characters, not bytes.
 	if _, err := ParsePathExcludes(strings.Repeat("é", MaxPathExcludeLength)); err != nil {
 		t.Errorf("%d characters of two bytes: %v", MaxPathExcludeLength, err)
+	}
+}
+
+// Repeats don't count toward the limit, and each pattern keeps its last
+// place; the 201st distinct pattern is refused however many repeats came first.
+func TestParsePathExcludes_RepeatsAndTheLimit(t *testing.T) {
+	var parts []string
+	for round := 0; round < 50; round++ {
+		for i := 0; i < MaxPathExcludes; i++ {
+			parts = append(parts, fmt.Sprintf("dir%d/", i))
+		}
+	}
+	parts = append(parts, "dir0/")
+	got, err := ParsePathExcludes(strings.Join(parts, ", "))
+	if err != nil || len(got) != MaxPathExcludes || got[0] != "dir1/" || got[len(got)-1] != "dir0/" {
+		t.Fatalf("%d repeated patterns: %d kept, first %q, last %q, %v", len(parts), len(got), got[0], got[len(got)-1], err)
+	}
+	_, err = ParsePathExcludes(strings.Join(append(parts, "one-more/"), ", "))
+	if err == nil || err.Error() != "more than 200 path excludes: a project takes at most 200" {
+		t.Errorf("the 201st distinct pattern: %v", err)
+	}
+	// Up to as much as an .armisignore may hold is read; more is refused unread.
+	if got, err := ParsePathExcludes(strings.Repeat("a/, ", maxPathExcludesAnswer/4)); err != nil || !slices.Equal(got, []string{"a/"}) {
+		t.Errorf("%d bytes of one repeated pattern: %q, %v", maxPathExcludesAnswer, got, err)
+	}
+	if _, err := ParsePathExcludes(strings.Repeat("a/, ", maxPathExcludesAnswer/4+1)); err == nil ||
+		!strings.Contains(err.Error(), "bytes of path excludes: at most 1048576 are read") {
+		t.Errorf("past %d bytes: %v", maxPathExcludesAnswer, err)
 	}
 }
 

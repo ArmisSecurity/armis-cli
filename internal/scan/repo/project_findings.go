@@ -240,7 +240,9 @@ func owaspCategories(ids []string, classification *model.RunFindingClassificatio
 			}
 		}
 	}
+	// armis:ignore cwe:770 reason:ids are a finding's OWASP ids from the AppSec response, which doAppSec reads through io.LimitReader(MaxAPIResponseSize), so they are bounded at 50 MB
 	categories := make([]model.OWASPCategory, 0, len(ids))
+	// armis:ignore cwe:770 reason:the same 50 MB bound: ids come from the AppSec response doAppSec reads through io.LimitReader
 	for _, id := range ids {
 		categories = append(categories, model.OWASPCategory{ID: id, Title: titles[id]})
 	}

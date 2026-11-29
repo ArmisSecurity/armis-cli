@@ -272,12 +272,12 @@ func NormalizeLabels(raw []string) ([]string, error) {
 			if err := checkLabel(label); err != nil {
 				return nil, err
 			}
+			if len(out) == MaxLabels {
+				return nil, fmt.Errorf("more than %d labels: a project takes at most %d", MaxLabels, MaxLabels)
+			}
 			seen[label] = true
 			out = append(out, label)
 		}
-	}
-	if len(out) > MaxLabels {
-		return nil, fmt.Errorf("%d labels: a project takes at most %d", len(out), MaxLabels)
 	}
 	return out, nil
 }
@@ -378,23 +378,31 @@ func ParseCWEs(v string) ([]int, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !seen[n] {
-			seen[n] = true
-			out = append(out, n)
+		if seen[n] {
+			continue
 		}
-	}
-	if len(out) > MaxSetupCWEs {
-		return nil, fmt.Errorf("%d CWEs: a project takes at most %d", len(out), MaxSetupCWEs)
+		if len(out) == MaxSetupCWEs {
+			return nil, fmt.Errorf("more than %d CWEs: a project takes at most %d", MaxSetupCWEs, MaxSetupCWEs)
+		}
+		seen[n] = true
+		out = append(out, n)
 	}
 	sort.Ints(out)
 	return out, nil
 }
 
+// maxPathExcludesAnswer is the most of a path excludes answer read: as much as
+// an .armisignore may hold.
+const maxPathExcludesAnswer = 1 << 20
+
 // ParsePathExcludes splits gitignore patterns on commas and line ends, trimmed
 // and each once, where it last occurs (a later pattern wins in .armisignore).
 // "\," is a comma within a pattern, as JoinPathExcludes writes one.
 func ParsePathExcludes(v string) ([]string, error) {
-	var all []string
+	if len(v) > maxPathExcludesAnswer {
+		return nil, fmt.Errorf("%d bytes of path excludes: at most %d are read", len(v), maxPathExcludesAnswer)
+	}
+	var out []string
 	for _, line := range strings.Split(v, "\n") {
 		for _, part := range splitUnescapedCommas(line) {
 			p := strings.TrimSpace(part)
@@ -404,12 +412,13 @@ func ParsePathExcludes(v string) ([]string, error) {
 			if err := ValidatePathExclude(p); err != nil {
 				return nil, err
 			}
-			all = append(all, p)
+			if i := slices.Index(out, p); i >= 0 {
+				out = slices.Delete(out, i, i+1)
+			} else if len(out) == MaxPathExcludes {
+				return nil, fmt.Errorf("more than %d path excludes: a project takes at most %d", MaxPathExcludes, MaxPathExcludes)
+			}
+			out = append(out, p)
 		}
-	}
-	out := LastOccurrences(all)
-	if len(out) > MaxPathExcludes {
-		return nil, fmt.Errorf("%d path excludes: a project takes at most %d", len(out), MaxPathExcludes)
 	}
 	return out, nil
 }

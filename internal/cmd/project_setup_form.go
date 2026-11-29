@@ -100,6 +100,7 @@ type setupAnswers struct {
 
 // newSetupAnswers are the answers the form starts from: f, and labels.
 func newSetupAnswers(f project.Filters, labels []string) setupAnswers {
+	// armis:ignore cwe:770 reason:f is the root .armisignore's filters, or none without a file, and the loader reads at most 1,000 of the file's lines, so f.CWEs holds at most 1,000 ids
 	cwes := make([]string, len(f.CWEs))
 	for i, n := range f.CWEs {
 		cwes[i] = strconv.Itoa(n)

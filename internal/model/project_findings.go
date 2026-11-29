@@ -203,9 +203,11 @@ func (c *RunFindingClassification) UnmarshalJSON(data []byte) error {
 	if json.Unmarshal(data, &raw) != nil {
 		return nil
 	}
+	// armis:ignore cwe:253 reason:deliberately lenient, as the doc comment says: OWASP titles are display only, so a list the CLI can't decode is read as none
 	if json.Unmarshal(raw.OWASPCategories, &c.OWASPCategories) != nil {
 		c.OWASPCategories = nil
 	}
+	// armis:ignore cwe:253 reason:deliberately lenient, as the doc comment says: CWE names are display only (CWE matching reads Identifiers.CWEs), so a list the CLI can't decode is read as none
 	if json.Unmarshal(raw.CWEs, &c.CWEs) != nil {
 		c.CWEs = nil
 	}

@@ -916,7 +916,7 @@ func TestAskProjectSetup_APrefilledAnswerTheProjectCantTakeIsAskedAgain(t *testi
 		t.Fatalf("ask: %v\n%s", err, out)
 	}
 	for _, want := range []string{"201 path excludes: a project takes at most 200. Set up now lets you choose what to keep.",
-		"201 path excludes: a project takes at most 200\n"} {
+		"more than 200 path excludes: a project takes at most 200\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the form never said %q:\n%s", want, out)
 		}
