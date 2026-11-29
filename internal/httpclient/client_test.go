@@ -398,7 +398,10 @@ func TestClientDoObserved_TellsEachFailedAttempt(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(Config{RetryMax: 5, RetryWaitMin: time.Millisecond, RetryWaitMax: 5 * time.Millisecond})
+	// The retries wait milliseconds, but the backoff stops once its whole
+	// budget (RetryWaitMax × RetryMax) has passed, so the budget leaves a slow
+	// runner time for three round trips.
+	client := NewClient(Config{RetryMax: 5, RetryWaitMin: time.Millisecond, RetryWaitMax: time.Second})
 	req, err := http.NewRequest(http.MethodPost, server.URL, nil)
 	if err != nil {
 		t.Fatalf("Failed to create request: %v", err)
