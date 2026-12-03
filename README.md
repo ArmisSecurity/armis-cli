@@ -834,7 +834,80 @@ CLI asks nothing: the project gets the filters of `.armisignore` as it is, and
 the file is left as it is. When the file states path patterns a project can't
 take, as above, the run fails before anything is created or uploaded: fix or
 trim the file, or set the project up once from a terminal, where you choose
-what to keep. A run never changes an existing project.
+what to keep. A run never changes an existing project's labels, and only a run
+on your terminal, when you confirm, changes its filters (below).
+
+**An existing project and `.armisignore`.** The project's scan filters can be
+changed in the AppSec UI after the file was written, and a project created in
+the UI may never have matched the file. Until they agree, the CLI hides what
+either one hides (the project's filters on the server, then the file's
+directives), and the AppSec UI only what the project does. So before a
+published scan of an existing project uploads anything, the CLI compares them:
+
+| Filter | The project's side | The file's side |
+|---|---|---|
+| Severities hidden | Below its minimum severity, and its suppressed severities | `severity:` lines |
+| Suppressed categories | Its suppressed categories | `category:` lines |
+| Suppressed CWEs | Its suppressed CWEs | `cwe:` lines |
+| Path excludes | The tenant's, then the project's | Path patterns |
+
+The project's side is what its next scan applies: its own filters, and the
+tenant's global filters it inherits, which the table marks *(the tenant's)*. A
+kind the file has no lines of means none, so the file states everything that
+applies. Severities are compared by what they hide, however each side writes
+it, and path patterns as a set, unless one re-includes (`!`): then their order
+matters too. `rule:` lines, inline `armis:ignore` comments, nested
+`.armisignore` files and labels are not compared.
+
+When the scanned folder has no `.armisignore` and the project hides
+something, a run in a terminal lists the project's filters and asks:
+
+- *Create from project settings*: the file is created straight away, stating
+  every filter the project applies;
+- *Review project settings and create*: the setup's filter questions, each
+  starting from the project's setting. The file states every answer, and the
+  project takes each one you changed, for everyone who scans it (admins only),
+  after you confirm (*Apply*, *Edit*, *Back* or *Cancel*);
+- *Skip for now and scan*: nothing is created, and the next run asks again.
+  Without the file the scan hides what the project does, as the AppSec UI
+  does, so there is nothing to warn of.
+
+When a file and the project differ, a run in a terminal shows the differences
+side by side and asks:
+
+- *Update .armisignore to match the project*: every filter the project applies
+  is written to the file, in a block marked `armis-cli project sync`, and
+  filter lines the project doesn't hold are commented out in place. This scan
+  already applies the result;
+- *Update the project to match .armisignore (admins only)*: only the differing
+  filters are changed on the project, for everyone who scans it. Only an
+  AppSec admin may change them: anyone else is told so, and asked again;
+- *Choose for each filter*: for each difference, the project's value, the
+  file's, or, for categories, CWEs and path patterns, both (unless that is one
+  side's already);
+- *Skip for now and scan*: the scan runs with a warning that its results differ
+  from the AppSec UI's, and the next run asks again.
+
+Each choice that changes something shows the exact changes first (the file's
+lines, the project's settings before and after), then *Apply*, *Back* or
+*Cancel*. Cancel, or Ctrl+C, changes and uploads nothing and exits `130`. A
+choice that can't be made is left out, with the reason: writing a symlinked,
+UTF-16 or full `.armisignore`, or giving the project filters it can't take
+(the limits above; and the tenant's path excludes, which apply first to every
+project, so a project can't drop or reorder them). If the project changes
+while you choose, nothing is sent and the comparison is made again. An Armis
+server without the Info minimum severity can't set a project to hide no
+severities: the other filters are changed, and the CLI says severities still
+differ.
+
+In CI, without a terminal, or with `--no-input`, the CLI only warns, listing
+the differences, and the scan publishes and gates as usual. A folder with no
+`.armisignore` gets a note instead of a warning, naming the project's filters
+the file would state. With `--format
+json`, the results' `project` carries `filter_differences` (`severities`,
+`categories`, `cwes`, `path_excludes`) and `filters_aligned` (`file`,
+`project`, `both` or `skipped`). A project the run creates, an archived
+project, and a server without the comparison's route are not compared.
 
 `--project-label <label>` labels a project the run creates. Repeat it or
 separate labels with commas: at most 20, each of up to 64 letters, digits and

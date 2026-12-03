@@ -295,8 +295,22 @@ func runForm(ctx context.Context, form *huh.Form, accessible bool) error {
 }
 
 // setupGroups are the setup's questions, one per page, with the UI's copy,
-// each starting from its answer in a.
+// each starting from its answer in a: the scan filters, then the labels.
 func setupGroups(a *setupAnswers, accessible bool) []*huh.Group {
+	return append(filterGroups(a, accessible), inputGroup(accessible, huh.NewInput().
+		Title("Project labels"+onProjectOnly).
+		Description(fmt.Sprintf("Comma-separated; at most %d, of letters, digits and @ # . _ : / + -.", project.MaxLabels)).
+		Placeholder("team-payments, pci").
+		Value(&a.Labels).
+		Validate(answerValidator(a.Labels, accessible, func(v string) error {
+			_, err := project.NormalizeLabels([]string{v})
+			return err
+		}))))
+}
+
+// filterGroups are the setup's scan filter questions, which the project and
+// .armisignore share.
+func filterGroups(a *setupAnswers, accessible bool) []*huh.Group {
 	// Each field gets options of its own: a multi-select marks its own as
 	// selected.
 	severities := func() []huh.Option[string] {
@@ -348,15 +362,6 @@ func setupGroups(a *setupAnswers, accessible bool) []*huh.Group {
 			Value(&a.CWEs).
 			Validate(answerValidator(a.CWEs, accessible, func(v string) error {
 				_, err := project.ParseCWEs(v)
-				return err
-			}))),
-		inputGroup(accessible, huh.NewInput().
-			Title("Project labels"+onProjectOnly).
-			Description(fmt.Sprintf("Comma-separated; at most %d, of letters, digits and @ # . _ : / + -.", project.MaxLabels)).
-			Placeholder("team-payments, pci").
-			Value(&a.Labels).
-			Validate(answerValidator(a.Labels, accessible, func(v string) error {
-				_, err := project.NormalizeLabels([]string{v})
 				return err
 			}))),
 	}
