@@ -189,7 +189,7 @@ func checkRunFindingsRead(read *ProjectRunFindings, listed int) error {
 }
 
 // GetProjectScanFilters reads the filters a project's next scan applies,
-// for --debug: display only.
+// each with its source, and as an .armisignore.
 func (c *Client) GetProjectScanFilters(ctx context.Context, tenantID, projectID string) (*model.ProjectScanFilters, error) {
 	if !IsValidProjectID(projectID) {
 		return nil, fmt.Errorf("invalid project id %q", projectID)

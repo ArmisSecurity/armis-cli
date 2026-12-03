@@ -194,6 +194,36 @@ func (c *Client) GetProject(ctx context.Context, tenantID, projectID string) (*m
 	return &project, nil
 }
 
+// UpdateProject changes a project's scan filters, as req says: each field it
+// leaves out keeps its setting. Only an AppSec admin may: anyone else gets an
+// *AppSecError with Code AppSecCodeInsufficientRole (403). A server that
+// predates the "info" threshold refuses it with a 422 (ThresholdRefused).
+func (c *Client) UpdateProject(ctx context.Context, tenantID, projectID string, req model.ProjectUpdateRequest) (*model.Project, error) {
+	if !IsValidProjectID(projectID) {
+		return nil, fmt.Errorf("invalid project id %q", projectID)
+	}
+	params := url.Values{}
+	params.Set("tenant_id", tenantID)
+
+	var project model.Project
+	if err := c.doAppSec(ctx, http.MethodPatch, projectsPath+"/"+projectID, params, req, http.StatusOK, &project); err != nil {
+		return nil, err
+	}
+	return &project, nil
+}
+
+// ThresholdRefused reports whether err is the 422 a server answers for a
+// severity_threshold it doesn't take, as one that predates "info" does.
+func ThresholdRefused(err error) bool {
+	var apiErr *AppSecError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	return slices.ContainsFunc(apiErr.Invalid, func(f InvalidField) bool {
+		return f.Field == "severity_threshold" || strings.HasPrefix(f.Field, "severity_threshold.")
+	})
+}
+
 // doAppSec sends one AppSec API request and decodes a wantStatus response into
 // out. Any other status is returned as an *AppSecError.
 func (c *Client) doAppSec(ctx context.Context, method, path string, params url.Values, body any, wantStatus int, out any) error {
@@ -205,7 +235,7 @@ func (c *Client) doAppSec(ctx context.Context, method, path string, params url.V
 
 	var reqBody io.Reader
 	if body != nil {
-		// armis:ignore cwe:770 reason:the only body is CreateProject's request: a name ValidateName caps at 64 characters, the constant project type, at most 20 labels of 64 characters that Resolve normalizes, and scan filters Resolve validates against the API's limits (at most 200 path excludes of 256 characters, 5 severities, 5 categories, 100 CWEs); the GET calls send none
+		// armis:ignore cwe:770 reason:the bodies are CreateProject's request (a name ValidateName caps at 64 characters, the constant project type, at most 20 labels of 64 characters that Resolve normalizes) and UpdateProject's, each with scan filters validated against the API's limits before they are sent (at most 200 path excludes of 256 characters, 5 severities, 5 categories, 100 CWEs); the GET calls send none
 		bodyBytes, err := json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("failed to marshal request: %w", err)
