@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/huh"
+
 	"github.com/ArmisSecurity/armis-cli/internal/model"
 	"github.com/ArmisSecurity/armis-cli/internal/project"
 	"github.com/ArmisSecurity/armis-cli/internal/scan/repo"
@@ -201,7 +203,8 @@ func TestDefaultSetup(t *testing.T) {
 
 func TestPrintSetupSummary(t *testing.T) {
 	date := setupDay.Format(time.DateOnly)
-	f := project.Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"dist/"}, Severities: []string{"CRITICAL"},
+	// LOW is below the minimum: suppressed all the same, as the create sends it.
+	f := project.Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"dist/"}, Severities: []string{"LOW", "CRITICAL"},
 		Categories: []string{"license", "iac"}, CWEs: []int{79, 89}}
 	setup := &project.Setup{Labels: []string{"pci"}, Filters: &f}
 
@@ -213,13 +216,13 @@ func TestPrintSetupSummary(t *testing.T) {
 		"checkout-service, a CLI / CI-CD project",
 		"Sent to Armis with the project:",
 		"Minimum severity  Medium (hides Low, Info)",
-		"Suppressed        severities Critical; categories License, IaC; CWEs 79, 89",
+		"Suppressed        severities Critical, Low; categories License, IaC; CWEs 79, 89",
 		"Path excludes     dist/",
 		"Labels            pci",
 		"Creates " + repoArmisignore + ":",
 		"+ # armis-cli project setup: checkout-service, 2026-11-28",
 		"+ dist/",
-		"+ severity:CRITICAL",
+		"+ severity:CRITICAL\n      + severity:LOW\n      + severity:INFO\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("summary missing %q:\n%s", want, out)
@@ -825,6 +828,102 @@ func TestAskProjectSetup_TheQuestionsOneByOne(t *testing.T) {
 	if strings.Contains(out, "The answers start from") {
 		t.Errorf("there is no .armisignore to start from:\n%s", out)
 	}
+	// Each multi-select says how to answer it, before its options.
+	if n := strings.Count(out, accessibleMultiSelectKeys); n != 2 ||
+		strings.Index(out, accessibleMultiSelectKeys) > strings.Index(out, "Suppress by severity (") {
+		t.Errorf("the multi-selects' keys, shown %d times, the first before their question:\n%s", n, out)
+	}
+}
+
+// multiSelectPage is the full-screen page of the setup's multi-select titled
+// title, as it first shows with answers.
+func multiSelectPage(t *testing.T, answers setupAnswers, title string) string {
+	t.Helper()
+	for _, g := range setupGroups(&answers, false) {
+		form := huh.NewForm(g).WithKeyMap(setupKeyMap()).WithWidth(200)
+		form.Init()
+		if view := form.View(); strings.Contains(view, title) {
+			return view
+		}
+	}
+	t.Fatalf("no page asks %q", title)
+	return ""
+}
+
+// A full-screen multi-select names the keys that select, in its description
+// and its help line, and holds off Enter while nothing is selected, saying
+// so: Enter alone confirms the selection as it is.
+func TestSetupGroups_MultiSelectsNameTheKeysThatSelect(t *testing.T) {
+	empty := newSetupAnswers(project.Filters{MinSeverity: project.DefaultMinSeverity}, nil)
+	chosen := newSetupAnswers(project.Filters{MinSeverity: project.DefaultMinSeverity, Severities: []string{"LOW"},
+		Categories: []string{"license"}}, nil)
+	for _, title := range []string{"Suppress by severity", "Suppress by scanner category"} {
+		view := multiSelectPage(t, empty, title)
+		for _, want := range []string{multiSelectKeys, "• None", errNothingSelected.Error()} {
+			if !strings.Contains(view, want) {
+				t.Errorf("%s, nothing selected: the page doesn't show %q:\n%s", title, want, view)
+			}
+		}
+		view = multiSelectPage(t, chosen, title)
+		if !strings.Contains(view, "space/x select") || strings.Contains(view, errNothingSelected.Error()) {
+			t.Errorf("%s, one selected: the help line, without the nothing-selected message:\n%s", title, view)
+		}
+	}
+}
+
+func TestOneOrNone(t *testing.T) {
+	for _, tt := range []struct {
+		selected []string
+		ok       bool
+	}{
+		{nil, false},
+		{[]string{}, false},
+		{[]string{"LOW"}, true},
+		{[]string{"LOW", "INFO"}, true},
+		{[]string{noneAnswer}, true},
+		{[]string{"license", noneAnswer}, false},
+	} {
+		if err := oneOrNone(tt.selected); (err == nil) != tt.ok {
+			t.Errorf("oneOrNone(%q) = %v, want ok %v", tt.selected, err, tt.ok)
+		}
+	}
+}
+
+// Enter (0) with nothing selected is refused and asked again, None with
+// another option too; None alone suppresses none.
+func TestAskProjectSetup_AMultiSelectTakesNoEmptyAnswer(t *testing.T) {
+	setupProjectScan(t, testutil.MockAPIConfig{})
+	choice, out, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil,
+		"1",      // Set up now
+		"",       // Minimum severity: keep Medium
+		"",       // Path excludes: none
+		"0",      // Suppress by severity: nothing selected, refused
+		"4", "0", //   then Low, done
+		"6", "5", "0", // Suppress by category: None and License, refused
+		"6", "0", //   then None off: License, done
+		"",  // Suppress by CWE ID: none
+		"",  // Project labels: none
+		"1", // Create the project
+	)
+	if err != nil {
+		t.Fatalf("ask: %v\n%s", err, out)
+	}
+	if f := choice.setup.Filters; !slices.Equal(f.Severities, []string{"LOW"}) || !slices.Equal(f.Categories, []string{"license"}) {
+		t.Errorf("filters = %+v", f)
+	}
+	for _, want := range []string{errNothingSelected.Error(), "the None option goes alone"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the form never said %q:\n%s", want, out)
+		}
+	}
+
+	choice, out, err = askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil, "1", "", "", "6", "0", "6", "0", "", "", "1")
+	if err != nil {
+		t.Fatalf("ask: %v\n%s", err, out)
+	}
+	if f := choice.setup.Filters; f.Severities != nil || f.Categories != nil {
+		t.Errorf("None: filters = %+v, want no severities or categories", f)
+	}
 }
 
 // Every question starts from the .armisignore: Enter through them all keeps
@@ -832,10 +931,10 @@ func TestAskProjectSetup_TheQuestionsOneByOne(t *testing.T) {
 func TestAskProjectSetup_StartsFromTheArmisignore(t *testing.T) {
 	setupProjectScan(t, testutil.MockAPIConfig{})
 	choice, out, err := askWith(t, someArmisignore, []string{"from-flag"},
-		"1", // Set up now
-		"",  // Minimum severity: Medium, from severity:LOW and severity:INFO
-		"",  // Path excludes: vendor/
-		"0", // Suppress by severity: none
+		"1",      // Set up now
+		"",       // Minimum severity: Medium, from severity:LOW and severity:INFO
+		"",       // Path excludes: vendor/
+		"6", "0", // Suppress by severity: None
 		"0", // Suppress by category: License
 		"",  // Suppress by CWE ID: 79
 		"",  // Project labels: from-flag
@@ -872,8 +971,8 @@ func TestAskProjectSetup_WhatTheAnswersDropIsCommentedOut(t *testing.T) {
 		"1",      // Set up now
 		"4",      // Minimum severity: Low, which hides only Info
 		"-",      // Path excludes: none
-		"0",      // Suppress by severity: none
-		"5", "0", // Suppress by category: License off
+		"6", "0", // Suppress by severity: None
+		"5", "6", "0", // Suppress by category: License off, None
 		"-", // Suppress by CWE ID: none
 		"",  // Project labels: none
 		"1", // Create the project
@@ -911,7 +1010,7 @@ func TestAskProjectSetup_APrefilledAnswerTheProjectCantTakeIsAskedAgain(t *testi
 	ignore := rootFile(many...)
 
 	// Use defaults can't take them as they are: only Set up now can.
-	choice, out, err := askWith(t, ignore, nil, "2", "1", "", "", "dir0/", "0", "0", "", "", "1")
+	choice, out, err := askWith(t, ignore, nil, "2", "1", "", "", "dir0/", "6", "0", "6", "0", "", "", "1")
 	if err != nil {
 		t.Fatalf("ask: %v\n%s", err, out)
 	}
@@ -944,12 +1043,12 @@ func TestAskProjectSetup_DefaultsCancelAndEdit(t *testing.T) {
 
 	// Edit goes round again with the answers kept, then Create; Cancel at the summary cancels.
 	choice, _, err = askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil,
-		"1", "", "", "0", "0", "", "first", "2",
-		"", "", "0", "0", "", "second", "1")
+		"1", "", "", "6", "0", "6", "0", "", "first", "2",
+		"", "", "0", "0", "", "second", "1") // the second round keeps None
 	if err != nil || !slices.Equal(choice.setup.Labels, []string{"second"}) {
 		t.Errorf("Edit = %+v, %v", choice, err)
 	}
-	if _, _, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil, "1", "", "", "0", "0", "", "", "3"); !errors.Is(err, project.ErrSetupCancelled) {
+	if _, _, err := askWith(t, repo.IgnoreSummary{Root: "/repo"}, nil, "1", "", "", "6", "0", "6", "0", "", "", "3"); !errors.Is(err, project.ErrSetupCancelled) {
 		t.Errorf("Cancel at the summary = %v", err)
 	}
 }

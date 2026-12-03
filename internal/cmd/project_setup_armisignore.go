@@ -249,13 +249,12 @@ func filterSettings(f project.Filters, skipped []string) [][2]string {
 	return out
 }
 
-// suppressedSeverities are the severities the filters suppress beyond those
-// below their minimum, most severe first.
+// suppressedSeverities are the severities the filters suppress, one below
+// their minimum too, most severe first.
 func suppressedSeverities(f project.Filters) []string {
-	below := belowSeverity(f.MinSeverity)
 	var out []string
 	for _, s := range project.Severities {
-		if slices.Contains(f.Severities, s) && !slices.Contains(below, s) {
+		if slices.Contains(f.Severities, s) {
 			out = append(out, s)
 		}
 	}

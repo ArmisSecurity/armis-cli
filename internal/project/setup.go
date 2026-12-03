@@ -146,7 +146,8 @@ func (f Filters) Validate() error {
 
 // createFields are the filters as the create request carries them. Every one
 // is set, an empty one too, so the project holds exactly these filters
-// rather than inheriting the tenant's.
+// rather than inheriting the tenant's. Each suppressed severity is sent, one
+// below the minimum too, so the project's settings show every one chosen.
 func (f Filters) createFields() (*string, *model.ProjectSuppressions, *[]string) {
 	threshold := strings.ToLower(cmp.Or(f.MinSeverity, "INFO"))
 	suppressions := &model.ProjectSuppressions{
@@ -154,10 +155,8 @@ func (f Filters) createFields() (*string, *model.ProjectSuppressions, *[]string)
 		Categories: append([]string{}, f.Categories...),
 		CWEs:       append([]int{}, f.CWEs...),
 	}
-	// Those below the minimum are the threshold's to hide.
-	below := belowMinimum(f.MinSeverity)
 	for _, s := range Severities {
-		if slices.Contains(f.Severities, s) && !slices.Contains(below, s) {
+		if slices.Contains(f.Severities, s) {
 			suppressions.Severities = append(suppressions.Severities, strings.ToLower(s))
 		}
 	}
