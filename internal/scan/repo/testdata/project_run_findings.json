@@ -20,6 +20,7 @@
       "severity": "high",
       "location": {"path": "src/db/orders.ts", "start_line": 21, "end_line": 22},
       "identifiers": {"cves": [], "cwes": ["CWE-89"], "owasp": ["A03:2021"], "rule_id": "sql-injection", "license": null},
+      "classification": {"owasp_categories": [{"id": "A03:2021", "title": "Injection"}], "cwes": [{"id": "CWE-89", "name": "SQL Injection"}]},
       "exploitability": "high",
       "evidence": {
         "kind": "sast",

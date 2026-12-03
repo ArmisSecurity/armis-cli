@@ -12,9 +12,9 @@ on:
         type: string
         default: '.'
       fail-on:
-        description: 'Comma-separated severity levels to fail on (e.g., HIGH,CRITICAL). Empty string for informational mode (never fail).'
+        description: 'Severity to fail on, with every level above it (e.g., HIGH fails on HIGH and CRITICAL; a list counts from its lowest level). Empty string for informational mode (never fail on findings).'
         type: string
-        default: ''
+        default: 'CRITICAL'
       pr-comment:
         description: 'Post scan results as PR comment'
         type: boolean
@@ -36,7 +36,15 @@ on:
         type: number
         default: 60
       include-files:
-        description: 'Comma-separated list of file paths to scan (relative to repository root)'
+        description: 'Comma-separated list of file paths to scan (relative to repository root). Not with project: a scan of only some files cannot be published, so the scan fails.'
+        type: string
+        default: ''
+      project:
+        description: 'Publish the scan to this Armis AppSec project, created on first use with the scan filters stated in the .armisignore at the root of scan-target (repo scans only; not with include-files). Empty, the default, leaves the scan unpublished.'
+        type: string
+        default: ''
+      project-labels:
+        description: 'Comma-separated labels for a project this run creates (needs project; at most 20, each of letters, digits and @ # . _ : / + -). An existing project keeps its labels.'
         type: string
         default: ''
       region:
@@ -83,6 +91,10 @@ jobs:
       security-events: write
       actions: read
       pull-requests: write
+    env:
+      # The CLI exits 1 on an error too, so a failed fail-on gate gets an exit
+      # code of its own here, which no other ending of the scan step has.
+      FINDINGS_EXIT_CODE: '3'
 
     steps:
       - name: Checkout repository
@@ -107,24 +119,53 @@ jobs:
           tenant-id: ${{ secrets.tenant-id }}
           format: sarif
           fail-on: ${{ inputs.fail-on }}
+          exit-code: ${{ env.FINDINGS_EXIT_CODE }}
           output-file: armis-results.sarif
           image-tarball: ${{ inputs.image-tarball }}
           scan-timeout: ${{ inputs.scan-timeout }}
           include-files: ${{ inputs.include-files }}
+          project: ${{ inputs.project }}
+          project-labels: ${{ inputs.project-labels }}
           build-from-source: ${{ inputs.build-from-source }}
         continue-on-error: true
 
-      - name: Ensure SARIF exists
+      - name: Check Scan Result
+        id: scan_result
         if: always()
+        env:
+          SCAN_EXIT_CODE: ${{ steps.armis_scan.outputs.exit-code }}
         run: |
-          if [ ! -s armis-results.sarif ]; then
-            echo '{"version":"2.1.0","$schema":"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json","runs":[{"tool":{"driver":{"name":"armis-cli","version":"1.0.0"}},"results":[]}]}' > armis-results.sarif
-          fi
+          # Only the SARIF of a scan that completed, passing its fail-on gate or
+          # failing it, is posted and uploaded. Uploading a report with findings
+          # missing, or an empty one, would close their code-scanning alerts.
+          completed=false
+          partial=false
+          results_count=0
+          case "$SCAN_EXIT_CODE" in
+            0 | "$FINDINGS_EXIT_CODE")
+              if jq -e '.runs | type == "array"' armis-results.sarif > /dev/null 2>&1; then
+                completed=true
+                results_count=$(jq '[.runs[].results | length] | add // 0' armis-results.sarif)
+                # A partial scan (a scanner failed) is an unsuccessful
+                # execution: its report lacks that scanner's findings.
+                if jq -e '[.runs[].invocations[]? | .executionSuccessful] | any(. == false)' \
+                    armis-results.sarif > /dev/null 2>&1; then
+                  completed=false
+                  partial=true
+                fi
+              fi
+              ;;
+          esac
+          {
+            echo "completed=$completed"
+            echo "partial=$partial"
+            echo "results_count=$results_count"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Post PR Comment with Results
         # GITHUB_TOKEN is read-only on pull_request runs triggered from a fork,
         # so posting/updating a comment would 403 and fail the job. Skip on fork PRs.
-        if: always() && inputs.pr-comment && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: always() && steps.scan_result.outputs.completed == 'true' && inputs.pr-comment && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
@@ -360,7 +401,7 @@ jobs:
             }
 
       - name: Upload SARIF to GitHub Code Scanning
-        if: always()
+        if: always() && steps.scan_result.outputs.completed == 'true'
         uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4
         continue-on-error: true
         with:
@@ -368,63 +409,48 @@ jobs:
           category: ${{ inputs.category }}
 
       - name: Upload SARIF as Artifact
-        if: always() && inputs.upload-artifact
+        if: always() && inputs.upload-artifact && steps.scan_result.outputs.completed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: armis-security-results
           path: armis-results.sarif
           retention-days: ${{ inputs.artifact-retention-days }}
 
-      - name: Analyze Scan Results
-        id: scan_analysis
-        if: always()
-        run: |
-          # Check if SARIF file exists and has valid JSON results
-          if [ -s armis-results.sarif ]; then
-            if RESULTS=$(jq -r '.runs[0].results | length' armis-results.sarif 2>/dev/null); then
-              echo "has_results=true" >> $GITHUB_OUTPUT
-            else
-              RESULTS=0
-              echo "has_results=false" >> $GITHUB_OUTPUT
-            fi
-            echo "results_count=$RESULTS" >> $GITHUB_OUTPUT
-          else
-            echo "results_count=0" >> $GITHUB_OUTPUT
-            echo "has_results=false" >> $GITHUB_OUTPUT
-          fi
-
       - name: Check for Failures
         if: always()
         env:
-          SCAN_OUTCOME: ${{ steps.armis_scan.outcome }}
-          HAS_RESULTS: ${{ steps.scan_analysis.outputs.has_results }}
-          RESULTS_COUNT: ${{ steps.scan_analysis.outputs.results_count }}
+          SCAN_EXIT_CODE: ${{ steps.armis_scan.outputs.exit-code }}
+          COMPLETED: ${{ steps.scan_result.outputs.completed }}
+          PARTIAL: ${{ steps.scan_result.outputs.partial }}
+          RESULTS_COUNT: ${{ steps.scan_result.outputs.results_count }}
           FAIL_ON: ${{ inputs.fail-on }}
         run: |
-          # First, check for operational failures (timeout, API errors, etc.)
-          # These should always fail regardless of informational mode
-          if [ "$SCAN_OUTCOME" = "failure" ] || [ "$SCAN_OUTCOME" = "cancelled" ]; then
-            if [ "$HAS_RESULTS" = "false" ]; then
-              # Scan failed without producing valid SARIF - likely timeout or API error
-              echo "::error::Armis scan failed (timeout, API error, or other issue). Check the 'Run Armis Security Scan' step for details."
+          # A scan that didn't complete fails the job, whatever fail-on is.
+          if [ "$COMPLETED" != "true" ]; then
+            if [ "$PARTIAL" = "true" ]; then
+              echo "::error::The Armis scan is partial (a scanner failed), so nothing was uploaded: its report lacks that scanner's findings, and uploading it would close their code-scanning alerts. Check the 'Run Armis Security Scan' step for details."
               exit 1
             fi
-            # Scan step failed but valid SARIF exists. This can mean:
-            # - Findings exceeded --fail-on threshold (exit 1) -> fall through to threshold check
-            # - Scan completed but result retrieval had transient error (exit 2) -> RESULTS_COUNT=0, passes threshold check
+            case "$SCAN_EXIT_CODE" in
+              "")
+                echo "::error::The Armis scan did not run to the end, so nothing was uploaded. Check the 'Run Armis Security Scan' step for details." ;;
+              2)
+                echo "::error::The Armis scan's results are incomplete (exit code 2), so nothing was uploaded. Check the 'Run Armis Security Scan' step for details." ;;
+              0 | "$FINDINGS_EXIT_CODE")
+                echo "::error::The Armis scan wrote no valid SARIF report (exit code $SCAN_EXIT_CODE), so nothing was uploaded." ;;
+              *)
+                echo "::error::The Armis scan failed or was cancelled (exit code $SCAN_EXIT_CODE), so nothing was uploaded. Check the 'Run Armis Security Scan' step for details." ;;
+            esac
+            exit 1
           fi
 
-          # Informational mode: if fail-on is empty, never fail on findings
-          # (but operational failures above are still caught)
-          if [ -z "$FAIL_ON" ]; then
-            echo "Scan completed in informational mode (no fail-on threshold). Found ${RESULTS_COUNT:-0} issues."
-            exit 0
-          fi
-
-          # Check if findings exceeded threshold (only if scan actually produced findings)
-          if [ "$SCAN_OUTCOME" = "failure" ] && [ "${RESULTS_COUNT:-0}" -gt 0 ]; then
+          if [ "$SCAN_EXIT_CODE" = "$FINDINGS_EXIT_CODE" ]; then
             echo "::error::Security vulnerabilities detected by Armis (threshold: $FAIL_ON). Found $RESULTS_COUNT issues."
             exit 1
           fi
 
-          echo "Scan completed successfully with no issues above threshold."
+          if [ -z "$FAIL_ON" ]; then
+            echo "Scan completed in informational mode (no fail-on threshold). Found $RESULTS_COUNT issues."
+          else
+            echo "Scan completed successfully with no issues at or above the threshold ($FAIL_ON)."
+          fi

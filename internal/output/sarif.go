@@ -26,6 +26,19 @@ type sarifReport struct {
 type sarifRun struct {
 	Tool    sarifTool     `json:"tool"`
 	Results []sarifResult `json:"results"`
+	// Invocations is set for a partial run only: it didn't succeed whole,
+	// so its results don't hold the failed scanners' findings.
+	Invocations []sarifInvocation `json:"invocations,omitempty"`
+}
+
+type sarifInvocation struct {
+	ExecutionSuccessful        bool                `json:"executionSuccessful"`
+	ToolExecutionNotifications []sarifNotification `json:"toolExecutionNotifications,omitempty"`
+}
+
+type sarifNotification struct {
+	Level   string       `json:"level"`
+	Message sarifMessage `json:"message"`
 }
 
 type sarifTool struct {
@@ -219,7 +232,8 @@ func (f *SARIFFormatter) Format(result *model.ScanResult, w io.Writer) error {
 						Rules:          rules,
 					},
 				},
-				Results: convertToSarifResults(result.Findings, ruleIndexMap),
+				Results:     convertToSarifResults(result.Findings, ruleIndexMap),
+				Invocations: partialInvocations(result),
 			},
 		},
 	}
@@ -629,4 +643,25 @@ func convertFixToSarif(finding model.Finding) []sarifFix {
 // FormatWithOptions formats the scan result as SARIF JSON with custom options.
 func (f *SARIFFormatter) FormatWithOptions(result *model.ScanResult, w io.Writer, _ FormatOptions) error {
 	return f.Format(result, w)
+}
+
+// partialInvocations marks a partial run's SARIF as an execution that didn't
+// succeed, naming the scanners that failed, so a code-scanning upload of it
+// can be told from a whole scan's: its missing findings aren't fixed ones.
+func partialInvocations(result *model.ScanResult) []sarifInvocation {
+	if result.Partial == nil {
+		return nil
+	}
+	who := "a scanner"
+	if len(result.Partial.FailedScanners) > 0 {
+		who = strings.Join(result.Partial.FailedScanners, ", ")
+	}
+	return []sarifInvocation{{
+		ExecutionSuccessful: false,
+		ToolExecutionNotifications: []sarifNotification{{
+			Level: "error",
+			Message: sarifMessage{Text: fmt.Sprintf("The scan is partial: %s failed, so the findings it would have "+
+				"reported are missing.", util.StripControl(who))},
+		}},
+	}}
 }

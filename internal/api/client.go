@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ArmisSecurity/armis-cli/internal/cli"
 	"github.com/ArmisSecurity/armis-cli/internal/httpclient"
 	"github.com/ArmisSecurity/armis-cli/internal/model"
 	"github.com/ArmisSecurity/armis-cli/internal/util"
@@ -244,6 +245,9 @@ func NewClient(baseURL string, authProvider AuthHeaderProvider, debug bool, uplo
 		RetryWaitMin: 1 * time.Second,
 		RetryWaitMax: 10 * time.Second,
 		Timeout:      60 * time.Second,
+		OnRateLimit: func(wait time.Duration) {
+			cli.PrintWarningf("Armis is rate-limiting requests from this machine; retrying in %s", wait.Round(time.Second))
+		},
 	})
 
 	uploadHTTPClient := httpclient.NewClient(httpclient.Config{
@@ -950,6 +954,16 @@ func (c *Client) WaitForIngest(ctx context.Context, tenantID, scanID string, pol
 					return nil, fmt.Errorf("scan failed: %s", util.StripControl(*status.LastError))
 				}
 				return nil, fmt.Errorf("scan failed with no error message (scan_id: %s)", scanID)
+			}
+
+			// STOPPED is terminal too: polling it on would wait out the whole
+			// scan timeout for results that never come.
+			if statusUpper == "STOPPED" {
+				if status.LastError != nil && *status.LastError != "" {
+					return nil, fmt.Errorf("scan was stopped before it completed: %s (scan_id: %s)",
+						util.StripControl(*status.LastError), scanID)
+				}
+				return nil, fmt.Errorf("scan was stopped before it completed (scan_id: %s)", scanID)
 			}
 		}
 	}

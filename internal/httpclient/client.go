@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -21,7 +23,23 @@ type Config struct {
 	Timeout        time.Duration
 	DisableTimeout bool
 	DisableRetry   bool // When true, no retries are attempted (for non-rewindable streaming bodies)
+	// OnRateLimit, when set, is told each time a 429 answer is retried, with
+	// how long the client waits first.
+	OnRateLimit func(wait time.Duration)
 }
+
+// A 429 means the server refused the request before acting on it, so Do
+// sends it again after the wait its Retry-After asks for, bounded by these:
+// a rate limit's window is typically a minute.
+const (
+	maxRateLimitRetries  = 6
+	maxRateLimitWait     = 60 * time.Second
+	defaultRateLimitWait = 5 * time.Second
+)
+
+// minRateLimitWait is the shortest wait before a 429 is retried (a variable
+// so tests can shorten it).
+var minRateLimitWait = time.Second
 
 // Client is an HTTP client with retry and backoff support.
 type Client struct {
@@ -82,8 +100,54 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 // DoObserved is Do, and tells failed, when not nil, the error of each attempt
 // that fails (a network error, or a *StatusError), whether or not it is then
 // retried. A caller whose request changes state on the server can tell from it
-// that a later answer is to a retry, after an earlier attempt took effect.
+// that a later answer is to a retry, after an earlier attempt took effect. A
+// 429 is no such attempt: the server acted on nothing, so failed isn't told.
+//
+// A 429 is retried up to maxRateLimitRetries times, each after the wait its
+// Retry-After asks for (see rateLimitWait), unless retries are disabled or the
+// body can't be sent again. The last 429 is then returned as the answer.
 func (c *Client) DoObserved(req *http.Request, failed func(error)) (*http.Response, error) {
+	for retries := 0; ; retries++ {
+		resp, err := c.doWithBackoff(req, failed)
+		if err != nil || resp.StatusCode != http.StatusTooManyRequests || c.config.DisableRetry ||
+			retries >= maxRateLimitRetries || (req.Body != nil && req.GetBody == nil) {
+			return resp, err
+		}
+		wait := rateLimitWait(resp.Header.Get("Retry-After"), time.Now())
+		_ = resp.Body.Close() // #nosec G104 - the retry's answer replaces this one
+		if c.config.OnRateLimit != nil {
+			c.config.OnRateLimit(wait)
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-req.Context().Done():
+			timer.Stop()
+			return nil, req.Context().Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// rateLimitWait is how long to wait before retrying a 429: what Retry-After
+// asks, in seconds or as an HTTP date, kept between minRateLimitWait and
+// maxRateLimitWait; defaultRateLimitWait when it asks for nothing readable.
+func rateLimitWait(retryAfter string, now time.Time) time.Duration {
+	wait := defaultRateLimitWait
+	value := strings.TrimSpace(retryAfter)
+	if seconds, err := strconv.Atoi(value); err == nil {
+		wait = maxRateLimitWait
+		if seconds < int(maxRateLimitWait/time.Second) {
+			wait = time.Duration(seconds) * time.Second
+		}
+	} else if at, err := http.ParseTime(value); err == nil {
+		wait = at.Sub(now)
+	}
+	return min(max(wait, minRateLimitWait), maxRateLimitWait)
+}
+
+// doWithBackoff sends req, retrying network errors and 5xx answers with
+// exponential backoff.
+func (c *Client) doWithBackoff(req *http.Request, failed func(error)) (*http.Response, error) {
 	var resp *http.Response
 	var err error
 

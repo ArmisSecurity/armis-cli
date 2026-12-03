@@ -1,5 +1,7 @@
 package model
 
+import "encoding/json"
+
 // A recorded project run's findings, as the AppSec findings route serves them:
 // GET /api/v1/appsec/projects/{project_id}/scans/{run_id}/findings with
 // expand=detail. Only the fields the CLI reads are declared; the API may add
@@ -29,6 +31,42 @@ type RunFindingsPage struct {
 	// then kept the most severe.
 	Truncated  bool                   `json:"truncated"`
 	EmptyState *RunFindingsEmptyState `json:"empty_state"`
+	// Scan is the run the page lists the findings of; nil from a server
+	// that doesn't echo it.
+	Scan *RunFindingsScan `json:"scan"`
+}
+
+// RunFindingsScan is the run a findings page belongs to.
+type RunFindingsScan struct {
+	Status string `json:"status"`
+	// Partial: a scanner of the run failed, so the findings it would have
+	// reported are missing.
+	Partial bool `json:"partial"`
+}
+
+// RunCoverage is what each scanner of a run covered, as the run's page
+// serves it.
+type RunCoverage struct {
+	Coverage *struct {
+		Scanners []struct {
+			Scanner string `json:"scanner"`
+			Status  string `json:"status"`
+		} `json:"scanners"`
+	} `json:"coverage"`
+}
+
+// FailedScanners are the scanners whose coverage isn't success.
+func (r *RunCoverage) FailedScanners() []string {
+	if r == nil || r.Coverage == nil {
+		return nil
+	}
+	var failed []string
+	for _, s := range r.Coverage.Scanners {
+		if s.Status != "success" && s.Scanner != "" {
+			failed = append(failed, s.Scanner)
+		}
+	}
+	return failed
 }
 
 // EmptyReason is the page's empty state, "" for a run with findings. A
@@ -119,6 +157,9 @@ type RunFindingDetail struct {
 	DetailsMarkdown *string                   `json:"details_markdown"`
 	Location        *RunFindingDetailLocation `json:"location"`
 	Identifiers     RunFindingIdentifiers     `json:"identifiers"`
+	// Classification names the identifiers: the OWASP categories' titles and
+	// the CWEs' names. A server before it sends none.
+	Classification *RunFindingClassification `json:"classification"`
 	// Exploitability is low, medium, high or null.
 	Exploitability *string                `json:"exploitability"`
 	Evidence       *RunFindingEvidence    `json:"evidence"`
@@ -140,6 +181,50 @@ type RunFindingIdentifiers struct {
 	CVEs  []string `json:"cves"`
 	CWEs  []string `json:"cwes"`
 	OWASP []string `json:"owasp"`
+}
+
+// RunFindingClassification is a finding's OWASP categories, with their titles,
+// and its CWEs, with their names.
+type RunFindingClassification struct {
+	OWASPCategories []RunFindingOWASPCategory `json:"owasp_categories"`
+	CWEs            []RunFindingCWE           `json:"cwes"`
+}
+
+// UnmarshalJSON reads each list it can't decode as none: a classification
+// only names what the identifiers hold, so a shape the CLI doesn't expect must
+// not fail the read of the run's findings.
+func (c *RunFindingClassification) UnmarshalJSON(data []byte) error {
+	*c = RunFindingClassification{}
+	var raw struct {
+		OWASPCategories json.RawMessage `json:"owasp_categories"`
+		CWEs            json.RawMessage `json:"cwes"`
+	}
+	// armis:ignore cwe:253 reason:deliberately lenient, as the doc comment says: the classification only titles OWASP categories for display (CWE matching reads Identifiers.CWEs), so a shape the CLI can't decode drops those titles and never a finding, severity, suppression or --fail-on result
+	if json.Unmarshal(data, &raw) != nil {
+		return nil
+	}
+	// armis:ignore cwe:253 reason:deliberately lenient, as the doc comment says: OWASP titles are display only, so a list the CLI can't decode is read as none
+	if json.Unmarshal(raw.OWASPCategories, &c.OWASPCategories) != nil {
+		c.OWASPCategories = nil
+	}
+	// armis:ignore cwe:253 reason:deliberately lenient, as the doc comment says: CWE names are display only (CWE matching reads Identifiers.CWEs), so a list the CLI can't decode is read as none
+	if json.Unmarshal(raw.CWEs, &c.CWEs) != nil {
+		c.CWEs = nil
+	}
+	return nil
+}
+
+// RunFindingOWASPCategory is an OWASP category, such as A03:2021, with its
+// title.
+type RunFindingOWASPCategory struct {
+	ID    string  `json:"id"`
+	Title *string `json:"title"`
+}
+
+// RunFindingCWE is a CWE, such as CWE-89, with its name.
+type RunFindingCWE struct {
+	ID   string  `json:"id"`
+	Name *string `json:"name"`
 }
 
 // SnippetHiddenSensitive is the RunFindingEvidence.SnippetHiddenReason of a

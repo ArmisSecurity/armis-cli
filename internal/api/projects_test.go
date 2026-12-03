@@ -7,7 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -220,6 +223,30 @@ func TestClient_CreateProject(t *testing.T) {
 		}
 	})
 
+	// The scan filters go as the API declares them; an empty list is sent as
+	// [], which suppresses nothing, where null would inherit the tenant's.
+	t.Run("posts the scan filters", func(t *testing.T) {
+		t.Parallel()
+		var gotBody []byte
+		srv := testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			gotBody, _ = io.ReadAll(r.Body)
+			testutil.JSONResponse(t, w, http.StatusCreated, model.Project{ProjectID: "p_new", Name: "svc"})
+		})
+		threshold := "medium"
+		paths := []string{"tests/", "vendor/**"}
+		req := model.ProjectCreateRequest{Name: "svc", ProjectType: model.ProjectTypeCICD, Tags: []string{"x"},
+			SeverityThreshold: &threshold, PathExcludes: &paths,
+			Suppressions: &model.ProjectSuppressions{Severities: []string{"low"}, Categories: []string{}, CWEs: []int{79}}}
+		if _, err := newProjectsClient(t, srv.URL).CreateProject(context.Background(), testProjectsTenant, req); err != nil {
+			t.Fatalf("CreateProject failed: %v", err)
+		}
+		want := `{"name":"svc","project_type":"ci_cd","tags":["x"],"severity_threshold":"medium",` +
+			`"suppressions":{"severities":["low"],"categories":[],"cwes":[79]},"path_excludes":["tests/","vendor/**"]}`
+		if string(gotBody) != want {
+			t.Errorf("body = %s\nwant   %s", gotBody, want)
+		}
+	})
+
 	t.Run("name conflict is a typed AppSecError with the holder's id", func(t *testing.T) {
 		t.Parallel()
 		srv := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -246,6 +273,46 @@ func TestClient_CreateProject(t *testing.T) {
 			t.Errorf("message = %q", err.Error())
 		}
 	})
+}
+
+// Built as in production, the client waits out a 429 on an AppSec call and
+// sends it again, body included, so a create the rate limit refused isn't lost.
+func TestClient_CreateProjectWaitsOutRateLimit(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var bodies []string
+	srv := testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		testutil.JSONResponse(t, w, http.StatusCreated, model.Project{ProjectID: "p_new", Name: "svc"})
+	})
+	c, err := NewClient(srv.URL, testutil.NewTestAuthProvider(t.Name()), false, time.Minute, WithAllowLocalURLs(true))
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	p, err := c.CreateProject(context.Background(), testProjectsTenant,
+		model.ProjectCreateRequest{Name: "svc", ProjectType: model.ProjectTypeCICD})
+	if err != nil {
+		t.Fatalf("CreateProject failed: %v", err)
+	}
+	if p.ProjectID != "p_new" || calls.Load() != 2 {
+		t.Fatalf("got %+v after %d calls, want p_new after 2", p, calls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := `{"name":"svc","project_type":"ci_cd"}`
+	if len(bodies) != 2 || bodies[0] != want || bodies[1] != want {
+		t.Errorf("bodies = %q, want both %s", bodies, want)
+	}
 }
 
 func TestClient_GetProject(t *testing.T) {
@@ -446,5 +513,29 @@ func TestClient_ProjectsDecodeError(t *testing.T) {
 	var syntaxErr *json.SyntaxError
 	if !errors.As(err, &syntaxErr) {
 		t.Errorf("decode error should wrap the JSON error, got %T", err)
+	}
+}
+
+func TestParseAppSecError_KeepsTheFieldsA422Names(t *testing.T) {
+	t.Parallel()
+	body := `{"detail":[{"type":"extra_forbidden","loc":["body","tags"],"msg":"Extra inputs are not permitted"},` +
+		`{"type":"string_too_long","loc":["body","name"],"msg":"String should have at most 64 characters"},` +
+		`{"type":"extra_forbidden","loc":["body","suppressions","cwes"],"msg":"Extra inputs are not permitted"},` +
+		`{"type":"extra_forbidden","loc":["body","suppressions","categories"],"msg":"Extra inputs are not permitted"}]}`
+	got := parseAppSecError(http.StatusUnprocessableEntity, []byte(body))
+	if len(got.Invalid) != 4 || got.Invalid[0] != (InvalidField{Field: "tags", Type: "extra_forbidden"}) ||
+		got.Invalid[2] != (InvalidField{Field: "suppressions.cwes", Type: "extra_forbidden"}) {
+		t.Fatalf("invalid = %+v", got.Invalid)
+	}
+	// A nested field is refused by its top level; a field with another error isn't refused.
+	if refused := got.RefusedFields(); !slices.Equal(refused, []string{"tags", "suppressions"}) {
+		t.Errorf("RefusedFields = %q for %+v", refused, got.Invalid)
+	}
+	if !strings.Contains(got.Detail, "tags: Extra inputs are not permitted") {
+		t.Errorf("detail = %q", got.Detail)
+	}
+	conflict := &AppSecError{StatusCode: http.StatusConflict, Invalid: got.Invalid}
+	if conflict.RefusedFields() != nil || (*AppSecError)(nil).RefusedFields() != nil {
+		t.Error("only a 422 refuses a field")
 	}
 }

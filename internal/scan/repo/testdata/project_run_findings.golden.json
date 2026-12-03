@@ -29,7 +29,7 @@
     "owasp_categories": [
       {
         "id": "A03:2021",
-        "title": ""
+        "title": "Injection"
       }
     ],
     "long_description_markdown": "## Why\nThe id reaches the query.",

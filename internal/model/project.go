@@ -30,7 +30,26 @@ const (
 	ProjectRunProjectNotCLI = "project_not_cli"
 	// ProjectRunNotRecorded: recording failed; the scan was dispatched anyway.
 	ProjectRunNotRecorded = "not_recorded"
+	// ProjectRunInvalidBranch: the server refused the branch the scan sent.
+	ProjectRunInvalidBranch = "invalid_branch"
 )
+
+// PublishedProject is the project a published scan named, and what Armis
+// recorded of it: the "project" of the scan's JSON results, and of the
+// --async record of an accepted scan.
+type PublishedProject struct {
+	// ProjectID is left out when the tenant has no AppSec projects (reason
+	// disabled), so there is no project to name.
+	ProjectID string `json:"project_id,omitempty"`
+	Name      string `json:"name"`
+	Created   bool   `json:"created"`
+	// Labels are the labels a project this run created got.
+	Labels   []string `json:"labels,omitempty"`
+	Trigger  string   `json:"trigger"`
+	Recorded *bool    `json:"recorded,omitempty"`
+	RunID    string   `json:"run_id,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
+}
 
 // ProjectRun is what /ingest/scan answers for a scan that names its project:
 // whether the scan was recorded as a run of it, as which run, or why not.
@@ -55,6 +74,13 @@ type Project struct {
 	// for projects that predate the field.
 	Source    *string `json:"source"`
 	CreatedAt *string `json:"created_at"`
+	// Tags are the project's labels (the UI's Project Labels).
+	Tags []string `json:"tags"`
+	// The project's own scan filters, as the create request sets them: a nil
+	// threshold or list inherits the tenant's.
+	SeverityThreshold *string             `json:"severity_threshold"`
+	Suppressions      ProjectSuppressions `json:"suppressions"`
+	PathExcludes      []string            `json:"path_excludes"`
 }
 
 // ProjectCreateRequest is the body of POST /api/v1/appsec/projects. The API
@@ -62,6 +88,29 @@ type Project struct {
 type ProjectCreateRequest struct {
 	Name        string `json:"name"`
 	ProjectType string `json:"project_type"`
+	// Tags are the project's labels (the UI's Project Labels); omitted when
+	// there are none.
+	Tags []string `json:"tags,omitempty"`
+
+	// The project's own scan filters. Each one left nil is omitted, and the
+	// project inherits the tenant's.
+	//
+	// SeverityThreshold hides the findings below it: critical, high,
+	// medium, low, or info, which hides none.
+	SeverityThreshold *string              `json:"severity_threshold,omitempty"`
+	Suppressions      *ProjectSuppressions `json:"suppressions,omitempty"`
+	// PathExcludes are gitignore patterns, in the order they apply; an
+	// empty list excludes nothing.
+	PathExcludes *[]string `json:"path_excludes,omitempty"`
+}
+
+// ProjectSuppressions are the findings a project's scan filters suppress: by
+// severity (lowercase), by scanner category, and by CWE id. An empty list
+// suppresses nothing of its kind; a nil one (null) inherits the tenant's.
+type ProjectSuppressions struct {
+	Severities []string `json:"severities"`
+	Categories []string `json:"categories"`
+	CWEs       []int    `json:"cwes"`
 }
 
 // ProjectListPagination is the pagination block of GET /api/v1/appsec/projects.

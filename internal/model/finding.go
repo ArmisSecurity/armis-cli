@@ -90,6 +90,9 @@ type ScanResult struct {
 	Summary   Summary   `json:"summary"`
 	StartedAt string    `json:"started_at"`
 	EndedAt   string    `json:"ended_at"`
+	// Project is the AppSec project a published scan named, and the run
+	// Armis recorded it as; left out for a scan that isn't published.
+	Project *PublishedProject `json:"project,omitempty"`
 	// BOMFailures lists the --bom types that were offered or requested but
 	// could not be downloaded; a non-empty list makes the scan exit 2. Kept
 	// out of the JSON report.
@@ -97,6 +100,9 @@ type ScanResult struct {
 	// Truncated is set for a recorded project run whose findings the history
 	// kept only the most severe of (spec 18 task 4's 4.3).
 	Truncated *ResultsTruncation `json:"-"`
+	// Partial is set for a recorded project run that Armis recorded as
+	// partial: a scanner of it failed, so its findings are missing.
+	Partial *ResultsPartial `json:"partial,omitempty"`
 	// BOMWritten lists the BOM types written to a file or stdout. A BOM-only
 	// scan that wrote none exits 2. Kept out of the JSON report.
 	BOMWritten []string `json:"-"`
@@ -137,6 +143,12 @@ func SummarizeFindings(findings []Finding) Summary {
 		}
 	}
 	return summary
+}
+
+// ResultsPartial is a partial run: the scanners that failed, when Armis
+// named them.
+type ResultsPartial struct {
+	FailedScanners []string `json:"failed_scanners"`
 }
 
 // ResultsTruncation is what the findings history kept of a run with more

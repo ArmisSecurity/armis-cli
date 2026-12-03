@@ -45,6 +45,15 @@ var (
 	syncScan bool
 	// asyncScan is --async: return once the scan is accepted.
 	asyncScan bool
+	// projectLabels is --project-label: the labels of a project this run
+	// creates, normalized by validatePublishFlags.
+	projectLabels []string
+	// noInput is --no-input: never ask the first-time project setup's
+	// questions (also ARMIS_NO_INPUT).
+	noInput bool
+	// runBranch is --branch: the branch a published run is filed under,
+	// instead of the detected one. Checked by validatePublishFlags.
+	runBranch string
 )
 
 var scanRepoCmd = &cobra.Command{
@@ -59,7 +68,12 @@ shorthand for this command.
 By default a scan is local-only: findings are printed and --fail-on sets the
 exit code, like a linter, and nothing is published. With --project <name> a CI
 run is published as a run of that AppSec project, which is created on first
-use; a run on a developer machine is published only with --report.`,
+use; a run on a developer machine is published only with --report.
+
+A project created on first use gets the scan filters the root .armisignore
+states. In a terminal the CLI first asks how to set it up, each question
+starting from that file, and on Create the file changes to state the answers
+too.`,
 	Example: `  $ armis-cli scan repo .
   $ armis-cli scan repo . --format json
   $ armis-cli scan repo . --format sarif --fail-on HIGH,CRITICAL
@@ -113,6 +127,15 @@ func addRepoScanFlags(cmd *cobra.Command) {
 		"Return as soon as the scan is accepted, without waiting for results: exits 0 once accepted "+
 			"and does not evaluate --fail-on (follow up with 'armis-cli scan status')")
 	cmd.MarkFlagsMutuallyExclusive("sync", "async")
+	cmd.Flags().StringSliceVar(&projectLabels, "project-label", nil,
+		"Label a project this run creates (repeatable, or comma-separated; at most 20, each of letters, "+
+			"digits and @ # . _ : / + -). An existing project's labels are left as they are")
+	cmd.Flags().BoolVar(&noInput, "no-input", false,
+		"Never ask questions: a project this run creates gets the scan filters the root .armisignore states "+
+			"(none without one) and --project-label's labels (also ARMIS_NO_INPUT=1)")
+	cmd.Flags().StringVar(&runBranch, "branch", "",
+		"Branch a published run is filed under, instead of the one detected from the checkout or the CI "+
+			"variables (needs --project; a name git accepts as a branch)")
 }
 
 // scanTargetError is a scan target that could not be looked up. Its message is
@@ -230,6 +253,9 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 	if wantGitHints(cmd) {
 		scanner = scanner.WithGitHints()
 	}
+	if runBranch != "" {
+		scanner = scanner.WithBranch(runBranch)
+	}
 
 	// Handle --include-files flag for targeted file scanning
 	if len(includeFiles) > 0 {
@@ -298,14 +324,55 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 	var published *project.Resolution
 	var publishedRun *model.ProjectRun
 	var resolveErr error
+	// appSecOff: the tenant has no AppSec projects, so the scan runs and
+	// gates unpublished.
+	appSecOff := false
 	if decision.Publish {
-		scanner = scanner.WithProjectResolver(func(ctx context.Context) (string, string, error) {
-			published, resolveErr = project.Resolve(ctx, client, tid, projectName)
+		scanner = scanner.WithProjectResolver(func(ctx context.Context, ignore repo.IgnoreSummary) (string, string, bool, error) {
+			// A project this run creates gets --project-label's labels and
+			// the scan filters the folder's .armisignore states. On a
+			// developer's terminal it first gets a setup, which starts from
+			// that file and changes it to state the answers, so this scan
+			// applies them too.
+			var edit *repo.ArmisignoreEdit
+			opts := project.ResolveOptions{Labels: projectLabels}
+			opts.Configure = func(ctx context.Context, name string) (*project.Setup, error) {
+				if !setupAllowed(decision) {
+					setup, err := defaultSetup(ignore, projectLabels)
+					if err != nil {
+						return nil, fmt.Errorf("%w, so nothing was created. Trim them, or create the project from a "+
+							"terminal (with --report), where its setup lets you choose what to keep", err)
+					}
+					return setup, nil
+				}
+				// armis:ignore cwe:20 reason:projectLabels were normalized by validatePublishFlags (project.NormalizeLabels: trimmed, lower-cased, at most 20 of 64 characters of the API's label alphabet) and only pre-fill the labels question; labels go to the create request's tags, never to .armisignore, whose lines come from the form's own validated answers
+				choice, err := runSetupForm(ctx, name, ignore, projectLabels, time.Now())
+				if err != nil {
+					return nil, err
+				}
+				if choice.edit != nil {
+					if err := repo.CheckArmisignoreEdit(ignore, *choice.edit); err != nil {
+						return nil, fmt.Errorf("the setup can't change .armisignore, so nothing was created: %w", err)
+					}
+				}
+				edit = choice.edit
+				return choice.setup, nil
+			}
+			published, resolveErr = project.Resolve(ctx, client, tid, projectName, opts)
+			if errors.Is(resolveErr, project.ErrProjectsUnavailable) {
+				// A tenant id no tenant has fails the upload next, with an
+				// error of its own.
+				cli.PrintWarning(fmt.Sprintf("--project %s: AppSec projects are not enabled for this tenant, so this "+
+					"scan is not published. It still runs and gates as usual.", projectName))
+				resolveErr, published, appSecOff = nil, nil, true
+				return "", "", false, nil
+			}
 			if resolveErr != nil {
-				return "", "", resolveErr
+				return "", "", false, resolveErr
 			}
 			announceProject(published, decision)
-			return published.Project.ProjectID, decision.Trigger, nil
+			changed := writeSetupEdit(published, ignore, edit)
+			return published.Project.ProjectID, decision.Trigger, changed, nil
 		}).WithProjectRunReporter(func(run *model.ProjectRun) {
 			publishedRun = run
 			reportProjectRun(published, run)
@@ -326,13 +393,19 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 		// A project lookup or create failure keeps its own message, not
 		// handleScanError's "scan failed:" prefix.
 		if resolveErr != nil {
-			return resolveErr
+			return projectResolveError(ctx, resolveErr)
 		}
 		return handleScanError(ctx, err)
 	}
 
+	// The JSON results name the project and run, as the --async record does,
+	// so a pipeline can link the run.
+	result.Project = publishedProject(published, decision, publishedRun)
+	if appSecOff {
+		result.Project = unpublishedProject(projectName, decision)
+	}
 	if asyncScan {
-		return renderAsyncAccepted(cmd, result, published, decision, publishedRun)
+		return renderAsyncAccepted(cmd, result)
 	}
 
 	// Resolve output destination and format (handles file creation, format auto-detection, colors)
@@ -357,6 +430,26 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 	}
 
 	return bomExit(result, formatScanResult(formatter, result, reportWriter(outputCfg.Writer), opts, minSeverity, failOnSeverities))
+}
+
+// projectResolveError is the command's error for a project lookup or
+// create that failed: a cancelled setup, or Ctrl-C (SIGTERM) while the API
+// was asked, is ErrScanCancelled (exit 130); any other keeps its own message.
+func projectResolveError(ctx context.Context, err error) error {
+	switch {
+	case errors.Is(err, project.ErrSetupCancelled):
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr) // end the line the terminal echoed ^C on
+		}
+		fmt.Fprintln(os.Stderr, "Project setup cancelled: nothing was created or uploaded.")
+		return ErrScanCancelled
+	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
+		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(os.Stderr, "Cancelled: nothing was uploaded.")
+		return ErrScanCancelled
+	default:
+		return err
+	}
 }
 
 // repoArg returns the repository path of scan repo and bom repo: the

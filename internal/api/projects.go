@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -44,6 +45,34 @@ type AppSecError struct {
 	Code       string
 	Detail     string
 	Context    map[string]any
+	// Invalid are the fields a FastAPI 422 validation error names.
+	Invalid []InvalidField
+}
+
+// InvalidField is one field a 422 validation error names, with the error's
+// type ("extra_forbidden" for a field the API doesn't declare).
+type InvalidField struct {
+	Field string
+	Type  string
+}
+
+// RefusedFields are the body fields a 422 refuses as ones the API doesn't
+// declare (extra_forbidden), as a server that predates them answers: each by
+// its top-level name ("suppressions" for "suppressions.cwes"), once.
+func (e *AppSecError) RefusedFields() []string {
+	if e == nil || e.StatusCode != http.StatusUnprocessableEntity {
+		return nil
+	}
+	var fields []string
+	for _, f := range e.Invalid {
+		if f.Type != "extra_forbidden" {
+			continue
+		}
+		if top, _, _ := strings.Cut(f.Field, "."); top != "" && !slices.Contains(fields, top) {
+			fields = append(fields, top)
+		}
+	}
+	return fields
 }
 
 // Error renders the status, code and detail.
@@ -176,7 +205,7 @@ func (c *Client) doAppSec(ctx context.Context, method, path string, params url.V
 
 	var reqBody io.Reader
 	if body != nil {
-		// armis:ignore cwe:770 reason:the only body is CreateProject's request, a name ValidateName caps at 64 characters and the constant project type; the GET calls send none
+		// armis:ignore cwe:770 reason:the only body is CreateProject's request: a name ValidateName caps at 64 characters, the constant project type, at most 20 labels of 64 characters that Resolve normalizes, and scan filters Resolve validates against the API's limits (at most 200 path excludes of 256 characters, 5 severities, 5 categories, 100 CWEs); the GET calls send none
 		bodyBytes, err := json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("failed to marshal request: %w", err)
@@ -229,9 +258,9 @@ var projectIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 // appSecPathPattern is the allowlist of AppSec routes the CLI calls: the
 // projects collection; one project by id; a project's effective scan
-// filters; and one of its runs' findings, by the run's id.
+// filters; and one of its runs, or its findings, by the run's id.
 var appSecPathPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(projectsPath) +
-	`(/[A-Za-z0-9_-]{1,128}(/scan-filters|/scans/s_[0-9a-f]{24}/findings)?)?$`)
+	`(/[A-Za-z0-9_-]{1,128}(/scan-filters|/scans/s_[0-9a-f]{24}(/findings)?)?)?$`)
 
 // IsValidProjectID reports whether id has the shape of an AppSec project id.
 func IsValidProjectID(id string) bool {
@@ -294,6 +323,7 @@ func parseAppSecError(status int, body []byte) *AppSecError {
 	apiErr.Context = envelope.Context
 
 	var detail string
+	// armis:ignore cwe:770 reason:body is the AppSec response doAppSec, the only caller, read through io.LimitReader(MaxAPIResponseSize), so decoding it is bounded at 50 MB
 	if err := json.Unmarshal(envelope.Detail, &detail); err == nil {
 		apiErr.Detail = detail
 		return apiErr
@@ -312,14 +342,18 @@ func parseAppSecError(status int, body []byte) *AppSecError {
 		return apiErr
 	}
 	var items []struct {
-		Loc []any  `json:"loc"`
-		Msg string `json:"msg"`
+		Loc  []any  `json:"loc"`
+		Msg  string `json:"msg"`
+		Type string `json:"type"`
 	}
+	// armis:ignore cwe:770 reason:body is the AppSec response doAppSec, the only caller, read through io.LimitReader(MaxAPIResponseSize), so decoding it is bounded at 50 MB
 	if err := json.Unmarshal(envelope.Detail, &items); err == nil && len(items) > 0 {
 		msgs := make([]string, 0, len(items))
 		for _, it := range items {
-			if field := validationField(it.Loc); field != "" {
+			field := validationField(it.Loc)
+			if field != "" {
 				msgs = append(msgs, field+": "+it.Msg)
+				apiErr.Invalid = append(apiErr.Invalid, InvalidField{Field: field, Type: it.Type})
 			} else {
 				msgs = append(msgs, it.Msg)
 			}

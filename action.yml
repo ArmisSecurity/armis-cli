@@ -35,9 +35,9 @@ inputs:
     required: false
     default: 'sarif'
   fail-on:
-    description: 'Comma-separated severity levels to fail on (e.g., HIGH,CRITICAL). Empty string for informational mode (never fail).'
+    description: 'Severity to fail on, with every level above it (e.g., HIGH fails on HIGH and CRITICAL; a list counts from its lowest level). Empty string for informational mode (never fail).'
     required: false
-    default: ''
+    default: 'CRITICAL'
   exit-code:
     description: 'Exit code to return when build fails'
     required: false
@@ -57,11 +57,15 @@ inputs:
     required: false
     default: '60'
   include-files:
-    description: 'Comma-separated list of file paths to scan (relative to repository root)'
+    description: 'Comma-separated list of file paths to scan (relative to repository root). Not with project: a scan of only some files cannot be published, so the CLI exits 1.'
     required: false
     default: ''
   project:
-    description: 'Publish the scan to this Armis AppSec project, created on first use (repo scans only). Empty keeps the scan local-only.'
+    description: 'Publish the scan to this Armis AppSec project, created on first use with the scan filters stated in the .armisignore at the root of scan-target (repo scans only; not with include-files). Empty, the default, passes no --project, so the scan runs unpublished, without a warning.'
+    required: false
+    default: ''
+  project-labels:
+    description: 'Comma-separated labels for a project this run creates (needs project; at most 20, each of letters, digits and @ # . _ : / + -). An existing project keeps its labels.'
     required: false
     default: ''
   build-from-source:
@@ -181,6 +185,7 @@ runs:
         OUTPUT_FILE: ${{ inputs.output-file }}
         INCLUDE_FILES: ${{ inputs.include-files }}
         PROJECT: ${{ inputs.project }}
+        PROJECT_LABELS: ${{ inputs.project-labels }}
       run: |
         set +e
 
@@ -229,9 +234,10 @@ runs:
         fi
         SCAN_ARGS+=("--format" "$OUTPUT_FORMAT")
 
-        if [ -n "$FAIL_ON" ]; then
-          SCAN_ARGS+=("--fail-on" "$FAIL_ON")
-        fi
+        # Always passed: an empty fail-on (set explicitly; the default is
+        # CRITICAL) is the CLI's --fail-on "", which never fails. Left out, the
+        # CLI would gate on its own default, CRITICAL.
+        SCAN_ARGS+=("--fail-on" "$FAIL_ON")
 
         SCAN_ARGS+=("--exit-code" "$EXIT_CODE_VAL")
         SCAN_ARGS+=("--scan-timeout" "$SCAN_TIMEOUT")
@@ -257,6 +263,16 @@ runs:
           SCAN_ARGS+=("--project" "$PROJECT")
         fi
 
+        # Labels for a project this run creates; the CLI validates them.
+        # armis:ignore cwe:20 reason:passed as one quoted array element and run without eval, so nothing is interpreted; armis-cli validates the labels (at most 20 of 64 characters, no control characters) before any I/O, as it validates the project input's name
+        if [ -n "$PROJECT_LABELS" ]; then
+          if [ -z "$PROJECT" ]; then
+            echo "Error: 'project-labels' needs 'project'."
+            exit 1
+          fi
+          SCAN_ARGS+=("--project-label" "$PROJECT_LABELS")
+        fi
+
         # Execute command safely without eval
         if [ -n "$OUTPUT_FILE" ]; then
           armis-cli "${SCAN_ARGS[@]}" > "$OUTPUT_FILE"
@@ -267,11 +283,19 @@ runs:
           SCAN_EXIT_CODE=$?
         fi
 
-        echo "exit-code=$SCAN_EXIT_CODE" >> $GITHUB_OUTPUT
+        echo "exit-code=$SCAN_EXIT_CODE" >> "$GITHUB_OUTPUT"
 
-        # For multiline output, use heredoc
-        echo "results<<EOF" >> $GITHUB_OUTPUT
-        echo "$SCAN_RESULTS" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
+        # A random delimiter, so no line of the scan output can end the value
+        # early and set other outputs.
+        delimiter="ARMIS_EOF_$(openssl rand -hex 16 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+        if grep -qxF -- "$delimiter" <<< "$SCAN_RESULTS"; then
+          echo "Warning: the scan output holds a line equal to the output delimiter, so the 'results' output is not set."
+        else
+          {
+            echo "results<<$delimiter"
+            printf '%s\n' "$SCAN_RESULTS"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+        fi
 
         exit $SCAN_EXIT_CODE

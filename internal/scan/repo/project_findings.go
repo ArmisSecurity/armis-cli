@@ -77,9 +77,10 @@ func convertProjectRunFindings(rows []model.RunFinding, debug bool, includeNonEx
 }
 
 // runFinding maps one row and its detail. What the history doesn't keep
-// stays empty: columns, fix proposals and OWASP titles. Whether the verifier
-// held the finding or its fix valid stays unknown (a nil IsValid), so the
-// output leaves it out rather than say false.
+// stays empty: columns and fix proposals, and OWASP titles from a server that
+// serves no classification. Whether the verifier held the finding or its fix
+// valid stays unknown (a nil IsValid), so the output leaves it out rather than
+// say false.
 func runFinding(row *model.RunFinding, detail *model.RunFindingDetail) model.Finding {
 	// A secret by its type, or a finding of another type whose code holds
 	// one: the history wrote it as a secret, as the normalized path's
@@ -94,7 +95,7 @@ func runFinding(row *model.RunFinding, detail *model.RunFindingDetail) model.Fin
 		CVEs:                    nonEmpty(detail.Identifiers.CVEs),
 		CWEs:                    nonEmpty(detail.Identifiers.CWEs),
 		FindingCategory:         category,
-		OWASPCategories:         owaspCategories(detail.Identifiers.OWASP),
+		OWASPCategories:         owaspCategories(detail.Identifiers.OWASP, detail.Classification),
 		LongDescriptionMarkdown: deref(detail.DetailsMarkdown),
 		URLs:                    nonEmpty(detail.References),
 	}
@@ -224,15 +225,26 @@ func runValidation(evidence *model.RunFindingEvidence) *model.FindingValidation 
 	return &validation
 }
 
-// owaspCategories are a finding's OWASP categories, by id: the history keeps
-// no titles.
-func owaspCategories(ids []string) []model.OWASPCategory {
+// owaspCategories are a finding's OWASP categories, by the ids its identifiers
+// hold, titled as its classification titles them. A server that serves no
+// classification leaves them untitled.
+func owaspCategories(ids []string, classification *model.RunFindingClassification) []model.OWASPCategory {
 	if len(ids) == 0 {
 		return nil
 	}
+	titles := map[string]string{}
+	if classification != nil {
+		for _, c := range classification.OWASPCategories {
+			if c.Title != nil {
+				titles[c.ID] = *c.Title
+			}
+		}
+	}
+	// armis:ignore cwe:770 reason:ids are a finding's OWASP ids from the AppSec response, which doAppSec reads through io.LimitReader(MaxAPIResponseSize), so they are bounded at 50 MB
 	categories := make([]model.OWASPCategory, 0, len(ids))
+	// armis:ignore cwe:770 reason:the same 50 MB bound: ids come from the AppSec response doAppSec reads through io.LimitReader
 	for _, id := range ids {
-		categories = append(categories, model.OWASPCategory{ID: id})
+		categories = append(categories, model.OWASPCategory{ID: id, Title: titles[id]})
 	}
 	return categories
 }

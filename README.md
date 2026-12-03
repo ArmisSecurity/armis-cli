@@ -506,7 +506,7 @@ Invoke-WebRequest -Uri "https://github.com/ArmisSecurity/armis-cli/releases/late
 ```text
 --format string         Output format: human, json, sarif, junit (default: human)
 --no-progress           Disable progress indicators
---fail-on strings       Fail build on severity levels (default: [CRITICAL])
+--fail-on strings       Fail build on findings at or above this severity: HIGH fails on HIGH and CRITICAL, a list counts from its lowest level, "" never fails (default: CRITICAL)
 --min-severity string   Only display findings at or above this severity (display only: --fail-on still evaluates all findings, and SARIF output always includes them all)
 --exit-code int         Exit code to use when failing (default: 1)
 --page-limit int        Results page size for pagination (default: 500, range: 1-1000)
@@ -752,32 +752,139 @@ and `GO_PIPELINE_NAME`. Setting `CI` (or `CONTINUOUS_INTEGRATION`) to `false`,
 Later scans with the same name reuse it and never create a duplicate.
 A CLI project has no git integration behind it. It is listed with source
 `cli`, whether you scanned a git repository, a plain folder or a monorepo
-subfolder. Names are case-sensitive. If the only existing project differs
-from your name by case (`Checkout-Service` vs `checkout-service`), the scan
-stops instead of creating a near-duplicate. Finding or creating a project
-needs credentials with the `admin` or `developer` role.
+subfolder. Armis compares project names ignoring case, so a project can't be
+created next to one whose name differs from it only by case. When the only
+existing project differs from your name by case (`Checkout-Service` vs
+`checkout-service`), the scan stops and names the existing spelling to pass to
+`--project`. Finding or creating a project needs credentials with the `admin`
+or `developer` role.
+
+**Setting up a new project.** Unless you set it up in a terminal (below), a
+project the scan creates gets the scan filters of the `.armisignore` at the
+root of the scanned folder (the path given to `scan repo`), so the project and
+the file agree:
+
+- its path patterns are the project's path excludes;
+- its `category:` and `cwe:` lines are the findings it suppresses;
+- severity lines that hide everything below a severity are its minimum
+  severity (`severity:LOW` and `severity:INFO` are a minimum of Medium), and
+  any others are severities it suppresses.
+
+`rule:` lines, and nested `.armisignore` files, have no project setting: they
+stay in the files only.
+
+A project created with filters has every kind of filter set: a kind it isn't
+given is set to none (no minimum severity, no path excludes, and no
+severities, categories or CWEs suppressed), not to the tenant's. So a file that
+states any filter overrides all of the tenant's global filters for the project,
+and so does *Set up now* (below), which always sets them. A folder without an
+`.armisignore`, or with one that states no filter, gets a project with no
+filters of its own, which uses all of the tenant's. An admin can change the
+project's filters later in the AppSec UI.
+
+A project takes at most 200 path patterns, each at most 256 characters long,
+with at most 32 wildcards (`*`, `?`, `[`) and no control, format or
+line-separator character. Each must be a gitignore pattern Armis can apply,
+which rules out, for example, one that names no path (a lone `!`, `!/`, `/` or
+`//`), one that ends in a backslash that escapes nothing, and one with an
+unclosed `[` or an unknown `[:class:]`. The CLI checks this before anything is
+created. A UTF-16 `.armisignore`, as Windows PowerShell 5.1 writes one with
+`>`, is ignored with a warning: save it as UTF-8.
+
+When the project doesn't exist yet and the scan runs in a terminal (a
+`--report` run on your machine, not CI), the CLI asks first: *Set up now*, *Use
+defaults* or *Cancel*.
+
+*Set up now* asks, one question at a time, what the AppSec UI asks when it
+creates a CLI project:
+
+- the minimum severity; findings below it are still scanned, but hidden from
+  reports and `--fail-on`;
+- path excludes, in gitignore syntax (`!` re-includes); a pattern a project
+  can't take is refused with the reason, and the question asks again;
+- findings to suppress, by severity, by scanner category and by CWE;
+- the project's labels.
+
+Each filter question starts from what your `.armisignore` states, and its
+title notes that the answer also goes to `.armisignore`. Without the file, the
+minimum severity starts at Medium and the others empty. The labels are stored
+on the project only. Enter keeps an answer, and `-` empties it.
+
+A summary shows the settings sent to Armis and the exact changes to
+`.armisignore`; then *Create the project*, *Edit* or *Cancel*. On *Create*:
+
+- the project is created with the answers;
+- `.armisignore` changes to state the same filters. New ones are appended in a
+  marked block. One you took out is commented out in place, after a marker
+  that names the project and the date, and never deleted. Path patterns keep
+  the order you gave: when it isn't the file's (`*.log, !important.log` over a
+  file that has `!important.log`), the ones the file had are commented out as
+  moved and appended in that order. Your other lines are kept. The change is
+  checked before the project is created, so one the CLI can't make (past the
+  file's 1,000 lines or 1 MB, say) creates nothing;
+- this scan already applies them. Commit `.armisignore`, so CI scans apply
+  them too.
+
+*Use defaults* creates the project with the filters of `.armisignore` as it
+is, and leaves the file as it is. *Cancel* (or Ctrl+C in a question) creates
+and uploads nothing, and exits `130`.
+
+In CI, without a terminal, or with `--no-input` (or `ARMIS_NO_INPUT=1`), the
+CLI asks nothing: the project gets the filters of `.armisignore` as it is, and
+the file is left as it is. When the file states path patterns a project can't
+take, as above, the run fails before anything is created or uploaded: fix or
+trim the file, or set the project up once from a terminal, where you choose
+what to keep. A run never changes an existing project.
+
+`--project-label <label>` labels a project the run creates. Repeat it or
+separate labels with commas: at most 20, each of up to 64 letters, digits and
+`@ # . _ : / + -`, starting with a letter, a digit, `@` or `#`. A label Armis
+would refuse fails before anything is uploaded. An existing project keeps its
+labels: when the ones you pass differ, the CLI warns and changes nothing.
+
+An Armis server that takes no labels or filters on a new project creates it
+without them, and the CLI warns; `.armisignore` still applies its filters to
+the CLI's scans.
 
 **Runs.** Once the scan starts, the CLI prints the run Armis recorded it as
 (`Recorded as run s_... of project checkout-service`). The run is filed under
 the branch of the checkout, or, when the checkout is detached as CI checkouts
 often are, the branch the CI variables name (`GITHUB_HEAD_REF`,
 `GITHUB_REF_NAME`, `CI_COMMIT_BRANCH`, `BUILD_SOURCEBRANCH` and others). A
-paused project still records the runs that name it. When Armis records no
-run, the scan still runs and gates as usual, and the CLI says why:
+tag's build is filed under no branch, also on CIs that then set their branch
+variable to the tag (Travis CI, Buildkite, AppVeyor, Semaphore, Drone, Bitrise).
+`--branch <name>` files it under that branch instead, for an exported tree, a
+folder that isn't a git checkout, or a CI the CLI doesn't know; a name git
+would refuse as a branch fails before anything is uploaded. Non-ASCII letters
+(`feature/über`) are fine; spaces and invisible characters are not. A paused project
+still records the runs that name it. When Armis records no
+run, the scan still runs and gates as usual, and the CLI says why (the JSON
+`reason`, below):
 
-- the tenant does not record CLI scans as project runs yet;
-- the project is archived (resume it in Armis to record runs again);
-- the project is not a CLI project, such as one bound to a repository by a
-  git integration (name a project of its own for CLI scans);
-- the project was deleted after the scan found it.
+- the tenant does not record CLI scans as project runs yet (`disabled`);
+- AppSec projects are not enabled for the tenant (`disabled`): the CLI can't
+  find or create the project, so it warns and runs the scan unpublished. A
+  tenant ID no tenant has still fails, at the upload;
+- the project is archived (`project_archived`; an admin can resume it with the
+  AppSec API's `POST /api/v1/appsec/projects/{project_id}:resume`, so it
+  records runs again);
+- the project is not a CLI project (`project_not_cli`), such as one bound to a
+  repository by a git integration (name a project of its own for CLI scans);
+- the project was deleted after the scan found it (`project_not_found`);
+- Armis refused the branch name the scan sent (`invalid_branch`): name the
+  branch with `--branch`;
+- Armis could not record the run (`not_recorded`).
 
 An Armis server that predates project runs records none; the CLI prints a
 note saying so.
 
 **A recorded run's findings.** When Armis records the scan as a run, the CLI
 reads the run's findings from AppSec once the scan completes, so its output,
-`--fail-on` and the Armis UI agree. The project's Armis scan filters (its own,
-over the tenant's global filters for CLI projects) apply on the server:
+`--fail-on` and the Armis UI agree, except on findings the verifier graded low
+or medium exploitability: as on an unpublished scan, the output and
+`--fail-on` leave them out unless `--include-non-exploitable` is passed, and
+the UI counts them as open. The project's Armis scan filters (its own, over the
+tenant's global filters for CLI projects) apply on the server:
 
 - a finding they suppress is left out of the output and of `--fail-on`;
 - `--show-suppressed` shows it, labeled with the filter that suppressed it,
@@ -798,17 +905,27 @@ It exits `2` (results incomplete) when:
   run, had not recorded them within the scan timeout, or could not serve them;
 - Armis kept only the 50,000 most severe of the run's findings, none of them
   matched `--fail-on`, and a level `--fail-on` names is at or below the least
-  severe finding kept, so the dropped findings could hold it.
+  severe finding kept, so the dropped findings could hold it;
+- Armis recorded the run as partial, because a scanner failed, and the
+  findings read pass `--fail-on`, which the failed scanner's could have failed.
+  The CLI warns which scanner failed, and the JSON results carry `partial`
+  with its `failed_scanners`. A gate the findings read fail fails as usual,
+  and `--fail-on ""` only warns.
 
 A server that keeps no findings history for CLI runs, or a run recorded before
 it did, is read the way an unpublished scan is. A recorded run's findings hold
-what the findings history keeps: no columns, fix proposals or OWASP titles, no
-`is_valid` (whether the verifier held the finding or its fix valid is left out),
-and text within the history's caps (description 16 KiB, details and patch
-32 KiB, snippet 8 KiB, 20 URLs). A finding's category is its type's, so one the
+what the findings history keeps: no columns or fix proposals, OWASP titles
+only from a server that names them, no `is_valid` (whether the verifier held
+the finding or its fix valid is left out), and text within the history's caps
+(description 16 KiB, details and patch 32 KiB, snippet 8 KiB, 20 URLs). A finding's category is its type's, so one the
 normalizer filed under `POLICY_VIOLATION` or `UNKNOWN` gets another SARIF
 `ruleId` than on an unpublished scan. `--debug` prints the project's scan
 filters, written as an `.armisignore`.
+
+**A recorded run's SBOM and VEX.** The AppSec UI exports a finished run's SBOM
+whatever the CLI passed, but its VEX only when the scan ran with `--vex`. The
+project's SBOM and VEX are those of its last successful run, so a pipeline
+that wants the project's VEX in the UI passes `--vex` on every run.
 
 **Project names** are checked before anything is uploaded. A name that breaks
 a rule fails the command with the rule it broke and a valid example. It is
@@ -843,8 +960,13 @@ downloaded. With `--format json` it writes a record of the accepted scan:
 ```
 
 When no run was recorded, `recorded` is `false` and `reason` says why
-(`disabled`, `project_archived`, `project_not_cli`, `project_not_found` or
-`not_recorded`). A server that predates project runs leaves both out.
+(`disabled`, `project_archived`, `project_not_cli`, `project_not_found`,
+`invalid_branch` or `not_recorded`). A server that predates project runs leaves
+both out. On a tenant without AppSec projects there is no `project_id`, and
+`reason` is `disabled`. A `--sync` scan's `--format json` results carry the
+same `project` object next to its findings, so a pipeline can link the run. A
+scan that isn't to be published (no `--project`, or `--project` on a developer
+machine without `--report`) has none.
 
 Other formats write nothing in async mode. An empty SARIF upload would close
 every open code-scanning alert. Follow up on an async scan with
@@ -855,8 +977,9 @@ Notes:
 - `--changed` and `--include-files` cannot be published. A run covering a few
   files would under-report the project's findings. They still work for local
   gating without `--project`.
-- `--project`, `--report`, `--sync` and `--async` are available on `scan repo`
-  and on the `scan <path>` shorthand.
+- `--project`, `--report`, `--sync`, `--async`, `--project-label`, `--branch`
+  and `--no-input` are available on `scan repo` and on the `scan <path>`
+  shorthand.
 
 ### Scan Container Image
 
@@ -1014,7 +1137,7 @@ Notes:
 - On a server that predates BOM-only scans, the command exits 1 after the
   upload with
   `this Armis server does not support BOM-only scans yet; run: armis-cli scan repo|image <target> [tenant flags] [upload flags] --bom <types> [--bom-format <format>] [--bom-output <dir>]`.
-  The command after `run: ` is the matching `scan repo` or `scan image` with
+  The command after `run:` is the matching `scan repo` or `scan image` with
   `--bom`, which runs a security scan as well. It names the target, the
   `--tenant-id`, `--region`, `--dev`, `--scan-timeout` and `--upload-timeout`
   flags you typed, `--include-files`,
@@ -1158,7 +1281,7 @@ Run `armis-cli <command> --help` for the full flag reference of any command.
 
 ## Ignoring Files and Suppressing Findings
 
-A `.armisignore` file in your repository root controls two things: which files are excluded from the scan upload, and which findings are suppressed from results.
+A `.armisignore` file at the root of the scanned folder (the path given to `scan repo`) controls two things: which files are excluded from the scan upload, and which findings are suppressed from results.
 
 ### Path exclusion (gitignore syntax)
 
@@ -1180,7 +1303,7 @@ vendor/
 
 ### Finding suppression directives
 
-Directives in the **root** `.armisignore` suppress matched findings post-scan. They are excluded from `--fail-on` evaluation and from human/JUnit output, left out of SARIF (so GitHub code scanning closes their alerts), and marked as suppressed in JSON. Use `--show-suppressed` to include them in output. Unlike `.armisignore` severity directives, `--min-severity` only hides active findings from human, JSON and JUnit output: hidden findings still count toward `--fail-on`, and the CLI warns when they fail the scan. SARIF output always includes every finding, so adding the flag never closes GitHub alerts.
+Directives in the **root** `.armisignore` suppress matched findings post-scan. They are excluded from `--fail-on` evaluation and from human/JUnit output, left out of SARIF (so GitHub code scanning closes their alerts), and marked as suppressed in JSON. Use `--show-suppressed` to include them in output; on a scan Armis records as a project run, it also shows the findings the project's Armis scan filters suppressed (see [Publish to a Project](#publish-to-a-project)). Unlike `.armisignore` severity directives, `--min-severity` only hides active findings from human, JSON and JUnit output: hidden findings still count toward `--fail-on`, and the CLI warns when they fail the scan. SARIF output always includes every finding, so adding the flag never closes GitHub alerts.
 
 Format: `<type>:<value> -- <optional reason>`
 
@@ -1189,7 +1312,9 @@ Format: `<type>:<value> -- <optional reason>`
 | `rule:` | Any rule ID (free-form string) | `rule:G304 -- path validated upstream` |
 | `category:` | `sast`, `secrets`, `iac`, `sca`, `license` | `category:license` |
 | `severity:` | `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO` | `severity:LOW` |
-| `cwe:` | Any non-negative integer | `cwe:73 -- intentional, sanitized` |
+| `cwe:` | Any non-negative integer, bare or as `CWE-73` | `cwe:73 -- intentional, sanitized` |
+
+A `category:` directive names the finding's category, as the Armis scan filters do: `sca` is a dependency vulnerability, with or without a CVE; `sast` is a finding a code scanner reported, a hard-coded credential included; `secrets` is a leaked secret; `iac` is a misconfiguration or policy violation; `license` is a license finding.
 
 Example `.armisignore`:
 
@@ -1240,7 +1365,7 @@ armis-cli supply-chain check -o supply-chain.sarif --fail-on high
 
 By default `check` only reports packages that are **new** versus the base branch lockfile (auto-detected from `origin/main`). Use `--all` to audit every package, and `--fail-open` to pass when the registry is unreachable.
 
-> **Fail the build:** `check` reports findings as MEDIUM/HIGH severity. To gate CI, pass `--fail-on medium` (or `high`) — the default `--fail-on` is CRITICAL, which supply-chain findings never reach.
+> **Fail the build:** `check` reports findings as MEDIUM/HIGH severity. Its `--fail-on` defaults to `medium`, which fails the build on both; pass `--fail-on high` to fail on HIGH findings only.
 
 ### Enforce locally during installs
 
@@ -1369,14 +1494,19 @@ jobs:
 |-------|------|---------|-------------|
 | `scan-type` | string | `repo` | Type of scan: `repo` or `image` |
 | `scan-target` | string | `.` | Path for repo scan, image name for image scan |
-| `fail-on` | string | `CRITICAL` | Severity levels to fail on (e.g., `HIGH,CRITICAL`) |
+| `fail-on` | string | `CRITICAL` | Severity to fail on, with every level above it (e.g., `HIGH` fails on HIGH and CRITICAL). An empty string never fails |
 | `pr-comment` | boolean | `true` | Post scan results as PR comment |
 | `upload-artifact` | boolean | `true` | Upload SARIF results as artifact |
 | `artifact-retention-days` | number | `30` | Days to retain artifacts |
 | `image-tarball` | string | | Path to image tarball (for image scans) |
 | `scan-timeout` | number | `60` | Scan timeout in minutes |
-| `include-files` | string | | Comma-separated file paths to scan (for targeted scanning) |
+| `include-files` | string | | Comma-separated file paths to scan (for targeted scanning). Not with `project`: a scan of only some files can't be published, so the scan fails |
+| `project` | string | | Publish the scan to this Armis AppSec project, created on first use (repo scans only; see [Publish to a Project](#publish-to-a-project)). Empty leaves the scan unpublished |
+| `project-labels` | string | | Comma-separated labels for a project this run creates (needs `project`). An existing project keeps its labels |
+| `category` | string | `armis-security-scan` | The GitHub Code Scanning category of the SARIF upload; give each workflow its own, so one's upload doesn't close another's alerts |
 | `region` | string | | Armis cloud region (overrides auto-discovery) |
+
+A scan that ends in an error, with incomplete results (exit `2`) or cancelled fails the job whatever `fail-on` is, and uploads nothing: only the SARIF report of a completed scan is uploaded to Code Scanning, kept as an artifact and posted as the PR comment. A pull request from a fork gets no secrets, so its scan fails too.
 
 **Required secrets:**
 
@@ -1452,6 +1582,11 @@ jobs:
           sarif_file: results.sarif
 ```
 
+The examples below publish each scan as a run of the AppSec project
+`my-service`, which the first run creates, and gate on HIGH and CRITICAL
+findings. Drop `--project` to gate without publishing (see
+[Publish to a Project](#publish-to-a-project)).
+
 ### GitLab CI
 
 ```yaml
@@ -1462,7 +1597,7 @@ security-scan:
     - apk add --no-cache curl bash
     - curl -sSL https://raw.githubusercontent.com/ArmisSecurity/armis-cli/main/scripts/install.sh | bash
   script:
-    - armis-cli scan repo . --format json --fail-on CRITICAL
+    - armis-cli scan repo . --project my-service --format json --fail-on HIGH,CRITICAL
   variables:
     ARMIS_CLIENT_ID: $ARMIS_CLIENT_ID
     ARMIS_CLIENT_SECRET: $ARMIS_CLIENT_SECRET
@@ -1482,7 +1617,7 @@ pipeline {
             steps {
                 sh '''
                     curl -sSL https://raw.githubusercontent.com/ArmisSecurity/armis-cli/main/scripts/install.sh | bash
-                    armis-cli scan repo . --format junit > scan-results.xml
+                    armis-cli scan repo . --project my-service --format junit --fail-on HIGH,CRITICAL > scan-results.xml
                 '''
                 junit 'scan-results.xml'
             }
@@ -1503,7 +1638,7 @@ steps:
     curl -sSL https://raw.githubusercontent.com/ArmisSecurity/armis-cli/main/scripts/install.sh | bash
   displayName: 'Install Armis CLI'
 - script: |
-    armis-cli scan repo . --format junit > $(Build.ArtifactStagingDirectory)/scan-results.xml
+    armis-cli scan repo . --project my-service --format junit --fail-on HIGH,CRITICAL > $(Build.ArtifactStagingDirectory)/scan-results.xml
   env:
     ARMIS_CLIENT_ID: $(ARMIS_CLIENT_ID)
     ARMIS_CLIENT_SECRET: $(ARMIS_CLIENT_SECRET)
@@ -1531,7 +1666,7 @@ jobs:
       - run:
           name: Run Security Scan
           command: |
-            armis-cli scan repo . --format json --fail-on HIGH,CRITICAL
+            armis-cli scan repo . --project my-service --format json --fail-on HIGH,CRITICAL
 workflows:
   version: 2
   scan:
@@ -1551,7 +1686,7 @@ pipelines:
         script:
           - apk add --no-cache curl bash
           - curl -sSL https://raw.githubusercontent.com/ArmisSecurity/armis-cli/main/scripts/install.sh | bash
-          - armis-cli scan repo . --format json --fail-on CRITICAL
+          - armis-cli scan repo . --project my-service --format json --fail-on HIGH,CRITICAL
 ```
 
 ---
@@ -1572,6 +1707,8 @@ Pick the authentication method that matches the environment:
 | `ARMIS_REGION` | Armis cloud region (equivalent to `--region` flag) |
 
 When using client credentials, the tenant ID is automatically extracted from the token.
+
+Client credentials need no login step: every command signs in with them. In CI, set the two variables and run the scan. `armis-cli auth login --client-id … --client-secret …`, or `auth login` in a CI job with the variables set, checks them and exits; `auth whoami` shows the identity they resolve to. In CI without them, `auth login` fails at once instead of waiting for a browser sign-in nobody can complete.
 
 **SSO (recommended for interactive use):**
 
@@ -1598,6 +1735,7 @@ Before users can sign in with SSO, an IT admin registers the tenant's identity p
 | `ARMIS_PAGE_LIMIT` | Results pagination size (default: 500) |
 | `ARMIS_THEME` | Terminal background theme: auto, dark, light (default: auto) |
 | `ARMIS_NO_UPDATE_CHECK` | Disable automatic update checking |
+| `ARMIS_NO_INPUT` | Never ask questions, as `--no-input` does: set to `1` (any value but empty, `0`, `false`, `no` or `off`) |
 | `ARMIS_NO_SYSTEM_PROXY` | Ignore the operating system's proxy settings (see [timeouts behind a proxy](#troubleshooting-timeouts-eof-or-tls-errors-behind-a-proxy)) |
 | `ARMIS_TLS_HANDSHAKE_TIMEOUT` | TLS handshake limit, default 10s (Go duration or seconds) |
 
@@ -1632,22 +1770,23 @@ Before users can sign in with SSO, an IT admin registers the tenant's identity p
 
 ## Finding Types
 
-- `VULNERABILITY` – Code vulnerabilities (SAST)
-- `CONTAINER` – Container image vulnerabilities
-- `SCA` – Software Composition Analysis (dependency vulnerabilities)
+- `VULNERABILITY` – Code vulnerabilities (SAST), and any finding with a CVE, such as a vulnerable dependency or container image package
+- `SCA` – Software Composition Analysis: dependency vulnerabilities without a CVE, and findings of a category the CLI doesn't know
 - `SECRET` – Exposed secrets and credentials
 - `LICENSE` – License compliance risks
-- `IAC` – Infrastructure as Code misconfigurations
+- `MISCONFIG` – Infrastructure-as-code and CI/CD misconfigurations, and policy violations
+
+An `.armisignore` `category:` directive matches a finding's category, not its type; see [Finding suppression directives](#finding-suppression-directives).
 
 ---
 
 ## Exit Codes
 
 - `0` - Scan completed with no blocking findings, or an `--async` scan was accepted
-- `--exit-code` value (default `1`) - Scan found findings at a `--fail-on` severity
+- `--exit-code` value (default `1`) - Scan found findings at or above the `--fail-on` severity
 - `1` - Error: invalid flags (such as an invalid `--project` name), authentication, upload, timeout, or a failed scan
-- `2` - Scan completed, but its results or a requested BOM could not be downloaded, or `bom` wrote no BOM
-- `130` - Scan cancelled with Ctrl+C
+- `2` - Results incomplete: the scan completed, but its results could not be downloaded, a recorded run's findings could not all be read or the run is partial (see [Publish to a Project](#publish-to-a-project)), a requested BOM could not be downloaded, or `bom` wrote no BOM
+- `130` - Scan cancelled with Ctrl+C or SIGTERM, or a new project's setup cancelled (nothing was created or uploaded). A cancel while the CLI finds or creates the project uploads nothing
 
 With the default `--exit-code 1`, findings and errors share exit code `1`; set
 `--exit-code` to another value to tell them apart.

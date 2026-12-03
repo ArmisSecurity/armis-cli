@@ -395,11 +395,8 @@ func parseDirectiveParams(text string) *InlineDirective {
 
 // matchesInlineDirective applies AND logic: all non-empty scope params must match.
 func matchesInlineDirective(finding model.Finding, d *InlineDirective) bool {
-	if d.Category != "" {
-		expected, ok := categoryToFindingType[d.Category]
-		if !ok || finding.Type != expected {
-			return false
-		}
+	if d.Category != "" && !categoryMatches(finding, d.Category) {
+		return false
 	}
 
 	if d.Rule != "" {

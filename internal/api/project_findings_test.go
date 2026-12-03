@@ -286,7 +286,7 @@ func TestClient_FetchAllProjectRunFindings(t *testing.T) {
 			testutil.JSONResponse(t, w, http.StatusOK, runFindingsPage(1, 1, 1, "f_1"))
 		})
 		httpClient := httpclient.NewClient(httpclient.Config{
-			Timeout: 5 * time.Second, RetryMax: 2, RetryWaitMin: time.Millisecond, RetryWaitMax: 5 * time.Millisecond,
+			Timeout: 5 * time.Second, RetryMax: 2, RetryWaitMin: time.Millisecond, RetryWaitMax: time.Second,
 		})
 		client, err := NewClient(srv.URL, testutil.NewTestAuthProvider("token123"), false, time.Minute,
 			WithHTTPClient(httpClient), WithAllowLocalURLs(true))
@@ -343,14 +343,19 @@ func TestAppSecURL_TakesARunsFindingsAndAProjectsScanFilters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}
-	for _, path := range []string{testRunPath, "/api/v1/appsec/projects/" + testRunProject + "/scan-filters"} {
+	for _, path := range []string{
+		testRunPath,
+		"/api/v1/appsec/projects/" + testRunProject + "/scan-filters",
+		"/api/v1/appsec/projects/" + testRunProject + "/scans/" + testRunID,
+	} {
 		if _, err := c.appSecURL(path, nil); err != nil {
 			t.Errorf("appSecURL(%q): %v", path, err)
 		}
 	}
 	for _, path := range []string{
 		"/api/v1/appsec/projects/" + testRunProject + "/scans/s_1/findings",
-		"/api/v1/appsec/projects/" + testRunProject + "/scans/" + testRunID,
+		"/api/v1/appsec/projects/" + testRunProject + "/scans/s_1",
+		"/api/v1/appsec/projects/" + testRunProject + "/scans/" + testRunID + "/assets",
 		testRunPath + "/f_1",
 		"/api/v1/appsec/projects/" + testRunProject + "/scans/" + testRunID + "/findings/../x",
 		"/api/v1/appsec/projects/" + testRunProject + "/scan-filters/x",

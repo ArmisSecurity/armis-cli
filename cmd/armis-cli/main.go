@@ -47,6 +47,14 @@ func main() {
 			cmd.PrintUpdateNotification()
 			os.Exit(2)
 		}
+		// Handle a partial run (a scanner failed, and the findings read pass
+		// --fail-on)
+		var partialErr *output.ErrResultsPartial
+		if errors.As(err, &partialErr) {
+			cli.PrintWarning(partialErr.Error())
+			cmd.PrintUpdateNotification()
+			os.Exit(2)
+		}
 		// Handle missing BOMs (scan succeeded but a --bom download failed)
 		var bomErr *output.ErrBOMIncomplete
 		if errors.As(err, &bomErr) {

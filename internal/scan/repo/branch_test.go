@@ -18,6 +18,8 @@ func TestValidBranch(t *testing.T) {
 	valid := []string{
 		"main", "feature/login", "release-1.2", "a.b", "user/x_y", "v1.2.3", "a@b",
 		strings.Repeat("b", maxBranchLength),
+		// Git takes non-ASCII names, and so does Armis.
+		"café", "feature/über", "功能/登录",
 	}
 	for _, name := range valid {
 		if !validBranch(name) {
@@ -27,12 +29,32 @@ func TestValidBranch(t *testing.T) {
 	invalid := []string{
 		"", "HEAD", "@", "-x", "a..b", "a/", "/a", "a//b", ".a", "a/.b", "a.lock",
 		"a/b.lock/c", "a.", "a@{1}", "a b", "a~1", "a^2", "a:b", "a?", "a*", "a[0",
-		`a\b`, "a\tb", "a\nb", "a\x7fb", "café", "a\u200bb",
+		`a\b`, "a\tb", "a\nb", "a\x7fb", "a\u200bb",
+		// Invisible non-ASCII: a no-break space, a BOM, a line separator, a
+		// variation selector, a C1 control, and invalid UTF-8.
+		"a\u00a0b", "a\ufeffb", "a\u2028b", "a\ufe0f", "a\u0085b", "a\xffb",
 		strings.Repeat("b", maxBranchLength+1),
+		// The limit counts bytes.
+		strings.Repeat("é", maxBranchLength/2+1),
 	}
 	for _, name := range invalid {
 		if validBranch(name) {
 			t.Errorf("validBranch(%q) = true, want false", name)
+		}
+	}
+}
+
+// ValidateBranch holds --branch to validBranch's rule, and says why.
+func TestValidateBranch(t *testing.T) {
+	if err := ValidateBranch("release/2026.11"); err != nil {
+		t.Errorf("a valid branch: %v", err)
+	}
+	if err := ValidateBranch("feature/über"); err != nil {
+		t.Errorf("a non-ASCII branch: %v", err)
+	}
+	for _, name := range []string{"", "feature branch", "-main", "a..b", "a\u200bb"} {
+		if err := ValidateBranch(name); err == nil || !strings.Contains(err.Error(), "not a branch name git accepts") {
+			t.Errorf("ValidateBranch(%q) = %v, want the rule", name, err)
 		}
 	}
 }
@@ -89,6 +111,21 @@ func TestCIBranch(t *testing.T) {
 		{"a name git refuses is skipped", map[string]string{
 			"CIRCLE_BRANCH": "bad..name", "BUILDKITE_BRANCH": "good",
 		}, "good"},
+		// On a tag's build a CI's branch variable names the tag, or another
+		// branch: no branch.
+		{"a Travis tag build names no branch", map[string]string{"TRAVIS_BRANCH": "v1.2", "TRAVIS_TAG": "v1.2"}, ""},
+		{"a Buildkite tag build names no branch", map[string]string{"BUILDKITE_BRANCH": "v2", "BUILDKITE_TAG": "v2"}, ""},
+		{"an AppVeyor tag build names no branch", map[string]string{
+			"APPVEYOR_REPO_BRANCH": "v3", "APPVEYOR_REPO_TAG_NAME": "v3",
+		}, ""},
+		{"a Semaphore tag build names no branch", map[string]string{
+			"SEMAPHORE_GIT_BRANCH": "v4", "SEMAPHORE_GIT_TAG_NAME": "v4",
+		}, ""},
+		{"a Drone tag build names no branch", map[string]string{"DRONE_BRANCH": "main", "DRONE_TAG": "v5"}, ""},
+		{"a Bitrise tag build names no branch", map[string]string{"BITRISE_GIT_BRANCH": "v6", "BITRISE_GIT_TAG": "v6"}, ""},
+		{"a CircleCI tag build names no branch", map[string]string{"CIRCLE_BRANCH": "main", "CIRCLE_TAG": "v7"}, ""},
+		{"a GitLab tag pipeline names no branch", map[string]string{"CI_COMMIT_BRANCH": "main", "CI_COMMIT_TAG": "v8"}, ""},
+		{"another CI's tag doesn't hide a branch", map[string]string{"BUILDKITE_BRANCH": "main", "TRAVIS_TAG": "v1"}, "main"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			getenv := func(name string) string { return tt.env[name] }
