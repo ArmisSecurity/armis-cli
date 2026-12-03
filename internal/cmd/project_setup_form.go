@@ -138,6 +138,9 @@ func (a setupAnswers) parse() (project.Filters, []string, error) {
 		return project.Filters{}, nil, err
 	}
 	for _, s := range a.Severities {
+		if s == noneAnswer {
+			continue
+		}
 		sev, err := project.ParseSeverity(s)
 		if err != nil {
 			return project.Filters{}, nil, err
@@ -145,6 +148,9 @@ func (a setupAnswers) parse() (project.Filters, []string, error) {
 		f.Severities = append(f.Severities, sev)
 	}
 	for _, c := range a.Categories {
+		if c == noneAnswer {
+			continue
+		}
 		cat, err := project.ParseCategory(c)
 		if err != nil {
 			return project.Filters{}, nil, err
@@ -168,7 +174,8 @@ func askProjectSetup(ctx context.Context, name string, ignore repo.IgnoreSummary
 	theme := cmdutil.GetInstallTheme()
 	accessible := !cli.ColorsEnabled()
 	run := func(groups ...*huh.Group) error {
-		form := huh.NewForm(groups...).WithTheme(theme).WithAccessible(accessible).WithInput(setupIn).WithOutput(setupOut)
+		form := huh.NewForm(groups...).WithTheme(theme).WithKeyMap(setupKeyMap()).WithAccessible(accessible).
+			WithInput(setupIn).WithOutput(setupOut)
 		err := runForm(ctx, form, accessible)
 		switch {
 		case errors.Is(err, huh.ErrUserAborted), ctx.Err() != nil:
@@ -288,8 +295,22 @@ func runForm(ctx context.Context, form *huh.Form, accessible bool) error {
 }
 
 // setupGroups are the setup's questions, one per page, with the UI's copy,
-// each starting from its answer in a.
+// each starting from its answer in a: the scan filters, then the labels.
 func setupGroups(a *setupAnswers, accessible bool) []*huh.Group {
+	return append(filterGroups(a, accessible), inputGroup(accessible, huh.NewInput().
+		Title("Project labels"+onProjectOnly).
+		Description(fmt.Sprintf("Comma-separated; at most %d, of letters, digits and @ # . _ : / + -.", project.MaxLabels)).
+		Placeholder("team-payments, pci").
+		Value(&a.Labels).
+		Validate(answerValidator(a.Labels, accessible, func(v string) error {
+			_, err := project.NormalizeLabels([]string{v})
+			return err
+		}))))
+}
+
+// filterGroups are the setup's scan filter questions, which the project and
+// .armisignore share.
+func filterGroups(a *setupAnswers, accessible bool) []*huh.Group {
 	// Each field gets options of its own: a multi-select marks its own as
 	// selected.
 	severities := func() []huh.Option[string] {
@@ -328,18 +349,12 @@ func setupGroups(a *setupAnswers, accessible bool) []*huh.Group {
 				_, err := project.ParsePathExcludes(v)
 				return err
 			}))),
-		huh.NewGroup(huh.NewMultiSelect[string]().
-			Title("Suppress by severity" + inArmisignore).
-			Description("Findings with these severities are still scanned, but hidden from reports and --fail-on.").
-			Options(severities()...).
-			Filterable(false).
-			Value(&a.Severities)),
-		huh.NewGroup(huh.NewMultiSelect[string]().
-			Title("Suppress by scanner category" + inArmisignore).
-			Description("Findings from these scanners are still scanned, but hidden from reports and --fail-on.").
-			Options(categories...).
-			Filterable(false).
-			Value(&a.Categories)),
+		multiSelectGroup(accessible, "Suppress by severity"+inArmisignore,
+			"Findings with these severities are still scanned, but hidden from reports and --fail-on.",
+			severities(), &a.Severities),
+		multiSelectGroup(accessible, "Suppress by scanner category"+inArmisignore,
+			"Findings from these scanners are still scanned, but hidden from reports and --fail-on.",
+			categories, &a.Categories),
 		inputGroup(accessible, huh.NewInput().
 			Title("Suppress by CWE ID"+inArmisignore).
 			Description("Comma-separated, such as 79, CWE-1333. Still scanned, just hidden from reports and --fail-on.").
@@ -349,16 +364,58 @@ func setupGroups(a *setupAnswers, accessible bool) []*huh.Group {
 				_, err := project.ParseCWEs(v)
 				return err
 			}))),
-		inputGroup(accessible, huh.NewInput().
-			Title("Project labels"+onProjectOnly).
-			Description(fmt.Sprintf("Comma-separated; at most %d, of letters, digits and @ # . _ : / + -.", project.MaxLabels)).
-			Placeholder("team-payments, pci").
-			Value(&a.Labels).
-			Validate(answerValidator(a.Labels, accessible, func(v string) error {
-				_, err := project.NormalizeLabels([]string{v})
-				return err
-			}))),
 	}
+}
+
+// The keys that answer a multi-select, which Enter alone doesn't: it confirms
+// the selection as it is.
+const (
+	multiSelectKeys           = "Press Space or x to select or clear each one (None to suppress none), then Enter to confirm."
+	accessibleMultiSelectKeys = "Type an option's number to select or clear it (None to suppress none), then 0 to confirm."
+)
+
+// noneAnswer is a multi-select's last option, None, which suppresses none.
+const noneAnswer = "none"
+
+// errNothingSelected refuses an empty multi-select: Enter alone confirms the
+// selection as it is, so an option highlighted but never selected would
+// otherwise read as none. huh also shows it while nothing is selected.
+var errNothingSelected = errors.New("nothing selected: Space or x selects the highlighted option, or None, then Enter confirms")
+
+// oneOrNone holds a multi-select to an explicit answer: one or more options,
+// or None alone.
+func oneOrNone(selected []string) error {
+	switch {
+	case len(selected) == 0:
+		return errNothingSelected
+	case len(selected) > 1 && slices.Contains(selected, noneAnswer):
+		return errors.New("the None option goes alone: clear it, or the others")
+	}
+	return nil
+}
+
+// multiSelectGroup is a page with a multi-select of options and None,
+// described by description and the keys that answer it, its answer in value.
+// An accessible multi-select shows no description, so a note before it does.
+func multiSelectGroup(accessible bool, title, description string, options []huh.Option[string], value *[]string) *huh.Group {
+	field := huh.NewMultiSelect[string]().
+		Title(title).
+		Options(append(slices.Clip(options), huh.NewOption("None", noneAnswer))...).
+		Filterable(false).
+		Validate(oneOrNone).
+		Value(value)
+	if accessible {
+		return huh.NewGroup(huh.NewNote().Description(description+"\n"+accessibleMultiSelectKeys), field)
+	}
+	return huh.NewGroup(field.Description(description + "\n" + multiSelectKeys))
+}
+
+// setupKeyMap is huh's, with the multi-select's toggle shown under both its
+// keys.
+func setupKeyMap() *huh.KeyMap {
+	keys := huh.NewDefaultKeyMap()
+	keys.MultiSelect.Toggle.SetHelp("space/x", "select")
+	return keys
 }
 
 // inputGroup is a page with input. In accessible mode the input's answer

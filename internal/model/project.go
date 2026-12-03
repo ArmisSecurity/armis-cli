@@ -49,7 +49,27 @@ type PublishedProject struct {
 	Recorded *bool    `json:"recorded,omitempty"`
 	RunID    string   `json:"run_id,omitempty"`
 	Reason   string   `json:"reason,omitempty"`
+	// FilterDifferences are the scan filters on which an existing project
+	// and the root .armisignore disagreed before the scan ("severities",
+	// "categories", "cwes", "path_excludes"), and FiltersAligned how they
+	// were aligned: one of the FiltersAligned* values, or "" when they
+	// weren't (as in CI, which only warns).
+	FilterDifferences []string `json:"filter_differences,omitempty"`
+	FiltersAligned    string   `json:"filters_aligned,omitempty"`
 }
+
+// How a published scan aligned its project and the root .armisignore
+// (PublishedProject.FiltersAligned).
+const (
+	// FiltersAlignedFile: .armisignore was changed to match the project.
+	FiltersAlignedFile = "file"
+	// FiltersAlignedProject: the project was changed to match .armisignore.
+	FiltersAlignedProject = "project"
+	// FiltersAlignedBoth: both were changed, each filter as the user chose.
+	FiltersAlignedBoth = "both"
+	// FiltersAlignedSkipped: the user chose to scan with them apart.
+	FiltersAlignedSkipped = "skipped"
+)
 
 // ProjectRun is what /ingest/scan answers for a scan that names its project:
 // whether the scan was recorded as a run of it, as which run, or why not.
@@ -135,9 +155,76 @@ type ProjectListResponse struct {
 	Pagination ProjectListPagination `json:"pagination"`
 }
 
-// ProjectScanFilters is GET /api/v1/appsec/projects/{project_id}/scan-filters,
-// trimmed to what --debug prints: the filters the project's next scan applies,
-// written as an .armisignore.
+// Where an effective scan filter comes from (EffectiveThreshold.Source and
+// the others): the tenant's defaults, which the project inherits, or the
+// project's own setting.
+const (
+	FilterSourceTenant  = "tenant"
+	FilterSourceProject = "project"
+)
+
+// ProjectScanFilters is GET /api/v1/appsec/projects/{project_id}/scan-filters:
+// the filters the project's next scan applies, each with where it comes from,
+// and the same filters written as an .armisignore.
 type ProjectScanFilters struct {
+	ProjectType       string                `json:"project_type"`
+	SeverityThreshold EffectiveThreshold    `json:"severity_threshold"`
+	Suppressions      EffectiveSuppressions `json:"suppressions"`
+	// PathExcludes is nil for a project that takes none (sbom_upload).
+	PathExcludes *EffectivePathExcludes `json:"path_excludes"`
+	// Fingerprint identifies these filters: it changes when any does.
+	Fingerprint string `json:"fingerprint"`
 	Armisignore string `json:"armisignore"`
+}
+
+// EffectiveThreshold is the severity below which findings are hidden,
+// lowercase ("info" hides none); nil when there is none.
+type EffectiveThreshold struct {
+	Value  *string `json:"value"`
+	Source string  `json:"source"`
+}
+
+// EffectiveStrings and EffectiveInts are a suppression list and its source.
+type EffectiveStrings struct {
+	Value  []string `json:"value"`
+	Source string   `json:"source"`
+}
+
+type EffectiveInts struct {
+	Value  []int  `json:"value"`
+	Source string `json:"source"`
+}
+
+// EffectiveSuppressions are the severities (lowercase), scanner categories
+// and CWE ids a project's scans suppress.
+type EffectiveSuppressions struct {
+	Severities EffectiveStrings `json:"severities"`
+	Categories EffectiveStrings `json:"categories"`
+	CWEs       EffectiveInts    `json:"cwes"`
+}
+
+// EffectivePathExcludes are the tenant's path excludes and the project's own:
+// a scan applies the tenant's, then the project's (Effective).
+type EffectivePathExcludes struct {
+	Tenant    []string `json:"tenant"`
+	Project   []string `json:"project"`
+	Effective []string `json:"effective"`
+}
+
+// ProjectUpdateRequest is the body of PATCH /api/v1/appsec/projects/{id},
+// with the scan filter fields only. A field left nil is left out, and keeps
+// its setting; an empty list is sent as [], which sets none of its kind.
+type ProjectUpdateRequest struct {
+	// SeverityThreshold is lowercase; "info" hides none.
+	SeverityThreshold *string                   `json:"severity_threshold,omitempty"`
+	Suppressions      *ProjectSuppressionsPatch `json:"suppressions,omitempty"`
+	PathExcludes      *[]string                 `json:"path_excludes,omitempty"`
+}
+
+// ProjectSuppressionsPatch are the suppression lists a PATCH changes: each
+// one left nil keeps its setting.
+type ProjectSuppressionsPatch struct {
+	Severities *[]string `json:"severities,omitempty"`
+	Categories *[]string `json:"categories,omitempty"`
+	CWEs       *[]int    `json:"cwes,omitempty"`
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +83,7 @@ func setupProjectScan(t *testing.T, cfg testutil.MockAPIConfig) *projectScanEnv 
 		t.Setenv(k, "")
 	}
 
+	// armis:ignore cwe:798 reason:testToken and testTenantID are fake test constants (scan_test.go), sent only to the httptest server
 	token, tenantID, clientID, clientSecret = testToken, testTenantID, "", ""
 	format, colorFlag, themeFlag, outputFile = agentFormatJSON, testColorNever, themeAuto, ""
 	changedRef, projectName = "", ""
@@ -343,7 +345,10 @@ func TestProjectScan_ExistingProjectIsReused(t *testing.T) {
 	if creates := env.rec.Matching(http.MethodPost, projectsPathPart); len(creates) != 0 {
 		t.Errorf("an existing project must not be re-created; create calls = %d", len(creates))
 	}
-	lookups := env.rec.Matching(http.MethodGet, projectsPathPart)
+	// The project's scan filters are read too, to compare them with
+	// .armisignore: only the list is a lookup.
+	lookups := slices.DeleteFunc(env.rec.Matching(http.MethodGet, projectsPathPart),
+		func(r testutil.RecordedRequest) bool { return r.Path != projectsPathPart })
 	if len(lookups) != 1 {
 		t.Fatalf("lookups = %d, want 1", len(lookups))
 	}
