@@ -87,6 +87,19 @@ func (f Filters) HiddenSeverities() []string {
 	return out
 }
 
+// SeveritySettings are the filters' severity answers as a project holds
+// them: the minimum severity, INFO when none is set, and the severities
+// suppressed, most severe first, one below the minimum too.
+func (f Filters) SeveritySettings() (minSeverity string, suppressed []string) {
+	minSeverity = cmp.Or(f.MinSeverity, Severities[len(Severities)-1])
+	for _, s := range Severities {
+		if slices.Contains(f.Severities, s) {
+			suppressed = append(suppressed, s)
+		}
+	}
+	return minSeverity, suppressed
+}
+
 // SplitHiddenSeverities reads the severities an .armisignore hides as a
 // minimum severity and the others to suppress. The longest run of the least
 // severe ones that a minimum hides (INFO; LOW and INFO; and so on) becomes
@@ -164,10 +177,28 @@ func (f Filters) createFields() (*string, *model.ProjectSuppressions, *[]string)
 	return &threshold, suppressions, &paths
 }
 
-// The lines that open and close the block a setup appends to .armisignore.
-const (
-	setupMarker = "# armis-cli project setup:"
-	setupEnd    = "# end armis-cli project setup"
+// Marks are the comments a step that edits .armisignore writes, naming the
+// step: the lines that open and close the block it appends, and the prefixes
+// of the lines it comments out, or moves into its block.
+type Marks struct {
+	Start, End, Removed, Moved string
+}
+
+// SetupMarks are a first-time project setup's; SyncMarks those of aligning an
+// existing project and the file.
+var (
+	SetupMarks = Marks{
+		Start:   "# armis-cli project setup:",
+		End:     "# end armis-cli project setup",
+		Removed: "# removed by armis-cli project setup",
+		Moved:   "# moved below by armis-cli project setup",
+	}
+	SyncMarks = Marks{
+		Start:   "# armis-cli project sync:",
+		End:     "# end armis-cli project sync",
+		Removed: "# removed by armis-cli project sync",
+		Moved:   "# moved below by armis-cli project sync",
+	}
 )
 
 // Block is what a setup appends to .armisignore: path excludes, then
@@ -188,13 +219,19 @@ func (b Block) Empty() bool {
 }
 
 // Lines are the block's lines, laid out as the AppSec UI's generated
-// .armisignore, between markers that name the project and the date. CWEs are
-// written as cwe:<n>, which every CLI reads. An empty block has no lines.
+// .armisignore, between a setup's markers that name the project and the
+// date. CWEs are written as cwe:<n>, which every CLI reads. An empty block
+// has no lines.
 func (b Block) Lines(projectName, date string) []string {
+	return b.LinesWith(SetupMarks, projectName, date)
+}
+
+// LinesWith are the block's lines between marks' markers.
+func (b Block) LinesWith(marks Marks, projectName, date string) []string {
 	if b.Empty() {
 		return nil
 	}
-	lines := []string{fmt.Sprintf("%s %s, %s", setupMarker, projectName, date)}
+	lines := []string{fmt.Sprintf("%s %s, %s", marks.Start, projectName, date)}
 	if len(b.PathExcludes) > 0 {
 		lines = append(lines, "# Path excludes — kept out of the scan entirely")
 		lines = append(lines, b.PathExcludes...)
@@ -218,20 +255,30 @@ func (b Block) Lines(projectName, date string) []string {
 			lines = append(lines, "cwe:"+strconv.Itoa(n))
 		}
 	}
-	return append(lines, setupEnd)
+	return append(lines, marks.End)
 }
 
 // CommentedOut is an .armisignore line a setup's answers removed: kept in
 // place as a comment, after a marker that names the project and the date.
 func CommentedOut(line, projectName, date string) string {
-	return fmt.Sprintf("# removed by armis-cli project setup (%s, %s): %s", projectName, date, line)
+	return SetupMarks.CommentedOut(line, projectName, date)
 }
 
 // MovedOut is a path pattern a setup's answers kept but put in another
 // order: kept in place as a comment, and appended in the setup's block in the
 // order the answers give.
 func MovedOut(line, projectName, date string) string {
-	return fmt.Sprintf("# moved below by armis-cli project setup (%s, %s): %s", projectName, date, line)
+	return SetupMarks.MovedOut(line, projectName, date)
+}
+
+// CommentedOut is line as the step that removed it comments it out.
+func (m Marks) CommentedOut(line, projectName, date string) string {
+	return fmt.Sprintf("%s (%s, %s): %s", m.Removed, projectName, date, line)
+}
+
+// MovedOut is line as the step that moved it into its block comments it out.
+func (m Marks) MovedOut(line, projectName, date string) string {
+	return fmt.Sprintf("%s (%s, %s): %s", m.Moved, projectName, date, line)
 }
 
 // LastOccurrences keeps each pattern once, where it last occurs: a later

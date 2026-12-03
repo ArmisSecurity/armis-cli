@@ -411,3 +411,16 @@ func TestValidatePathExclude_Brackets(t *testing.T) {
 		}
 	}
 }
+
+func TestFilters_SeveritySettings(t *testing.T) {
+	// The answers as a project holds them: the minimum, Info when none is
+	// given, and every severity suppressed, most severe first, one below the
+	// minimum too.
+	minimum, suppressed := Filters{MinSeverity: "MEDIUM", Severities: []string{"LOW", "CRITICAL"}}.SeveritySettings()
+	if minimum != "MEDIUM" || !slices.Equal(suppressed, []string{"CRITICAL", "LOW"}) {
+		t.Errorf("settings = %q %v", minimum, suppressed)
+	}
+	if minimum, suppressed = (Filters{}).SeveritySettings(); minimum != "INFO" || len(suppressed) != 0 {
+		t.Errorf("no answers = %q %v", minimum, suppressed)
+	}
+}
