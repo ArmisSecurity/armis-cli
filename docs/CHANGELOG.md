@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+---
+
+## [1.29.0] - 2026-12-08
+
+### Added
+
 - `scan repo --project <name>` publishes the scan as a run of an Armis AppSec project. The project is created on first use as a CLI project (source `cli`) with no git integration, so any folder works, including a non-git codebase or a monorepo subfolder. Re-runs reuse the same project. Armis records the scan as a run of the project, filed under the checkout's branch, or the branch the CI variables name when the checkout is detached, and the CLI prints the run's id once the scan starts. When Armis records no run, the CLI says why: the tenant does not record CLI scans as runs yet, the project is archived or is not a CLI project, or it was deleted. A paused project still records the runs that name it. An Armis server that predates project runs records none, and the CLI prints a note saying so. CI runs publish automatically. On a developer machine publishing needs `--report`. Without `--project` a scan stays local-only, as before. (PPSC-1589)
 - `--project` names are checked before anything is uploaded: 1-64 characters, letters, digits, `.`, `_`, `-` and `/`, starting and ending with a letter or digit, and not `null`, `nil`, `none` or `undefined`. An invalid name fails with the rule it broke and a valid example. It is never trimmed or renamed. (PPSC-1589)
 - `--sync` (the default) waits for results and gates on `--fail-on`. `--async` returns once the scan is accepted and exits 0. With `--format json` it writes the scan ID and project, with the run's id, or why no run was recorded. (PPSC-1589)
@@ -33,10 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spinners and the upload progress bar animate only when stderr is a terminal. Otherwise each step is printed once, as in CI, instead of filling a redirected log with redraws. (PPSC-1589)
 - **`--fail-on` is a threshold.** A level now fails on itself and every level above it: `--fail-on HIGH` fails on HIGH and CRITICAL findings, where it used to fail on HIGH ones only and let CRITICAL ones pass. A list counts from its lowest level, so `HIGH,CRITICAL` and the default `CRITICAL` gate as before, and a gate can only get stricter. This applies to `scan repo`, `scan image`, `scan sbom`, `supply-chain check` (whose default `medium` now also fails on HIGH violations) and the GitHub Action. (PPSC-2006)
 - A `--project` scan on a tenant without AppSec projects, whose projects lookup answers 404, no longer fails. It warns `--project <name>: AppSec projects are not enabled for this tenant, so this scan is not published. It still runs and gates as usual.`, then runs and gates unpublished. Its JSON, with `--sync` or `--async`, carries `project` with the name and trigger, `recorded` `false`, `reason` `disabled`, and no `project_id`. It used to fail before the upload, with exit code 1. A tenant ID no tenant has still fails, at the upload. (PPSC-2006)
-
-### Deprecated
-
-### Removed
 
 ### Fixed
 
@@ -939,7 +951,8 @@ Manual entries for significant releases:
 
 -->
 
-[Unreleased]: https://github.com/ArmisSecurity/armis-cli/compare/v1.28.0...HEAD
+[Unreleased]: https://github.com/ArmisSecurity/armis-cli/compare/v1.29.0...HEAD
+[1.29.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.28.0...v1.29.0
 [1.28.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.27.0...v1.28.0
 [1.27.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.26.0...v1.27.0
 [1.26.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.25.2...v1.26.0
