@@ -1157,6 +1157,12 @@ type ArtifactScanResultsResponse struct {
 	SBOMScanReasons  []string          `json:"sbom_scan_reasons,omitempty"`
 	SBOMSkippedFiles []SkippedSBOMFile `json:"sbom_skipped_files,omitempty"`
 	SBOMSkippedCount int               `json:"sbom_skipped_count,omitempty"`
+	// Components of the scanned SBOM files that could not be reliably checked
+	// for vulnerabilities; the SBOM scan status does not reflect them. The
+	// components list is capped; the count and reasons cover every component.
+	SBOMUnevaluatedComponentCount int                        `json:"sbom_unevaluated_component_count,omitempty"`
+	SBOMUnevaluatedReasons        map[string]int             `json:"sbom_unevaluated_reasons,omitempty"`
+	SBOMUnevaluatedComponents     []UnevaluatedSBOMComponent `json:"sbom_unevaluated_components,omitempty"`
 }
 
 // BOM type statuses in bom_summary.types.<type>.status. These mirror the
@@ -1210,6 +1216,15 @@ func (e *DownloadStatusError) Error() string {
 type SkippedSBOMFile struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
+}
+
+// UnevaluatedSBOMComponent is one SBOM component that could not be reliably
+// checked for vulnerabilities, and why.
+type UnevaluatedSBOMComponent struct {
+	Path    string `json:"path"`
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Reason  string `json:"reason"`
 }
 
 // SkipMessage returns the human-readable skip reason and true if the backend
@@ -1523,4 +1538,81 @@ func (c *Client) DownloadFromPresignedURL(ctx context.Context, presignedURL stri
 	}
 
 	return data, nil
+}
+
+// sbomUnevaluatedReasonText turns the backend's reasons for not checking an
+// SBOM component into user wording.
+var sbomUnevaluatedReasonText = map[string]string{
+	"no_identifier":              "no CPE or purl",
+	"unsupported_purl_type":      "unsupported package type",
+	"invalid_cpe":                "invalid CPE",
+	"distro_unknown":             "Linux distribution unknown",
+	"no_version":                 "no version",
+	"operating_system_component": "operating-system entry",
+}
+
+// maxListedUnevaluatedSBOMComponents caps how many components the warning names.
+const maxListedUnevaluatedSBOMComponents = 5
+
+// SBOMUnevaluatedWarning returns a warning when the backend reported SBOM
+// components it could not reliably check for vulnerabilities, and true;
+// otherwise "" and false.
+func (r *ArtifactScanResultsResponse) SBOMUnevaluatedWarning() (string, bool) {
+	if r == nil || r.SBOMUnevaluatedComponentCount <= 0 {
+		return "", false
+	}
+	msg := fmt.Sprintf("%d SBOM component(s) could not be reliably checked for "+
+		"vulnerabilities, so their findings may be missing", r.SBOMUnevaluatedComponentCount)
+
+	reasons := make([]string, 0, len(r.SBOMUnevaluatedReasons))
+	for reason := range r.SBOMUnevaluatedReasons {
+		reasons = append(reasons, reason)
+	}
+	slices.SortFunc(reasons, func(a, b string) int {
+		if byCount := r.SBOMUnevaluatedReasons[b] - r.SBOMUnevaluatedReasons[a]; byCount != 0 {
+			return byCount
+		}
+		return strings.Compare(a, b)
+	})
+	// Server text and SBOM contents reach the terminal, so control characters
+	// are stripped from everything not worded here.
+	var counted []string
+	for _, reason := range reasons {
+		text, ok := sbomUnevaluatedReasonText[reason]
+		if !ok {
+			text = util.StripControl(strings.ReplaceAll(reason, "_", " "))
+		}
+		if text != "" {
+			counted = append(counted, fmt.Sprintf("%d %s", r.SBOMUnevaluatedReasons[reason], text))
+		}
+	}
+	if len(counted) > 0 {
+		msg += " (" + strings.Join(counted, ", ") + ")"
+	}
+	msg += "."
+
+	var named []string
+	for _, c := range r.SBOMUnevaluatedComponents {
+		if len(named) == maxListedUnevaluatedSBOMComponents {
+			break
+		}
+		name := util.StripControl(c.Name)
+		if name == "" {
+			continue
+		}
+		if version := util.StripControl(c.Version); version != "" {
+			name += "@" + version
+		}
+		if path := util.StripControl(c.Path); path != "" {
+			name += " (" + path + ")"
+		}
+		named = append(named, name)
+	}
+	if len(named) > 0 {
+		msg += " For example: " + strings.Join(named, ", ")
+		if more := r.SBOMUnevaluatedComponentCount - len(named); more > 0 {
+			msg += fmt.Sprintf(" and %d more", more)
+		}
+	}
+	return msg, true
 }

@@ -116,6 +116,39 @@ func TestScanRepoRunE_IncludeSBOMFilesIsSentAndPartialScanWarns(t *testing.T) {
 	}
 }
 
+func TestScanRepoRunE_UnevaluatedSBOMComponentsWarn(t *testing.T) {
+	repoDir := setUpRepoScan(t, testutil.MockAPIConfig{
+		SBOMScan: map[string]interface{}{
+			"sbom_scan_status":                 "COMPLETED",
+			"sbom_unevaluated_component_count": 1,
+			"sbom_unevaluated_reasons":         map[string]int{"unsupported_purl_type": 1},
+			"sbom_unevaluated_components": []map[string]string{
+				{"path": "v1/bom.json", "name": "zlib", "version": "1.2.11", "reason": "unsupported_purl_type"},
+			},
+		},
+	})
+	if err := scanRepoCmd.Flags().Set("include-sbom-files", "20"); err != nil {
+		t.Fatalf("set flag: %v", err)
+	}
+
+	var runErr error
+	stderr := testutil.CaptureStderr(t, func() {
+		runErr = scanRepoCmd.RunE(scanRepoCmd, []string{repoDir})
+	})
+	if runErr != nil {
+		t.Fatalf("unchecked SBOM components must not fail the command, got: %v", runErr)
+	}
+	if !strings.Contains(stderr, "1 SBOM component(s) could not be reliably checked for vulnerabilities") {
+		t.Errorf("expected the unchecked-components warning on stderr, got: %q", stderr)
+	}
+	if !strings.Contains(stderr, "zlib@1.2.11 (v1/bom.json)") {
+		t.Errorf("expected the component on stderr, got: %q", stderr)
+	}
+	if strings.Contains(stderr, "SBOM scan incomplete") {
+		t.Errorf("a complete SBOM scan must not warn about skipped files, got: %q", stderr)
+	}
+}
+
 func TestScanRepoRunE_WithoutTheFlagNoSBOMFieldIsSent(t *testing.T) {
 	recorder := &scanBodyRecorder{}
 	repoDir := setUpRepoScan(t, testutil.MockAPIConfig{OnScanRequest: recorder.record})
