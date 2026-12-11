@@ -172,7 +172,7 @@ func TestScanRepoRunE_AmbiguousSBOMIdentifiersWarn(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("ambiguous SBOM identifiers must not fail the command, got: %v", runErr)
 	}
-	if !strings.Contains(stderr, "1 SBOM component(s) declare ambiguous CPEs") {
+	if !strings.Contains(stderr, "1 SBOM component(s) declare CPEs that may not describe them") {
 		t.Errorf("expected the ambiguous-CPE warning on stderr, got: %q", stderr)
 	}
 	if !strings.Contains(stderr, "curl@7.65.2 (v2/bom.json: haxx:curl:7.65, haxx:curl:7.78)") {

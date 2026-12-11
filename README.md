@@ -716,9 +716,11 @@ armis-cli scan repo . --include-sbom-files 20
   operating-system entry. The CLI prints a warning with their count by reason
   and a few examples; their findings may be missing. The exit code is not
   affected.
-- A component whose CPE field lists several products, or one product at
-  conflicting versions, is checked against all of them. The CLI prints a
-  warning with their count by kind and a few examples. The exit code is not
+- A component whose CPEs may not describe it is reported: its CPE field lists
+  several products or one product at conflicting versions, a CPE names a
+  product unrelated to its package (that CPE is not checked), or a CPE lists
+  another version (it is checked at the component's version). The CLI prints
+  a warning with their count by kind and a few examples. The exit code is not
   affected.
 - Without the flag, SBOM files in the repository are not scanned for
   vulnerabilities.

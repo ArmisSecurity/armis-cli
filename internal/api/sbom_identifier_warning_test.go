@@ -39,12 +39,32 @@ func TestSBOMIdentifierWarning(t *testing.T) {
 					{"path":"","name":"zlib","version":"","warning":"conflicting_cpe_versions","cpes":[]}]}`,
 			wantOK: true,
 			contains: []string{
-				"3 SBOM component(s) declare ambiguous CPEs, so their findings cover every product or version listed",
+				"3 SBOM component(s) declare CPEs that may not describe them",
 				"(2 listing conflicting versions, 1 listing several products).",
 				"For example: Acrobat Reader@20.006 (v1/bom.json: adobe:acrobat, adobe:acrobat_reader), " +
 					"curl@7.65.2 (v2/bom.json: haxx:curl:7.65, haxx:curl:7.78), zlib",
 			},
 			absent: []string{"more", "skipped", "not checked", "could not"},
+		},
+		{
+			name: "unrelated and realigned CPEs are worded",
+			body: `{"scan_status":"COMPLETED","results":{},
+				"sbom_identifier_warning_count":2,
+				"sbom_identifier_warnings":{"cpe_unverified":1,"cpe_version_aligned":1},
+				"sbom_identifier_warning_components":[
+					{"path":"bom.json","name":"matrix","version":"0.4.2","warning":"cpe_unverified",
+					 "cpes":["cpe:2.3:a:matrix:matrix:0.4.2:*:*:*:*:*:*:*"]},
+					{"path":"bom.json","name":"numpy","version":"1.24.0","warning":"cpe_version_aligned",
+					 "cpes":["cpe:2.3:a:numpy:numpy:1.24.0:*:*:*:*:*:*:*"]}]}`,
+			wantOK: true,
+			contains: []string{
+				"2 SBOM component(s) declare CPEs that may not describe them " +
+					"(1 naming an unrelated product that was not checked, " +
+					"1 listing another version that was replaced by the component's).",
+				"For example: matrix@0.4.2 (bom.json: matrix:matrix:0.4.2), " +
+					"numpy@1.24.0 (bom.json: numpy:numpy:1.24.0)",
+			},
+			absent: []string{"cpe unverified", "cpe version aligned"},
 		},
 		{
 			name: "a CPE that does not parse is shown whole",
