@@ -710,6 +710,16 @@ armis-cli scan repo . --include-sbom-files 20
   previous state. The exit code is not affected.
 - In a very large repository the server may stop looking for SBOMs early; the
   warning then says not every file was checked for SBOMs.
+- Some components in a scanned SBOM cannot be reliably checked: no CPE or
+  purl, a package type the vulnerability database does not cover, an invalid
+  CPE, a Linux package whose distribution is unknown, no version, or an
+  operating-system entry. The CLI prints a warning with their count by reason
+  and a few examples; their findings may be missing. The exit code is not
+  affected.
+- A component whose CPE field lists several products, or one product at
+  conflicting versions, is checked against all of them. The CLI prints a
+  warning with their count by kind and a few examples. The exit code is not
+  affected.
 - Without the flag, SBOM files in the repository are not scanned for
   vulnerabilities.
 - Not to be confused with `--sbom`, which *generates* an SBOM of the scanned

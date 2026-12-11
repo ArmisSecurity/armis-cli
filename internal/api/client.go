@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -1157,6 +1158,19 @@ type ArtifactScanResultsResponse struct {
 	SBOMScanReasons  []string          `json:"sbom_scan_reasons,omitempty"`
 	SBOMSkippedFiles []SkippedSBOMFile `json:"sbom_skipped_files,omitempty"`
 	SBOMSkippedCount int               `json:"sbom_skipped_count,omitempty"`
+	// Components of the scanned SBOM files that could not be reliably checked
+	// for vulnerabilities; the SBOM scan status does not reflect them. The
+	// components list is capped; the count and reasons cover every component.
+	SBOMUnevaluatedComponentCount int                        `json:"sbom_unevaluated_component_count,omitempty"`
+	SBOMUnevaluatedReasons        map[string]int             `json:"sbom_unevaluated_reasons,omitempty"`
+	SBOMUnevaluatedComponents     []UnevaluatedSBOMComponent `json:"sbom_unevaluated_components,omitempty"`
+	// Components of the scanned SBOM files that were checked against every
+	// CPE they list, though those CPEs name several products or conflicting
+	// versions. The components list is capped; the count and warnings cover
+	// every component.
+	SBOMIdentifierWarningCount      int                              `json:"sbom_identifier_warning_count,omitempty"`
+	SBOMIdentifierWarnings          map[string]int                   `json:"sbom_identifier_warnings,omitempty"`
+	SBOMIdentifierWarningComponents []IdentifierWarningSBOMComponent `json:"sbom_identifier_warning_components,omitempty"`
 }
 
 // BOM type statuses in bom_summary.types.<type>.status. These mirror the
@@ -1210,6 +1224,25 @@ func (e *DownloadStatusError) Error() string {
 type SkippedSBOMFile struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
+}
+
+// UnevaluatedSBOMComponent is one SBOM component that could not be reliably
+// checked for vulnerabilities, and why.
+type UnevaluatedSBOMComponent struct {
+	Path    string `json:"path"`
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Reason  string `json:"reason"`
+}
+
+// IdentifierWarningSBOMComponent is one SBOM component whose CPEs name several
+// products or conflicting versions, and the CPEs it lists.
+type IdentifierWarningSBOMComponent struct {
+	Path    string   `json:"path"`
+	Name    string   `json:"name"`
+	Version string   `json:"version"`
+	Warning string   `json:"warning"`
+	CPEs    []string `json:"cpes"`
 }
 
 // SkipMessage returns the human-readable skip reason and true if the backend
@@ -1523,4 +1556,255 @@ func (c *Client) DownloadFromPresignedURL(ctx context.Context, presignedURL stri
 	}
 
 	return data, nil
+}
+
+// sbomUnevaluatedReasonText turns the backend's reasons for not checking an
+// SBOM component into user wording.
+var sbomUnevaluatedReasonText = map[string]string{
+	"no_identifier":              "no CPE or purl",
+	"unsupported_purl_type":      "unsupported package type",
+	"invalid_cpe":                "invalid CPE",
+	"distro_unknown":             "Linux distribution unknown",
+	"no_version":                 "no version",
+	"operating_system_component": "operating-system entry",
+}
+
+// sbomIdentifierWarningText turns the backend's warnings about an SBOM
+// component's CPEs into user wording.
+var sbomIdentifierWarningText = map[string]string{
+	"several_products_in_cpe":  "listing several products",
+	"conflicting_cpe_versions": "listing conflicting versions",
+}
+
+// maxListedSBOMComponents caps how many components an SBOM warning names.
+const maxListedSBOMComponents = 5
+
+// SBOMUnevaluatedWarning returns a warning when the backend reported SBOM
+// components it could not reliably check for vulnerabilities, and true;
+// otherwise "" and false.
+func (r *ArtifactScanResultsResponse) SBOMUnevaluatedWarning() (string, bool) {
+	if r == nil || r.SBOMUnevaluatedComponentCount <= 0 {
+		return "", false
+	}
+	msg := fmt.Sprintf("%d SBOM component(s) could not be reliably checked for "+
+		"vulnerabilities, so their findings may be missing", r.SBOMUnevaluatedComponentCount)
+	msg += sbomCountsText(r.SBOMUnevaluatedReasons, sbomUnevaluatedReasonText) + "."
+	msg += sbomExamplesText(r.SBOMUnevaluatedComponents, r.SBOMUnevaluatedComponentCount,
+		func(c UnevaluatedSBOMComponent) string {
+			return sbomComponentLabel(c.Name, c.Version, c.Path)
+		})
+	return msg, true
+}
+
+// SBOMIdentifierWarning returns a warning when the backend reported SBOM
+// components whose CPEs name several products or conflicting versions, and
+// true; otherwise "" and false.
+func (r *ArtifactScanResultsResponse) SBOMIdentifierWarning() (string, bool) {
+	if r == nil || r.SBOMIdentifierWarningCount <= 0 {
+		return "", false
+	}
+	msg := fmt.Sprintf("%d SBOM component(s) declare ambiguous CPEs, so their findings "+
+		"cover every product or version listed", r.SBOMIdentifierWarningCount)
+	msg += sbomCountsText(r.SBOMIdentifierWarnings, sbomIdentifierWarningText) + "."
+	msg += sbomExamplesText(r.SBOMIdentifierWarningComponents, r.SBOMIdentifierWarningCount,
+		func(c IdentifierWarningSBOMComponent) string {
+			var detail []string
+			for _, part := range []string{util.StripControl(c.Path), sbomCPEsText(c.CPEs)} {
+				if part != "" {
+					detail = append(detail, part)
+				}
+			}
+			return sbomComponentLabel(c.Name, c.Version, strings.Join(detail, ": "))
+		})
+	return msg, true
+}
+
+// sbomCountsText words counts by reason, most common first, as " (2 a, 1 b)",
+// or "" when there is nothing to word. Server text and SBOM contents reach the
+// terminal, so the SBOM warnings strip control characters from everything not
+// worded here.
+func sbomCountsText(counts map[string]int, wording map[string]string) string {
+	reasons := slices.SortedFunc(maps.Keys(counts), func(a, b string) int {
+		if byCount := counts[b] - counts[a]; byCount != 0 {
+			return byCount
+		}
+		return strings.Compare(a, b)
+	})
+	var counted []string
+	for _, reason := range reasons {
+		text, ok := wording[reason]
+		if !ok {
+			text = util.StripControl(strings.ReplaceAll(reason, "_", " "))
+		}
+		if text != "" {
+			counted = append(counted, fmt.Sprintf("%d %s", counts[reason], text))
+		}
+	}
+	if len(counted) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(counted, ", ") + ")"
+}
+
+// sbomExamplesText names up to maxListedSBOMComponents components as
+// " For example: a, b and N more", where N counts against total, or "" when
+// none has a label.
+func sbomExamplesText[T any](components []T, total int, label func(T) string) string {
+	var named []string
+	for _, c := range components {
+		if len(named) == maxListedSBOMComponents {
+			break
+		}
+		if name := label(c); name != "" {
+			named = append(named, name)
+		}
+	}
+	if len(named) == 0 {
+		return ""
+	}
+	msg := " For example: " + strings.Join(named, ", ")
+	if more := total - len(named); more > 0 {
+		msg += fmt.Sprintf(" and %d more", more)
+	}
+	return msg
+}
+
+// sbomComponentLabel names a component as "name@version (detail)", or "" when
+// it has no name.
+func sbomComponentLabel(name, version, detail string) string {
+	label := util.StripControl(name)
+	if label == "" {
+		return ""
+	}
+	if version = util.StripControl(version); version != "" {
+		label += "@" + version
+	}
+	if detail = util.StripControl(detail); detail != "" {
+		label += " (" + detail + ")"
+	}
+	return label
+}
+
+// sbomCPEsText shortens a component's CPEs to vendor:product, grouping them by
+// part, vendor and product after case and escaping are normalized, as the
+// backend does. The version is kept only when every CPE names the same
+// product, as then it is what differs; the part is added only when it is what
+// tells two products apart. When shortening would hide the difference the
+// warning is about, the CPEs are shown whole.
+func sbomCPEsText(cpes []string) string {
+	parsed := make([]parsedCPE, len(cpes))
+	products := map[parsedCPE]bool{}
+	vendorProducts := map[string]bool{}
+	for i, cpe := range cpes {
+		cpe = util.StripControl(cpe)
+		if c, ok := parseCPE(cpe); ok {
+			parsed[i] = c
+			products[parsedCPE{part: c.part, vendor: c.vendor, product: c.product}] = true
+			vendorProducts[c.vendor+":"+c.product] = true
+		} else {
+			parsed[i] = parsedCPE{raw: cpe}
+		}
+	}
+	withPart := len(vendorProducts) < len(products)
+	var shown []string
+	for _, c := range parsed {
+		text := c.raw
+		if text == "" {
+			text = c.vendor + ":" + c.product
+			if withPart {
+				text = c.part + ":" + text
+			}
+			if len(products) == 1 && c.version != "" {
+				text += ":" + c.version
+			}
+		}
+		if text != "" && !slices.Contains(shown, text) {
+			shown = append(shown, text)
+		}
+	}
+	if len(shown) < 2 && len(cpes) > 1 {
+		return sbomWholeCPEsText(cpes)
+	}
+	return strings.Join(shown, ", ")
+}
+
+func sbomWholeCPEsText(cpes []string) string {
+	var shown []string
+	for _, cpe := range cpes {
+		if cpe = util.StripControl(cpe); cpe != "" && !slices.Contains(shown, cpe) {
+			shown = append(shown, cpe)
+		}
+	}
+	return strings.Join(shown, ", ")
+}
+
+// parsedCPE is a CPE's identity fields, lowercased and unescaped; raw holds a
+// CPE that did not parse.
+type parsedCPE struct {
+	part, vendor, product, version, raw string
+}
+
+// cpeUnset are the values CPE uses for "any" and "not applicable".
+var cpeUnset = map[string]bool{"": true, "*": true, "-": true}
+
+// parseCPE reads a CPE 2.3 formatted string (cpe:2.3:part:vendor:product:
+// version:update:...) or a CPE 2.2 URI (cpe:/part:vendor:product:version:
+// update...). The version includes the update when one is set, since a
+// different update is a different release.
+func parseCPE(cpe string) (parsedCPE, bool) {
+	var fields []string
+	switch {
+	case strings.HasPrefix(cpe, "cpe:2.3:"):
+		for _, field := range splitCPE23(strings.TrimPrefix(cpe, "cpe:2.3:")) {
+			fields = append(fields, strings.ToLower(cpe23Unescape(field)))
+		}
+	case strings.HasPrefix(cpe, "cpe:/"):
+		for _, field := range strings.Split(strings.TrimPrefix(cpe, "cpe:/"), ":") {
+			if decoded, err := url.PathUnescape(field); err == nil {
+				field = decoded
+			}
+			fields = append(fields, strings.ToLower(field))
+		}
+	default:
+		return parsedCPE{}, false
+	}
+	fields = append(fields, "", "", "", "", "")
+	c := parsedCPE{part: fields[0], vendor: fields[1], product: fields[2]}
+	if cpeUnset[c.vendor] || cpeUnset[c.product] {
+		return parsedCPE{}, false
+	}
+	if !cpeUnset[fields[3]] {
+		c.version = fields[3]
+		if !cpeUnset[fields[4]] {
+			c.version += ":" + fields[4]
+		}
+	}
+	return c, true
+}
+
+func cpe23Unescape(field string) string {
+	var b strings.Builder
+	for i := 0; i < len(field); i++ {
+		if field[i] == '\\' && i+1 < len(field) {
+			i++
+		}
+		b.WriteByte(field[i])
+	}
+	return b.String()
+}
+
+// splitCPE23 splits CPE 2.3 fields on the colons a backslash does not escape.
+func splitCPE23(s string) []string {
+	var fields []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case ':':
+			fields = append(fields, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(fields, s[start:])
 }

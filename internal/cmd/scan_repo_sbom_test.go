@@ -116,6 +116,73 @@ func TestScanRepoRunE_IncludeSBOMFilesIsSentAndPartialScanWarns(t *testing.T) {
 	}
 }
 
+func TestScanRepoRunE_UnevaluatedSBOMComponentsWarn(t *testing.T) {
+	repoDir := setUpRepoScan(t, testutil.MockAPIConfig{
+		SBOMScan: map[string]interface{}{
+			"sbom_scan_status":                 "COMPLETED",
+			"sbom_unevaluated_component_count": 1,
+			"sbom_unevaluated_reasons":         map[string]int{"unsupported_purl_type": 1},
+			"sbom_unevaluated_components": []map[string]string{
+				{"path": "v1/bom.json", "name": "zlib", "version": "1.2.11", "reason": "unsupported_purl_type"},
+			},
+		},
+	})
+	if err := scanRepoCmd.Flags().Set("include-sbom-files", "20"); err != nil {
+		t.Fatalf("set flag: %v", err)
+	}
+
+	var runErr error
+	stderr := testutil.CaptureStderr(t, func() {
+		runErr = scanRepoCmd.RunE(scanRepoCmd, []string{repoDir})
+	})
+	if runErr != nil {
+		t.Fatalf("unchecked SBOM components must not fail the command, got: %v", runErr)
+	}
+	if !strings.Contains(stderr, "1 SBOM component(s) could not be reliably checked for vulnerabilities") {
+		t.Errorf("expected the unchecked-components warning on stderr, got: %q", stderr)
+	}
+	if !strings.Contains(stderr, "zlib@1.2.11 (v1/bom.json)") {
+		t.Errorf("expected the component on stderr, got: %q", stderr)
+	}
+	if strings.Contains(stderr, "SBOM scan incomplete") {
+		t.Errorf("a complete SBOM scan must not warn about skipped files, got: %q", stderr)
+	}
+}
+
+func TestScanRepoRunE_AmbiguousSBOMIdentifiersWarn(t *testing.T) {
+	repoDir := setUpRepoScan(t, testutil.MockAPIConfig{
+		SBOMScan: map[string]interface{}{
+			"sbom_scan_status":              "COMPLETED",
+			"sbom_identifier_warning_count": 1,
+			"sbom_identifier_warnings":      map[string]int{"conflicting_cpe_versions": 1},
+			"sbom_identifier_warning_components": []map[string]interface{}{{
+				"path": "v2/bom.json", "name": "curl", "version": "7.65.2", "warning": "conflicting_cpe_versions",
+				"cpes": []string{"cpe:2.3:a:haxx:curl:7.65:*:*:*:*:*:*:*", "cpe:2.3:a:haxx:curl:7.78:*:*:*:*:*:*:*"},
+			}},
+		},
+	})
+	if err := scanRepoCmd.Flags().Set("include-sbom-files", "20"); err != nil {
+		t.Fatalf("set flag: %v", err)
+	}
+
+	var runErr error
+	stderr := testutil.CaptureStderr(t, func() {
+		runErr = scanRepoCmd.RunE(scanRepoCmd, []string{repoDir})
+	})
+	if runErr != nil {
+		t.Fatalf("ambiguous SBOM identifiers must not fail the command, got: %v", runErr)
+	}
+	if !strings.Contains(stderr, "1 SBOM component(s) declare ambiguous CPEs") {
+		t.Errorf("expected the ambiguous-CPE warning on stderr, got: %q", stderr)
+	}
+	if !strings.Contains(stderr, "curl@7.65.2 (v2/bom.json: haxx:curl:7.65, haxx:curl:7.78)") {
+		t.Errorf("expected the component and its CPEs on stderr, got: %q", stderr)
+	}
+	if strings.Contains(stderr, "could not be reliably checked") {
+		t.Errorf("checked components must not be reported as unchecked, got: %q", stderr)
+	}
+}
+
 func TestScanRepoRunE_WithoutTheFlagNoSBOMFieldIsSent(t *testing.T) {
 	recorder := &scanBodyRecorder{}
 	repoDir := setUpRepoScan(t, testutil.MockAPIConfig{OnScanRequest: recorder.record})
