@@ -142,6 +142,11 @@ func (d *SBOMVEXDownloader) Download(ctx context.Context, scanID, artifactName s
 		fmt.Fprintln(os.Stderr)
 	}
 
+	if msg, ok := results.SBOMIdentifierWarning(); ok {
+		cli.PrintWarning(msg)
+		fmt.Fprintln(os.Stderr)
+	}
+
 	if msg, skipped := results.SkipMessage(); skipped {
 		// Server text, printed here and in the scan summary.
 		msg = util.StripControl(msg)

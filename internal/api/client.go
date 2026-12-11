@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -1163,6 +1164,13 @@ type ArtifactScanResultsResponse struct {
 	SBOMUnevaluatedComponentCount int                        `json:"sbom_unevaluated_component_count,omitempty"`
 	SBOMUnevaluatedReasons        map[string]int             `json:"sbom_unevaluated_reasons,omitempty"`
 	SBOMUnevaluatedComponents     []UnevaluatedSBOMComponent `json:"sbom_unevaluated_components,omitempty"`
+	// Components of the scanned SBOM files that were checked against every
+	// CPE they list, though those CPEs name several products or conflicting
+	// versions. The components list is capped; the count and warnings cover
+	// every component.
+	SBOMIdentifierWarningCount      int                              `json:"sbom_identifier_warning_count,omitempty"`
+	SBOMIdentifierWarnings          map[string]int                   `json:"sbom_identifier_warnings,omitempty"`
+	SBOMIdentifierWarningComponents []IdentifierWarningSBOMComponent `json:"sbom_identifier_warning_components,omitempty"`
 }
 
 // BOM type statuses in bom_summary.types.<type>.status. These mirror the
@@ -1225,6 +1233,16 @@ type UnevaluatedSBOMComponent struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 	Reason  string `json:"reason"`
+}
+
+// IdentifierWarningSBOMComponent is one SBOM component whose CPEs name several
+// products or conflicting versions, and the CPEs it lists.
+type IdentifierWarningSBOMComponent struct {
+	Path    string   `json:"path"`
+	Name    string   `json:"name"`
+	Version string   `json:"version"`
+	Warning string   `json:"warning"`
+	CPEs    []string `json:"cpes"`
 }
 
 // SkipMessage returns the human-readable skip reason and true if the backend
@@ -1551,8 +1569,15 @@ var sbomUnevaluatedReasonText = map[string]string{
 	"operating_system_component": "operating-system entry",
 }
 
-// maxListedUnevaluatedSBOMComponents caps how many components the warning names.
-const maxListedUnevaluatedSBOMComponents = 5
+// sbomIdentifierWarningText turns the backend's warnings about an SBOM
+// component's CPEs into user wording.
+var sbomIdentifierWarningText = map[string]string{
+	"several_products_in_cpe":  "listing several products",
+	"conflicting_cpe_versions": "listing conflicting versions",
+}
+
+// maxListedSBOMComponents caps how many components an SBOM warning names.
+const maxListedSBOMComponents = 5
 
 // SBOMUnevaluatedWarning returns a warning when the backend reported SBOM
 // components it could not reliably check for vulnerabilities, and true;
@@ -1563,56 +1588,166 @@ func (r *ArtifactScanResultsResponse) SBOMUnevaluatedWarning() (string, bool) {
 	}
 	msg := fmt.Sprintf("%d SBOM component(s) could not be reliably checked for "+
 		"vulnerabilities, so their findings may be missing", r.SBOMUnevaluatedComponentCount)
+	msg += sbomCountsText(r.SBOMUnevaluatedReasons, sbomUnevaluatedReasonText) + "."
+	msg += sbomExamplesText(r.SBOMUnevaluatedComponents, r.SBOMUnevaluatedComponentCount,
+		func(c UnevaluatedSBOMComponent) string {
+			return sbomComponentLabel(c.Name, c.Version, c.Path)
+		})
+	return msg, true
+}
 
-	reasons := make([]string, 0, len(r.SBOMUnevaluatedReasons))
-	for reason := range r.SBOMUnevaluatedReasons {
-		reasons = append(reasons, reason)
+// SBOMIdentifierWarning returns a warning when the backend reported SBOM
+// components whose CPEs name several products or conflicting versions, and
+// true; otherwise "" and false.
+func (r *ArtifactScanResultsResponse) SBOMIdentifierWarning() (string, bool) {
+	if r == nil || r.SBOMIdentifierWarningCount <= 0 {
+		return "", false
 	}
-	slices.SortFunc(reasons, func(a, b string) int {
-		if byCount := r.SBOMUnevaluatedReasons[b] - r.SBOMUnevaluatedReasons[a]; byCount != 0 {
+	msg := fmt.Sprintf("%d SBOM component(s) declare ambiguous CPEs, so their findings "+
+		"cover every product or version listed", r.SBOMIdentifierWarningCount)
+	msg += sbomCountsText(r.SBOMIdentifierWarnings, sbomIdentifierWarningText) + "."
+	msg += sbomExamplesText(r.SBOMIdentifierWarningComponents, r.SBOMIdentifierWarningCount,
+		func(c IdentifierWarningSBOMComponent) string {
+			var detail []string
+			for _, part := range []string{util.StripControl(c.Path), sbomCPEsText(c.CPEs)} {
+				if part != "" {
+					detail = append(detail, part)
+				}
+			}
+			return sbomComponentLabel(c.Name, c.Version, strings.Join(detail, ": "))
+		})
+	return msg, true
+}
+
+// sbomCountsText words counts by reason, most common first, as " (2 a, 1 b)",
+// or "" when there is nothing to word. Server text and SBOM contents reach the
+// terminal, so the SBOM warnings strip control characters from everything not
+// worded here.
+func sbomCountsText(counts map[string]int, wording map[string]string) string {
+	reasons := slices.SortedFunc(maps.Keys(counts), func(a, b string) int {
+		if byCount := counts[b] - counts[a]; byCount != 0 {
 			return byCount
 		}
 		return strings.Compare(a, b)
 	})
-	// Server text and SBOM contents reach the terminal, so control characters
-	// are stripped from everything not worded here.
 	var counted []string
 	for _, reason := range reasons {
-		text, ok := sbomUnevaluatedReasonText[reason]
+		text, ok := wording[reason]
 		if !ok {
 			text = util.StripControl(strings.ReplaceAll(reason, "_", " "))
 		}
 		if text != "" {
-			counted = append(counted, fmt.Sprintf("%d %s", r.SBOMUnevaluatedReasons[reason], text))
+			counted = append(counted, fmt.Sprintf("%d %s", counts[reason], text))
 		}
 	}
-	if len(counted) > 0 {
-		msg += " (" + strings.Join(counted, ", ") + ")"
+	if len(counted) == 0 {
+		return ""
 	}
-	msg += "."
+	return " (" + strings.Join(counted, ", ") + ")"
+}
 
+// sbomExamplesText names up to maxListedSBOMComponents components as
+// " For example: a, b and N more", where N counts against total, or "" when
+// none has a label.
+func sbomExamplesText[T any](components []T, total int, label func(T) string) string {
 	var named []string
-	for _, c := range r.SBOMUnevaluatedComponents {
-		if len(named) == maxListedUnevaluatedSBOMComponents {
+	for _, c := range components {
+		if len(named) == maxListedSBOMComponents {
 			break
 		}
-		name := util.StripControl(c.Name)
-		if name == "" {
-			continue
-		}
-		if version := util.StripControl(c.Version); version != "" {
-			name += "@" + version
-		}
-		if path := util.StripControl(c.Path); path != "" {
-			name += " (" + path + ")"
-		}
-		named = append(named, name)
-	}
-	if len(named) > 0 {
-		msg += " For example: " + strings.Join(named, ", ")
-		if more := r.SBOMUnevaluatedComponentCount - len(named); more > 0 {
-			msg += fmt.Sprintf(" and %d more", more)
+		if name := label(c); name != "" {
+			named = append(named, name)
 		}
 	}
-	return msg, true
+	if len(named) == 0 {
+		return ""
+	}
+	msg := " For example: " + strings.Join(named, ", ")
+	if more := total - len(named); more > 0 {
+		msg += fmt.Sprintf(" and %d more", more)
+	}
+	return msg
+}
+
+// sbomComponentLabel names a component as "name@version (detail)", or "" when
+// it has no name.
+func sbomComponentLabel(name, version, detail string) string {
+	label := util.StripControl(name)
+	if label == "" {
+		return ""
+	}
+	if version = util.StripControl(version); version != "" {
+		label += "@" + version
+	}
+	if detail = util.StripControl(detail); detail != "" {
+		label += " (" + detail + ")"
+	}
+	return label
+}
+
+// sbomCPEsText shortens a component's CPEs to vendor:product. The version is
+// kept only when every CPE names the same product, as then it is what differs.
+// A CPE that does not parse is shown whole.
+func sbomCPEsText(cpes []string) string {
+	type shortCPE struct{ product, version string }
+	short := make([]shortCPE, len(cpes))
+	products := map[string]bool{}
+	for i, cpe := range cpes {
+		cpe = util.StripControl(cpe)
+		if product, version, ok := parseCPE(cpe); ok {
+			short[i] = shortCPE{product, version}
+			products[product] = true
+		} else {
+			short[i] = shortCPE{product: cpe}
+		}
+	}
+	var shown []string
+	for _, c := range short {
+		text := c.product
+		if len(products) == 1 && c.version != "" {
+			text += ":" + c.version
+		}
+		if text != "" && !slices.Contains(shown, text) {
+			shown = append(shown, text)
+		}
+	}
+	return strings.Join(shown, ", ")
+}
+
+// parseCPE returns the vendor:product and version of a CPE 2.3 formatted
+// string (cpe:2.3:part:vendor:product:version:...) or a CPE 2.2 URI
+// (cpe:/part:vendor:product:version...).
+func parseCPE(cpe string) (product, version string, ok bool) {
+	var fields []string
+	switch {
+	case strings.HasPrefix(cpe, "cpe:2.3:"):
+		fields = splitCPE23(strings.TrimPrefix(cpe, "cpe:2.3:"))
+	case strings.HasPrefix(cpe, "cpe:/"):
+		fields = strings.Split(strings.TrimPrefix(cpe, "cpe:/"), ":")
+	default:
+		return "", "", false
+	}
+	if len(fields) < 3 || fields[1] == "" || fields[2] == "" {
+		return "", "", false
+	}
+	if len(fields) > 3 {
+		version = fields[3]
+	}
+	return fields[1] + ":" + fields[2], version, true
+}
+
+// splitCPE23 splits CPE 2.3 fields on the colons a backslash does not escape.
+func splitCPE23(s string) []string {
+	var fields []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case ':':
+			fields = append(fields, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(fields, s[start:])
 }
