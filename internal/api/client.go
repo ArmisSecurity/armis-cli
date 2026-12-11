@@ -1164,10 +1164,10 @@ type ArtifactScanResultsResponse struct {
 	SBOMUnevaluatedComponentCount int                        `json:"sbom_unevaluated_component_count,omitempty"`
 	SBOMUnevaluatedReasons        map[string]int             `json:"sbom_unevaluated_reasons,omitempty"`
 	SBOMUnevaluatedComponents     []UnevaluatedSBOMComponent `json:"sbom_unevaluated_components,omitempty"`
-	// Components of the scanned SBOM files that were checked against every
-	// CPE they list, though those CPEs name several products or conflicting
-	// versions. The components list is capped; the count and warnings cover
-	// every component.
+	// Components of the scanned SBOM files whose CPEs may not describe them:
+	// they name several products, conflicting versions, an unrelated product
+	// or another version. The components list is capped; the count and
+	// warnings cover every component.
 	SBOMIdentifierWarningCount      int                              `json:"sbom_identifier_warning_count,omitempty"`
 	SBOMIdentifierWarnings          map[string]int                   `json:"sbom_identifier_warnings,omitempty"`
 	SBOMIdentifierWarningComponents []IdentifierWarningSBOMComponent `json:"sbom_identifier_warning_components,omitempty"`
@@ -1235,8 +1235,8 @@ type UnevaluatedSBOMComponent struct {
 	Reason  string `json:"reason"`
 }
 
-// IdentifierWarningSBOMComponent is one SBOM component whose CPEs name several
-// products or conflicting versions, and the CPEs it lists.
+// IdentifierWarningSBOMComponent is one SBOM component whose CPEs may not
+// describe it, and the CPEs the warning is about.
 type IdentifierWarningSBOMComponent struct {
 	Path    string   `json:"path"`
 	Name    string   `json:"name"`
@@ -1574,6 +1574,8 @@ var sbomUnevaluatedReasonText = map[string]string{
 var sbomIdentifierWarningText = map[string]string{
 	"several_products_in_cpe":  "listing several products",
 	"conflicting_cpe_versions": "listing conflicting versions",
+	"cpe_unverified":           "naming an unrelated product that was not checked",
+	"cpe_version_aligned":      "listing another version that was replaced by the component's",
 }
 
 // maxListedSBOMComponents caps how many components an SBOM warning names.
@@ -1597,14 +1599,14 @@ func (r *ArtifactScanResultsResponse) SBOMUnevaluatedWarning() (string, bool) {
 }
 
 // SBOMIdentifierWarning returns a warning when the backend reported SBOM
-// components whose CPEs name several products or conflicting versions, and
-// true; otherwise "" and false.
+// components whose CPEs may not describe them, and true; otherwise "" and
+// false.
 func (r *ArtifactScanResultsResponse) SBOMIdentifierWarning() (string, bool) {
 	if r == nil || r.SBOMIdentifierWarningCount <= 0 {
 		return "", false
 	}
-	msg := fmt.Sprintf("%d SBOM component(s) declare ambiguous CPEs, so their findings "+
-		"cover every product or version listed", r.SBOMIdentifierWarningCount)
+	msg := fmt.Sprintf("%d SBOM component(s) declare CPEs that may not describe them",
+		r.SBOMIdentifierWarningCount)
 	msg += sbomCountsText(r.SBOMIdentifierWarnings, sbomIdentifierWarningText) + "."
 	msg += sbomExamplesText(r.SBOMIdentifierWarningComponents, r.SBOMIdentifierWarningCount,
 		func(c IdentifierWarningSBOMComponent) string {
