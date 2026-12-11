@@ -169,7 +169,27 @@ func TestSBOMCPEsText(t *testing.T) {
 		{
 			name: "an escaped colon in a CPE 2.3 field does not split it",
 			cpes: []string{`cpe:2.3:a:acme:tool\:pro:1.0:*:*:*:*:*:*:*`, `cpe:2.3:a:acme:tool\:pro:2.0:*:*:*:*:*:*:*`},
-			want: `acme:tool\:pro:1.0, acme:tool\:pro:2.0`,
+			want: "acme:tool:pro:1.0, acme:tool:pro:2.0",
+		},
+		{
+			name: "case and percent-encoding do not split one product",
+			cpes: []string{"cpe:/a:Adobe:Acrobat%5fDC:20.006", "cpe:2.3:a:adobe:acrobat_dc:21.001:*:*:*:*:*:*:*"},
+			want: "adobe:acrobat_dc:20.006, adobe:acrobat_dc:21.001",
+		},
+		{
+			name: "the part tells products apart when nothing else does",
+			cpes: []string{"cpe:2.3:a:gnu:gnupg:2.2:*:*:*:*:*:*:*", "cpe:2.3:o:gnu:gnupg:2.2:*:*:*:*:*:*:*"},
+			want: "a:gnu:gnupg, o:gnu:gnupg",
+		},
+		{
+			name: "a different update is shown with the version",
+			cpes: []string{"cpe:2.3:a:flexera:installshield:2016:sp2:*:*:*:*:*:*", "cpe:/a:flexera:installshield:2016"},
+			want: "flexera:installshield:2016:sp2, flexera:installshield:2016",
+		},
+		{
+			name: "CPEs that shorten to one entry are shown whole",
+			cpes: []string{"cpe:/a:acme:tool:1.0::~~~windows~~", "cpe:/a:acme:tool:1.0::~~~linux~~"},
+			want: "cpe:/a:acme:tool:1.0::~~~windows~~, cpe:/a:acme:tool:1.0::~~~linux~~",
 		},
 		{
 			name: "a URI without a version shows the product",
@@ -178,8 +198,8 @@ func TestSBOMCPEsText(t *testing.T) {
 		},
 		{
 			name: "a CPE missing its product is shown whole",
-			cpes: []string{"cpe:2.3:a:acme", "cpe:/a::tool:1.0"},
-			want: "cpe:2.3:a:acme, cpe:/a::tool:1.0",
+			cpes: []string{"cpe:2.3:a:acme", "cpe:/a:*:tool:1.0"},
+			want: "cpe:2.3:a:acme, cpe:/a:*:tool:1.0",
 		},
 		{
 			name: "no CPEs show nothing",

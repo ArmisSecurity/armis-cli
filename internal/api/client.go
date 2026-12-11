@@ -1685,55 +1685,112 @@ func sbomComponentLabel(name, version, detail string) string {
 	return label
 }
 
-// sbomCPEsText shortens a component's CPEs to vendor:product. The version is
-// kept only when every CPE names the same product, as then it is what differs.
-// A CPE that does not parse is shown whole.
+// sbomCPEsText shortens a component's CPEs to vendor:product, grouping them by
+// part, vendor and product after case and escaping are normalized, as the
+// backend does. The version is kept only when every CPE names the same
+// product, as then it is what differs; the part is added only when it is what
+// tells two products apart. When shortening would hide the difference the
+// warning is about, the CPEs are shown whole.
 func sbomCPEsText(cpes []string) string {
-	type shortCPE struct{ product, version string }
-	short := make([]shortCPE, len(cpes))
-	products := map[string]bool{}
+	parsed := make([]parsedCPE, len(cpes))
+	products := map[parsedCPE]bool{}
+	vendorProducts := map[string]bool{}
 	for i, cpe := range cpes {
 		cpe = util.StripControl(cpe)
-		if product, version, ok := parseCPE(cpe); ok {
-			short[i] = shortCPE{product, version}
-			products[product] = true
+		if c, ok := parseCPE(cpe); ok {
+			parsed[i] = c
+			products[parsedCPE{part: c.part, vendor: c.vendor, product: c.product}] = true
+			vendorProducts[c.vendor+":"+c.product] = true
 		} else {
-			short[i] = shortCPE{product: cpe}
+			parsed[i] = parsedCPE{raw: cpe}
 		}
 	}
+	withPart := len(vendorProducts) < len(products)
 	var shown []string
-	for _, c := range short {
-		text := c.product
-		if len(products) == 1 && c.version != "" {
-			text += ":" + c.version
+	for _, c := range parsed {
+		text := c.raw
+		if text == "" {
+			text = c.vendor + ":" + c.product
+			if withPart {
+				text = c.part + ":" + text
+			}
+			if len(products) == 1 && c.version != "" {
+				text += ":" + c.version
+			}
 		}
 		if text != "" && !slices.Contains(shown, text) {
 			shown = append(shown, text)
 		}
 	}
+	if len(shown) < 2 && len(cpes) > 1 {
+		return sbomWholeCPEsText(cpes)
+	}
 	return strings.Join(shown, ", ")
 }
 
-// parseCPE returns the vendor:product and version of a CPE 2.3 formatted
-// string (cpe:2.3:part:vendor:product:version:...) or a CPE 2.2 URI
-// (cpe:/part:vendor:product:version...).
-func parseCPE(cpe string) (product, version string, ok bool) {
+func sbomWholeCPEsText(cpes []string) string {
+	var shown []string
+	for _, cpe := range cpes {
+		if cpe = util.StripControl(cpe); cpe != "" && !slices.Contains(shown, cpe) {
+			shown = append(shown, cpe)
+		}
+	}
+	return strings.Join(shown, ", ")
+}
+
+// parsedCPE is a CPE's identity fields, lowercased and unescaped; raw holds a
+// CPE that did not parse.
+type parsedCPE struct {
+	part, vendor, product, version, raw string
+}
+
+// cpeUnset are the values CPE uses for "any" and "not applicable".
+var cpeUnset = map[string]bool{"": true, "*": true, "-": true}
+
+// parseCPE reads a CPE 2.3 formatted string (cpe:2.3:part:vendor:product:
+// version:update:...) or a CPE 2.2 URI (cpe:/part:vendor:product:version:
+// update...). The version includes the update when one is set, since a
+// different update is a different release.
+func parseCPE(cpe string) (parsedCPE, bool) {
 	var fields []string
 	switch {
 	case strings.HasPrefix(cpe, "cpe:2.3:"):
-		fields = splitCPE23(strings.TrimPrefix(cpe, "cpe:2.3:"))
+		for _, field := range splitCPE23(strings.TrimPrefix(cpe, "cpe:2.3:")) {
+			fields = append(fields, strings.ToLower(cpe23Unescape(field)))
+		}
 	case strings.HasPrefix(cpe, "cpe:/"):
-		fields = strings.Split(strings.TrimPrefix(cpe, "cpe:/"), ":")
+		for _, field := range strings.Split(strings.TrimPrefix(cpe, "cpe:/"), ":") {
+			if decoded, err := url.PathUnescape(field); err == nil {
+				field = decoded
+			}
+			fields = append(fields, strings.ToLower(field))
+		}
 	default:
-		return "", "", false
+		return parsedCPE{}, false
 	}
-	if len(fields) < 3 || fields[1] == "" || fields[2] == "" {
-		return "", "", false
+	fields = append(fields, "", "", "", "", "")
+	c := parsedCPE{part: fields[0], vendor: fields[1], product: fields[2]}
+	if cpeUnset[c.vendor] || cpeUnset[c.product] {
+		return parsedCPE{}, false
 	}
-	if len(fields) > 3 {
-		version = fields[3]
+	if !cpeUnset[fields[3]] {
+		c.version = fields[3]
+		if !cpeUnset[fields[4]] {
+			c.version += ":" + fields[4]
+		}
 	}
-	return fields[1] + ":" + fields[2], version, true
+	return c, true
+}
+
+func cpe23Unescape(field string) string {
+	var b strings.Builder
+	for i := 0; i < len(field); i++ {
+		if field[i] == '\\' && i+1 < len(field) {
+			i++
+		}
+		b.WriteByte(field[i])
+	}
+	return b.String()
 }
 
 // splitCPE23 splits CPE 2.3 fields on the colons a backslash does not escape.
