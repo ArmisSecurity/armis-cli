@@ -539,3 +539,104 @@ func TestParseAppSecError_KeepsTheFieldsA422Names(t *testing.T) {
 		t.Error("only a 422 refuses a field")
 	}
 }
+
+func TestClient_UpdateProject(t *testing.T) {
+	t.Parallel()
+
+	t.Run("patches only the fields it is given", func(t *testing.T) {
+		t.Parallel()
+		var gotMethod, gotPath, gotTenant string
+		var gotBody []byte
+		srv := testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			gotMethod, gotPath, gotTenant = r.Method, r.URL.Path, r.URL.Query().Get("tenant_id")
+			gotBody, _ = io.ReadAll(r.Body)
+			testutil.JSONResponse(t, w, http.StatusOK, model.Project{ProjectID: "p_1", Name: "svc"})
+		})
+		cwes := []int{}
+		req := model.ProjectUpdateRequest{Suppressions: &model.ProjectSuppressionsPatch{CWEs: &cwes}}
+		p, err := newProjectsClient(t, srv.URL).UpdateProject(context.Background(), testProjectsTenant, "p_1", req)
+		if err != nil {
+			t.Fatalf("UpdateProject: %v", err)
+		}
+		if gotMethod != http.MethodPatch || gotPath != "/api/v1/appsec/projects/p_1" || gotTenant != testProjectsTenant {
+			t.Errorf("request = %s %s tenant %q", gotMethod, gotPath, gotTenant)
+		}
+		// [] sets none of its kind; the fields left out keep their settings.
+		if string(gotBody) != `{"suppressions":{"cwes":[]}}` {
+			t.Errorf("body = %s", gotBody)
+		}
+		if p.ProjectID != "p_1" {
+			t.Errorf("project = %+v", p)
+		}
+	})
+
+	t.Run("refuses an id with path syntax", func(t *testing.T) {
+		t.Parallel()
+		if _, err := newProjectsClient(t, "http://127.0.0.1:1").UpdateProject(context.Background(),
+			testProjectsTenant, "../p", model.ProjectUpdateRequest{}); err == nil {
+			t.Error("an invalid project id must fail before any request")
+		}
+	})
+
+	for _, tt := range []struct {
+		name      string
+		status    int
+		body      string
+		code      string
+		threshold bool
+	}{
+		{"a non-admin's 403", http.StatusForbidden,
+			`{"detail":{"code":"insufficient_role","message":"This endpoint requires the Admin role."}}`, AppSecCodeInsufficientRole, false},
+		// As Moose dev answers a threshold of "info" before PPSC-1999's #3309.
+		{"a threshold the server doesn't take", http.StatusUnprocessableEntity,
+			`{"detail":[{"type":"enum","loc":["body","severity_threshold"],"msg":"Input should be 'critical', 'high', 'medium' or 'low'","input":"info"}]}`,
+			"", true},
+		{"another 422", http.StatusUnprocessableEntity,
+			`{"detail":[{"type":"too_long","loc":["body","path_excludes"],"msg":"List should have at most 200 items"}]}`, "", false},
+		{"a project being deleted", http.StatusConflict,
+			`{"detail":{"code":"project_being_deleted","message":"The project is being deleted."}}`, "project_being_deleted", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			srv := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			})
+			_, err := newProjectsClient(t, srv.URL).UpdateProject(context.Background(), testProjectsTenant, "p_1",
+				model.ProjectUpdateRequest{})
+			var apiErr *AppSecError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != tt.status || apiErr.Code != tt.code {
+				t.Fatalf("err = %#v", err)
+			}
+			if got := ThresholdRefused(err); got != tt.threshold {
+				t.Errorf("ThresholdRefused = %v, want %v", got, tt.threshold)
+			}
+		})
+	}
+}
+
+// A /scan-filters answer as Moose dev gives one decodes in full.
+func TestProjectScanFiltersDecodeADevAnswer(t *testing.T) {
+	t.Parallel()
+	const dev = `{"project_type":"ci_cd","severity_threshold":{"value":"low","source":"tenant"},` +
+		`"suppressions":{"severities":{"value":[],"source":"tenant"},"categories":{"value":["license"],"source":"project"},` +
+		`"cwes":{"value":[79],"source":"project"}},"path_excludes":{"tenant":["node_modules/"],"project":["tests/"],` +
+		`"effective":["node_modules/","tests/"]},"override_count":0,"fingerprint":"3e20e346","defaults_revision":6,` +
+		`"armisignore":"severity:INFO\n"}`
+	var sf model.ProjectScanFilters
+	if err := json.Unmarshal([]byte(dev), &sf); err != nil {
+		t.Fatal(err)
+	}
+	if sf.SeverityThreshold.Value == nil || *sf.SeverityThreshold.Value != "low" ||
+		sf.SeverityThreshold.Source != model.FilterSourceTenant ||
+		!slices.Equal(sf.Suppressions.CWEs.Value, []int{79}) || sf.Suppressions.Categories.Source != model.FilterSourceProject ||
+		sf.PathExcludes == nil || !slices.Equal(sf.PathExcludes.Effective, []string{"node_modules/", "tests/"}) ||
+		sf.Fingerprint != "3e20e346" {
+		t.Errorf("decoded = %+v", sf)
+	}
+	var sbom model.ProjectScanFilters
+	if err := json.Unmarshal([]byte(`{"path_excludes":null}`), &sbom); err != nil || sbom.PathExcludes != nil {
+		t.Errorf("an sbom_upload project's null path excludes: %+v, %v", sbom, err)
+	}
+}

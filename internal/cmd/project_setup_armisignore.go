@@ -111,6 +111,12 @@ type armisignorePlan struct {
 // other line is kept. The plan's path excludes are f's, in the order the
 // file then applies them: what the project gets, so the two read alike.
 func planArmisignore(ignore repo.IgnoreSummary, f project.Filters, name, date string) armisignorePlan {
+	return planArmisignoreWith(ignore, f, name, date, project.SetupMarks)
+}
+
+// planArmisignoreWith is planArmisignore with the comments of the step that
+// makes the edit.
+func planArmisignoreWith(ignore repo.IgnoreSummary, f project.Filters, name, date string, marks project.Marks) armisignorePlan {
 	hidden := f.HiddenSeverities()
 	inFile := map[repo.DirectiveType][]string{}
 	replace := map[int]string{}
@@ -135,7 +141,7 @@ func planArmisignore(ignore repo.IgnoreSummary, f project.Filters, name, date st
 			keep = slices.Contains(f.CWEs, n)
 		}
 		if !keep {
-			replace[e.Index] = project.CommentedOut(e.Line, name, date)
+			replace[e.Index] = marks.CommentedOut(e.Line, name, date)
 		}
 	}
 
@@ -168,14 +174,14 @@ func planArmisignore(ignore repo.IgnoreSummary, f project.Filters, name, date st
 	if !slices.Equal(order, f.PathExcludes) {
 		for _, e := range ignore.Entries {
 			if e.Type == "" && slices.Contains(f.PathExcludes, e.Value) {
-				replace[e.Index] = project.MovedOut(e.Line, name, date)
+				replace[e.Index] = marks.MovedOut(e.Line, name, date)
 			}
 		}
 		block.PathExcludes = f.PathExcludes
 		order = f.PathExcludes
 	}
 	plan := armisignorePlan{
-		edit:         repo.ArmisignoreEdit{Append: block.Lines(name, date)},
+		edit:         repo.ArmisignoreEdit{Append: block.LinesWith(marks, name, date)},
 		pathExcludes: order,
 	}
 	if len(replace) > 0 {
@@ -249,13 +255,12 @@ func filterSettings(f project.Filters, skipped []string) [][2]string {
 	return out
 }
 
-// suppressedSeverities are the severities the filters suppress beyond those
-// below their minimum, most severe first.
+// suppressedSeverities are the severities the filters suppress, one below
+// their minimum too, most severe first.
 func suppressedSeverities(f project.Filters) []string {
-	below := belowSeverity(f.MinSeverity)
 	var out []string
 	for _, s := range project.Severities {
-		if slices.Contains(f.Severities, s) && !slices.Contains(below, s) {
+		if slices.Contains(f.Severities, s) {
 			out = append(out, s)
 		}
 	}

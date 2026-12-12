@@ -491,6 +491,7 @@ vendor/
 - **Directory exclusions** - Exclude entire directories (`node_modules/`)
 - **Negation patterns** - Include files that would otherwise be excluded (`!important.log`)
 - **Comments** - Lines starting with `#` are ignored
+- **Kept aligned with a project** - Before a published scan of an existing AppSec project, the CLI compares the project's scan filters with the root `.armisignore`, and offers to align them in a terminal, or to create `.armisignore` from the project's settings (CI only warns); see the README's "Publish to a Project"
 
 ### How It Works
 

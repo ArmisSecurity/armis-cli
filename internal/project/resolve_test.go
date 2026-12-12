@@ -756,9 +756,9 @@ func TestResolve_CreatesTheProjectWithItsFilters(t *testing.T) {
 			name: "every filter",
 			filters: &Filters{MinSeverity: "MEDIUM", PathExcludes: []string{"tests/", "vendor/**"},
 				Severities: []string{"CRITICAL", "LOW"}, Categories: []string{"license"}, CWEs: []int{79}},
-			// LOW is below the minimum: the threshold hides it.
+			// LOW is below the minimum, and sent all the same: the project shows each one chosen.
 			want: `{"name":"svc","project_type":"ci_cd","tags":["x"],"severity_threshold":"medium",` +
-				`"suppressions":{"severities":["critical"],"categories":["license"],"cwes":[79]},"path_excludes":["tests/","vendor/**"]}`,
+				`"suppressions":{"severities":["critical","low"],"categories":["license"],"cwes":[79]},"path_excludes":["tests/","vendor/**"]}`,
 		},
 		{
 			name:    "none",

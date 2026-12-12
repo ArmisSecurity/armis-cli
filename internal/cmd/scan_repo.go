@@ -73,7 +73,9 @@ use; a run on a developer machine is published only with --report.
 A project created on first use gets the scan filters the root .armisignore
 states. In a terminal the CLI first asks how to set it up, each question
 starting from that file, and on Create the file changes to state the answers
-too.`,
+too. An existing project's scan filters are compared with that file before the
+upload: in a terminal the CLI offers to align them (update the file, the
+project, or each filter), and elsewhere it warns when they differ.`,
 	Example: `  $ armis-cli scan repo .
   $ armis-cli scan repo . --format json
   $ armis-cli scan repo . --format sarif --fail-on HIGH,CRITICAL
@@ -324,6 +326,9 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 	var published *project.Resolution
 	var publishedRun *model.ProjectRun
 	var resolveErr error
+	// alignment is how an existing project and .armisignore compared, and
+	// how they were aligned, for the scan's JSON.
+	var alignment alignResult
 	// appSecOff: the tenant has no AppSec projects, so the scan runs and
 	// gates unpublished.
 	appSecOff := false
@@ -372,6 +377,16 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 			}
 			announceProject(published, decision)
 			changed := writeSetupEdit(published, ignore, edit)
+			// An existing project is compared with the file before the
+			// upload: a project this run created states the file's filters
+			// already, and an archived one records no runs.
+			if !published.Created && published.Project.Status != model.ProjectStatusArchived {
+				alignment, resolveErr = alignProjectFilters(ctx, client, tid, published, ignore, decision, time.Now())
+				if resolveErr != nil {
+					return "", "", false, resolveErr
+				}
+				changed = changed || alignment.FileChanged
+			}
 			return published.Project.ProjectID, decision.Trigger, changed, nil
 		}).WithProjectRunReporter(func(run *model.ProjectRun) {
 			publishedRun = run
@@ -401,6 +416,10 @@ func runRepoScan(cmd *cobra.Command, args []string) error {
 	// The JSON results name the project and run, as the --async record does,
 	// so a pipeline can link the run.
 	result.Project = publishedProject(published, decision, publishedRun)
+	if result.Project != nil {
+		result.Project.FilterDifferences = alignment.Differences
+		result.Project.FiltersAligned = alignment.Aligned
+	}
 	if appSecOff {
 		result.Project = unpublishedProject(projectName, decision)
 	}
@@ -442,6 +461,12 @@ func projectResolveError(ctx context.Context, err error) error {
 			fmt.Fprintln(os.Stderr) // end the line the terminal echoed ^C on
 		}
 		fmt.Fprintln(os.Stderr, "Project setup cancelled: nothing was created or uploaded.")
+		return ErrScanCancelled
+	case errors.Is(err, ErrAlignCancelled):
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr)
+		}
+		fmt.Fprintln(os.Stderr, "Cancelled: the project and .armisignore were left as they were, and nothing was uploaded.")
 		return ErrScanCancelled
 	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
 		fmt.Fprintln(os.Stderr)

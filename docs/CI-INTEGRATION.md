@@ -428,9 +428,19 @@ To choose the filters once, run the first scan from a terminal:
 `armis-cli scan . --project checkout-service --report`. It asks the questions
 the AppSec UI asks, each starting from `.armisignore`. On Create, the project
 gets the answers, and `.armisignore` changes to state them too: new filters
-appended, dropped ones commented out. Commit the file. A run never changes an
-existing project's labels or filters; when the `--project-label` values it
+appended, dropped ones commented out. Commit the file. A pipeline never changes
+an existing project's labels or filters; when the `--project-label` values it
 passes differ from the project's labels, the CLI only warns.
+
+Before a pipeline publishes a scan of an existing project, the CLI compares the
+project's scan filters (with the tenant's it inherits) with the root
+`.armisignore`, and warns when they differ: the CLI hides what either one
+hides, and the AppSec UI only what the project does. The warning lists each
+difference; the JSON results' `project` carries `filter_differences`. To align
+them, run the scan once from a terminal with `--report`, which offers to update
+the file, the project, or each filter, or change the project's settings in the
+AppSec UI. A repository with no `.armisignore` gets a note instead: the same
+terminal run offers to create the file from the project's settings.
 
 To publish without blocking the pipeline, use `--async`. The command returns
 once the scan is accepted and exits `0` without evaluating `--fail-on`. Pair it

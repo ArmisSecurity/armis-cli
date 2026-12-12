@@ -105,6 +105,10 @@ type MockAPIConfig struct {
 	// ScanFilters, when set, answers GET /api/v1/appsec/projects/{project_id}/
 	// scan-filters likewise; unset, it answers 404.
 	ScanFilters func(r *http.Request) (int, any)
+	// ProjectUpdate, when set, answers PATCH /api/v1/appsec/projects/{id}
+	// with the status and JSON body it returns for the request's body;
+	// unset, the route answers 405.
+	ProjectUpdate func(r *http.Request, body []byte) (int, any)
 	// Recorder, when set, records every request the mock receives.
 	Recorder *RequestRecorder
 }
@@ -384,6 +388,23 @@ func createMockHandler(t *testing.T, config MockAPIConfig) http.HandlerFunc {
 		}
 		if config.Recorder != nil {
 			config.Recorder.record(r)
+		}
+
+		// A project's update.
+		if r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/v1/appsec/projects/") &&
+			!strings.Contains(strings.TrimPrefix(r.URL.Path, "/api/v1/appsec/projects/"), "/") {
+			AssertHasAuthorization(t, r)
+			if config.ProjectUpdate == nil {
+				JSONResponse(t, w, http.StatusMethodNotAllowed, map[string]string{detailKey: "Method Not Allowed"})
+				return
+			}
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err != nil {
+				t.Errorf("read the update body: %v", err)
+			}
+			status, answer := config.ProjectUpdate(r, body)
+			JSONResponse(t, w, status, answer)
+			return
 		}
 
 		// A project run's findings, and a project's scan filters.
