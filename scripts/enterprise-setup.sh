@@ -224,11 +224,12 @@ version_lt() {
         exit 1 }'
 }
 
-valid_version() { printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; }
+matches() { [[ $1 =~ $2 ]]; }
+valid_version() { matches "$1" '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; }
 
 require_ident() {
     local name=$1 value=$2
-    printf '%s' "$value" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' \
+    matches "$value" '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' \
         || die_usage "$name has invalid characters or length: '$value'"
 }
 
@@ -1298,7 +1299,7 @@ stage_jetbrains() { # stage_jetbrains USER HOME
         fi
         user_cmd "$user" "$home" 1 0 "$CLI_BIN" install jetbrains --project "$p" --non-interactive
         show_out "$LAST_OUT"
-        if [ "$LAST_RC" -ne 0 ] || ! jt keys "$cfg" mcpServers | grep -qx "$SERVER_KEY"; then
+        if [ "$LAST_RC" -ne 0 ] || ! grep -qx "$SERVER_KEY" < <(jt keys "$cfg" mcpServers); then
             restore_one "$user" "$home" "$cfg" "$list"
             rec "$user" jetbrains action "registration failed for $p"
             ok=0
@@ -1806,17 +1807,17 @@ done
 [ -z "$ARMIS_REGION" ] || require_ident ARMIS_REGION "$ARMIS_REGION"
 # Also keeps a value starting with "-" from reaching curl as an option.
 if [ -n "${ARMIS_API_URL:-}" ]; then
-    printf '%s' "$ARMIS_API_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$' \
+    matches "$ARMIS_API_URL" '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$' \
         || die_usage "ARMIS_API_URL must be an https:// URL with no query or credentials: '$ARMIS_API_URL'"
 fi
 if [ -n "$ARMIS_INSTALLER_SHA256" ]; then
     ARMIS_INSTALLER_SHA256=$(printf '%s' "$ARMIS_INSTALLER_SHA256" | tr 'A-F' 'a-f')
-    printf '%s' "$ARMIS_INSTALLER_SHA256" | grep -Eq '^[0-9a-f]{64}$' \
+    matches "$ARMIS_INSTALLER_SHA256" '^[0-9a-f]{64}$' \
         || die_usage "ARMIS_INSTALLER_SHA256 must be 64 hex characters"
 fi
 if [ -n "$ARMIS_MCP_VERSION" ]; then
     ARMIS_MCP_VERSION=${ARMIS_MCP_VERSION#v}
-    printf '%s' "$ARMIS_MCP_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+    matches "$ARMIS_MCP_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
         || die_usage "ARMIS_MCP_VERSION must look like 1.4.2"
 fi
 
