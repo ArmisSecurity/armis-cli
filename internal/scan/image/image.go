@@ -290,7 +290,7 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 	// (e.g. appsec-v2 skipped for exceeding a file-count limit) even when the
 	// user didn't request SBOM/VEX generation. Download() no-ops the SBOM/VEX
 	// download steps when s.sbomVEXOpts is nil.
-	skipReason, bomFailures, err := scan.DownloadArtifacts(ctx, s.client, s.tenantID, scanID, s.fileArtifactName(tarballPath), s.sbomVEXOpts)
+	skipReason, bomFailures, partial, err := scan.DownloadArtifacts(ctx, s.client, s.tenantID, scanID, s.fileArtifactName(tarballPath), s.sbomVEXOpts, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -302,6 +302,7 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 	result := buildScanResult(scanID, findings, s.client.IsDebug(), s.includeNonExploitable)
 	result.Summary.ScannerSkipReason = skipReason
 	result.BOMFailures = bomFailures
+	result.Partial = partial
 	return result, nil
 }
 

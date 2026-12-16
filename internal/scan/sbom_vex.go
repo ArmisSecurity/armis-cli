@@ -55,6 +55,9 @@ type SBOMVEXDownloader struct {
 	opts     *SBOMVEXOptions
 	// bomWritten lists the BOM types Download wrote, to a file or stdout.
 	bomWritten []string
+	// partial is the scan's partial state: the one its caller already
+	// reported, else the one Download read from the results and warned of.
+	partial *model.ResultsPartial
 }
 
 // NewSBOMVEXDownloader creates a new downloader instance.
@@ -75,6 +78,8 @@ func NewSBOMVEXDownloader(client *api.Client, tenantID string, opts *SBOMVEXOpti
 // as SBOM/VEX download failures should not fail the overall scan.
 // The returned string is the backend's scanner-skip reason (empty if no scanner was skipped),
 // so callers can surface it in the final scan summary in addition to the warning printed here.
+// Results that report the scan as partial are warned of and kept in d.partial,
+// unless d.partial is already set.
 // With BOM options set, the BOM types that could not be downloaded come back
 // as a *BOMDownloadError (every type when the results call fails or 404s);
 // unlike SBOM/VEX, a failed BOM download makes the scan exit 2.
@@ -147,6 +152,14 @@ func (d *SBOMVEXDownloader) Download(ctx context.Context, scanID, artifactName s
 		fmt.Fprintln(os.Stderr)
 	}
 
+	if d.partial == nil {
+		if scanners, ok := results.PartialScanners(); ok {
+			d.partial = &model.ResultsPartial{FailedScanners: scanners}
+			cli.PrintWarning(partialWarning(scanners))
+			fmt.Fprintln(os.Stderr)
+		}
+	}
+
 	if msg, skipped := results.SkipMessage(); skipped {
 		// Server text, printed here and in the scan summary.
 		msg = util.StripControl(msg)
@@ -202,20 +215,40 @@ func (d *SBOMVEXDownloader) Download(ctx context.Context, scanID, artifactName s
 	return "", bomErr
 }
 
-// DownloadArtifacts runs the downloads of a finished scan: the SBOM, VEX and
-// BOM files opts asks for, and the scanner-skip warning. It returns the skip
-// reason and the BOM types that could not be downloaded; any other error only
-// warns. Ctrl+C during the BOM downloads returns the context's error, so the
-// scan exits as cancelled, not as a failed download.
-func DownloadArtifacts(ctx context.Context, client *api.Client, tenantID, scanID, artifactName string, opts *SBOMVEXOptions) (string, []string, error) {
-	skipReason, bomFailures, _, err := downloadArtifacts(ctx, client, tenantID, scanID, artifactName, opts)
-	return skipReason, bomFailures, err
+// partialWarning says that the scanners of a partial scan failed. A scan
+// whose results name none says a scanner failed.
+func partialWarning(scanners []string) string {
+	who, whose := "a scanner", "its"
+	if len(scanners) > 0 {
+		who = strings.Join(scanners, ", ")
+	}
+	if len(scanners) > 1 {
+		whose = "their"
+	}
+	return fmt.Sprintf("Scan partial: %s failed on the server, so %s findings are missing from this scan", who, whose)
 }
 
-// downloadArtifacts is DownloadArtifacts that also returns the BOM types
-// written.
-func downloadArtifacts(ctx context.Context, client *api.Client, tenantID, scanID, artifactName string, opts *SBOMVEXOptions) (string, []string, []string, error) {
+// DownloadArtifacts runs the downloads of a finished scan: the SBOM, VEX and
+// BOM files opts asks for, and the partial-scan and scanner-skip warnings. It
+// returns the skip reason, the BOM types that could not be downloaded and the
+// scan's partial state; any other error only warns. partial is the partial
+// state the caller already reported, nil for none: it is returned as is, and
+// the results' own is then not warned of again. Ctrl+C during the BOM
+// downloads returns the context's error, so the scan exits as cancelled, not
+// as a failed download.
+func DownloadArtifacts(ctx context.Context, client *api.Client, tenantID, scanID, artifactName string, opts *SBOMVEXOptions, partial *model.ResultsPartial) (string, []string, *model.ResultsPartial, error) {
+	d, skipReason, bomFailures, err := downloadArtifacts(ctx, client, tenantID, scanID, artifactName, opts, partial)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return skipReason, bomFailures, d.partial, nil
+}
+
+// downloadArtifacts is DownloadArtifacts that returns the downloader, for the
+// BOM types it wrote and the partial state.
+func downloadArtifacts(ctx context.Context, client *api.Client, tenantID, scanID, artifactName string, opts *SBOMVEXOptions, partial *model.ResultsPartial) (*SBOMVEXDownloader, string, []string, error) {
 	d := NewSBOMVEXDownloader(client, tenantID, opts)
+	d.partial = partial
 	skipReason, err := d.Download(ctx, scanID, artifactName)
 	bomFailures, err := SplitBOMError(err)
 	if err != nil {
@@ -223,16 +256,16 @@ func downloadArtifacts(ctx context.Context, client *api.Client, tenantID, scanID
 		cli.PrintWarningf("%v", err)
 	}
 	if len(bomFailures) > 0 && ctx.Err() != nil {
-		return "", nil, nil, ctx.Err()
+		return nil, "", nil, ctx.Err()
 	}
-	return skipReason, bomFailures, d.bomWritten, nil
+	return d, skipReason, bomFailures, nil
 }
 
 // BOMOnlyResult downloads the BOMs of a finished BOM-only scan and returns
 // its result: no findings, the BOM types written, and those that could not
 // be downloaded.
 func BOMOnlyResult(ctx context.Context, client *api.Client, tenantID, scanID, artifactName string, opts *SBOMVEXOptions) (*model.ScanResult, error) {
-	skipReason, bomFailures, bomWritten, err := downloadArtifacts(ctx, client, tenantID, scanID, artifactName, opts)
+	d, skipReason, bomFailures, err := downloadArtifacts(ctx, client, tenantID, scanID, artifactName, opts, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +274,7 @@ func BOMOnlyResult(ctx context.Context, client *api.Client, tenantID, scanID, ar
 		Status:      "completed",
 		Summary:     model.Summary{ScannerSkipReason: skipReason},
 		BOMFailures: bomFailures,
-		BOMWritten:  bomWritten,
+		BOMWritten:  d.bomWritten,
 	}, nil
 }
 

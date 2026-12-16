@@ -84,8 +84,8 @@ func CheckTruncation(result *model.ScanResult, failOnSeverities []string) error 
 	return &ErrResultsTruncated{ScanID: result.ScanID, Kept: truncation.Kept, Total: truncation.Total, Levels: open}
 }
 
-// ErrResultsPartial means Armis recorded a project run as partial, a scanner
-// of it having failed, and the findings read don't fail --fail-on: the ones
+// ErrResultsPartial means Armis reported the scan as partial, a scanner of it
+// having failed, and the findings read don't fail --fail-on: the ones
 // the failed scanners would have reported could. Like ErrResultsIncomplete it
 // exits 2, so CI never passes on a scan that didn't run whole.
 type ErrResultsPartial struct {
