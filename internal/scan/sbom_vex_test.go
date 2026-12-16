@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -892,10 +893,13 @@ func TestSaveArtifactOutputPaths(t *testing.T) {
 // links every key in docs to /download/<key>?gen=<n> on the same server, which
 // serves the document; n counts the results calls.
 type bomServer struct {
-	docs        map[string]string // results key -> stored document
-	summary     *api.BOMSummary
-	skipReason  *string
-	resultsCode int // non-zero: the results call answers this status
+	docs       map[string]string // results key -> stored document
+	summary    *api.BOMSummary
+	skipReason *string
+	// partial and failedScanners are the results' partial-scan fields.
+	partial        bool
+	failedScanners []string
+	resultsCode    int // non-zero: the results call answers this status
 	// refetchCode, when set, is the status of every results call after the
 	// first, with refetchBody as the body.
 	refetchCode int
@@ -950,6 +954,7 @@ func (b *bomServer) start(t *testing.T) *api.Client {
 			}
 			testutil.JSONResponse(t, w, http.StatusOK, api.ArtifactScanResultsResponse{
 				ScanStatus: "COMPLETED", Results: results, BOMSummary: b.summary, SkipReason: b.skipReason,
+				Partial: b.partial, FailedScanners: b.failedScanners,
 			})
 			return
 		}
@@ -1741,6 +1746,81 @@ func TestBOMOnlyResult(t *testing.T) {
 			t.Fatalf("BOMOnlyResult = %v, %v; want a cancelled result", result, err)
 		}
 	})
+}
+
+// TestDownloadArtifactsReportsAPartialScan: results that report the scan as
+// partial warn once, naming the failed scanners, and come back as the scan's
+// partial state, beside a skip reason too. A partial state the caller already
+// reported is returned as is, without a second warning.
+func TestDownloadArtifactsReportsAPartialScan(t *testing.T) {
+	skip := "Repository too large for AI-based scanning."
+	reported := &model.ResultsPartial{FailedScanners: []string{"opengrep"}}
+	rows := []struct {
+		name        string
+		srv         *bomServer
+		reported    *model.ResultsPartial
+		wantPartial *model.ResultsPartial
+		wantSkip    string
+		wantWarning string
+	}{
+		{name: "an older server's results are not partial", srv: &bomServer{}},
+		{name: "one failed scanner", srv: &bomServer{partial: true, failedScanners: []string{"appsec-v2"}},
+			wantPartial: &model.ResultsPartial{FailedScanners: []string{"appsec-v2"}},
+			wantWarning: "Scan partial: appsec-v2 failed on the server, so its findings are missing from this scan"},
+		{name: "two failed scanners", srv: &bomServer{partial: true, failedScanners: []string{"appsec-v2", "opengrep"}},
+			wantPartial: &model.ResultsPartial{FailedScanners: []string{"appsec-v2", "opengrep"}},
+			wantWarning: "Scan partial: appsec-v2, opengrep failed on the server, so their findings are missing from this scan"},
+		{name: "a partial scan that names none is still partial", srv: &bomServer{partial: true, failedScanners: []string{}},
+			wantPartial: &model.ResultsPartial{},
+			wantWarning: "Scan partial: a scanner failed on the server, so its findings are missing from this scan"},
+		{name: "names lose control characters", srv: &bomServer{partial: true, failedScanners: []string{"appsec\x1b[2J-v2", "\x07"}},
+			wantPartial: &model.ResultsPartial{FailedScanners: []string{"appsec[2J-v2"}},
+			wantWarning: "Scan partial: appsec[2J-v2 failed on the server"},
+		{name: "a skipped scanner keeps its skip reason", srv: &bomServer{partial: true, failedScanners: []string{"appsec-v2"}, skipReason: &skip},
+			wantPartial: &model.ResultsPartial{FailedScanners: []string{"appsec-v2"}}, wantSkip: skip,
+			wantWarning: "Scan partial: appsec-v2 failed on the server"},
+		{name: "a reported partial state is kept and not warned of again",
+			srv: &bomServer{partial: true, failedScanners: []string{"appsec-v2"}}, reported: reported, wantPartial: reported},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			client := row.srv.start(t)
+			var skipReason string
+			var partial *model.ResultsPartial
+			var err error
+			stderr := testutil.CaptureStderr(t, func() {
+				skipReason, _, partial, err = DownloadArtifacts(context.Background(), client, "tenant-123", "scan-456", "app", nil, row.reported)
+			})
+			if err != nil {
+				t.Fatalf("DownloadArtifacts: %v", err)
+			}
+			if row.reported != nil && partial != row.reported {
+				t.Errorf("partial = %+v, want the reported %+v", partial, row.reported)
+			}
+			if (partial == nil) != (row.wantPartial == nil) ||
+				(partial != nil && !slices.Equal(partial.FailedScanners, row.wantPartial.FailedScanners)) {
+				t.Errorf("partial = %+v, want %+v", partial, row.wantPartial)
+			}
+			if skipReason != row.wantSkip {
+				t.Errorf("skip reason = %q, want %q", skipReason, row.wantSkip)
+			}
+			if row.wantSkip != "" && !strings.Contains(stderr, "Scanner skipped: "+row.wantSkip) {
+				t.Errorf("stderr = %q, want the skip warning", stderr)
+			}
+			if row.wantWarning == "" {
+				if strings.Contains(stderr, "Scan partial") {
+					t.Errorf("stderr = %q, want no partial warning", stderr)
+				}
+				return
+			}
+			if strings.Count(stderr, "Scan partial") != 1 || !strings.Contains(stderr, row.wantWarning) {
+				t.Errorf("stderr = %q, want one warning %q", stderr, row.wantWarning)
+			}
+			if strings.ContainsAny(stderr, "\x1b\x07") {
+				t.Errorf("stderr = %q, a control character reached it", stderr)
+			}
+		})
+	}
 }
 
 // TestDownloadBOMsWarnsOnFailedTools: a BOM written while BOM tools failed on
