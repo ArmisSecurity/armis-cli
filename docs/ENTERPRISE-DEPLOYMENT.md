@@ -47,8 +47,8 @@ Two hosts are used but not tested:
 
 Find out how the machines reach the internet:
 
-- **No proxy, or a PAC file or static proxy in the macOS network settings.** No setting is needed. The script reads the macOS settings, and evaluates a PAC file.
-- **A PAC file that sends these hosts through more than one proxy, or through SOCKS, or WPAD auto-discovery only.** Set `ARMIS_PROXY=http://<proxy>:<port>`.
+- **No proxy, a PAC file, a static proxy, or proxy auto-discovery (WPAD) in the macOS network settings.** No setting is needed. The script reads the macOS settings, evaluates a PAC file, and finds a WPAD PAC file through DHCP or `wpad.<domain>`.
+- **A PAC file that sends these hosts through different proxies, or only through SOCKS.** Set `ARMIS_PROXY=http://<proxy>:<port>`.
 - **A proxy that asks for a sign-in (HTTP 407).** armis-cli and the MCP server cannot answer it. Either allow the hosts above without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it.
 
 ### TLS inspection
@@ -202,7 +202,7 @@ A component that fails does not stop the others. Only a preflight failure or a f
 | `antigravity` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config` exists |
 | `junie` | `~/.junie/mcp/mcp.json` (JetBrains Junie) | `~/.junie/mcp` exists |
 | `windsurf` | `~/.codeium/windsurf/mcp_config.json` | `~/.codeium/windsurf` exists |
-| `zed` | `~/Library/Application Support/Zed/settings.json` (`context_servers`) | the `Zed` directory exists |
+| `zed` | `~/.config/zed/settings.json` (`context_servers`) | `~/.config/zed` exists |
 | `cline` | `~/.cline/data/settings/cline_mcp_settings.json`, Cline's `hooks.json` in VS Code's `globalStorage` | `~/.cline/data/settings` exists |
 | `amazonq` | `~/.aws/amazonq/mcp.json` | `~/.aws/amazonq` exists |
 | `continue` | `~/.continue/config.yaml` (backed up, not parsed) | `~/.continue` exists |
@@ -219,13 +219,13 @@ The script picks one proxy, in this order:
 1. `ARMIS_PROXY` (`none` means a direct connection).
 2. `HTTPS_PROXY` in the script's environment.
 3. The macOS proxy settings (`scutil --proxy`):
-   - **A PAC file** is downloaded directly, not through a proxy. It must be an `http://`, `https://` or `file://` URL. It is run for each host in [Network](#network), and the first answer for each host is used:
+   - **A PAC file** is downloaded directly, not through a proxy. It must be an `http://`, `https://` or `file://` URL. It is run for each host in [Network](#network). From each answer, such as `PROXY a:8080; PROXY b:8080; DIRECT`, the script takes the first entry that is `DIRECT` or a proxy that accepts a connection within 3 seconds. `SOCKS` entries are skipped. If no listed proxy answers, the first one is kept, so the network check names the problem.
      - Hosts it sends `DIRECT` go into `NO_PROXY`.
-     - If it sends the hosts through more than one proxy, or answers anything other than `DIRECT`, `PROXY`, `HTTP` or `HTTPS` (such as `SOCKS`), the script stops (exit 3) and asks for `ARMIS_PROXY`.
+     - If the hosts end up on more than one proxy, or an answer lists only `SOCKS` entries, the script stops (exit 3) and asks for `ARMIS_PROXY`.
 
      The PAC file runs in macOS's JavaScript engine (`jsc`) with its file functions removed, under a 15-second limit, and as `nobody` when the script runs as root. `dnsResolve` answers only for those hosts, and `myIpAddress` is the address of the default interface.
    - **A static HTTPS proxy** is used as it is. Its bypass list becomes `NO_PROXY`. Entries such as `*.corp` become `.corp`, and partial IP ranges are left out.
-   - **Auto-discovery (WPAD)** cannot be evaluated. The script warns and connects directly, unless `ARMIS_PROXY` is set.
+   - **Auto-discovery (WPAD)**: the script looks for the PAC file as macOS does. It tries the URL from DHCP (option 252) first, then `http://wpad.<domain>/wpad.dat` for each DNS search domain and its parent domains. It never tries a top-level domain, or a country's shared level such as `ac.il` or `co.uk`. The first PAC file found is used as above, and the report shows it as `WPAD <url>`. If none is found, the script warns and connects directly.
 
 The proxy must be an `http(s)://host:port` URL. Credentials in it are masked in the log and the report. `localhost,127.0.0.1` and `ARMIS_NO_PROXY` are added to `NO_PROXY`.
 
@@ -399,7 +399,7 @@ The JSON report has these fields:
 - `endpoint`, `serial`, `timestamp`
 - `script_version`, `cli_version`, `mcp_version` (`latest` when not pinned)
 - `region`, `agent_hooks` (`on`, `off` or `unchanged`)
-- `proxy` (`none`, or the URL with credentials masked), `proxy_source` (`none`, `ARMIS_PROXY`, `HTTPS_PROXY`, `PAC file <url>` or `macOS proxy settings`)
+- `proxy` (`none`, or the URL with credentials masked), `proxy_source` (`none`, `ARMIS_PROXY`, `HTTPS_PROXY`, `PAC file <url>`, `WPAD <url>` or `macOS proxy settings`)
 - `cosign_verified` (`yes`, `no` or `unknown`)
 - `mode` (`install` or `uninstall`)
 - `exit_code`, `status`
@@ -449,7 +449,7 @@ Find the row's Action text in this table. The log is at `ARMIS_LOG_DIR/enterpris
 | A `network: <host>` row | See [what the host checks report](#proxy-and-tls-inspection). Run `armis-cli mcp doctor --network` as the user for a step-by-step report (proxy, DNS, TLS, certificate issuer). |
 | `cannot continue without GitHub raw files ...` | Allow `raw.githubusercontent.com`, or set `ARMIS_INSTALLER_URL` (and `ARMIS_INSTALLER_SHA256`) to an internal copy of the installer. |
 | `the PAC file answers '...'`, `sends the setup hosts through different proxies`, `could not be evaluated`, `could not download` or `unsupported PAC URL` | Set `ARMIS_PROXY` to the HTTP proxy to use, or `none`. |
-| `macOS proxy auto-discovery (WPAD) is on` (in the log) | The script cannot evaluate WPAD and connected directly. Set `ARMIS_PROXY` if the network needs a proxy. |
+| `macOS proxy auto-discovery (WPAD) is on, but no PAC file was found` | Neither DHCP nor `wpad.<domain>` served a PAC file, so the script connected directly. Set `ARMIS_PROXY` if the network needs a proxy. |
 | `network check reported problems` on the `armis-cli` row | Run `armis-cli mcp doctor --network` as the user. |
 | `could not write .../network.env` | armis-cli and the MCP server will not use the proxy. Check that the user owns `~/.armis`. |
 | `could not download Python from ...` or `the Python download ... has SHA-256 ...` | Allow `github.com` and `release-assets.githubusercontent.com`, or set `ARMIS_PYTHON_URL` and `ARMIS_PYTHON_SHA256` to an internal copy. |
