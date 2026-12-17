@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A pinned plugin install (`ARMIS_MCP_VERSION` / `--plugin-version`) downloads from `codeload.github.com` without calling the GitHub API, so many machines behind one IP no longer hit its 60-requests-an-hour limit. A reached limit is now named in the error, with the reset time. (PPSC-2209)
+
 ### Deprecated
 
 ### Removed
