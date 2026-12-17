@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The CLI reads the proxy from `~/.armis/network.env` when `HTTPS_PROXY` and `HTTP_PROXY` are not set, and only if the proxy can be reached; otherwise it connects as before, so a laptop away from the office network keeps working. `mcp doctor --network` names the file, or the unreachable proxy. (PPSC-2209)
+
 ### Changed
 
 ### Deprecated

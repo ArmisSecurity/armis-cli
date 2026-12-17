@@ -7,6 +7,7 @@ import (
 
 	"github.com/ArmisSecurity/armis-cli/internal/cli"
 	"github.com/ArmisSecurity/armis-cli/internal/cmd"
+	"github.com/ArmisSecurity/armis-cli/internal/httpclient"
 	"github.com/ArmisSecurity/armis-cli/internal/output"
 )
 
@@ -22,6 +23,9 @@ func main() {
 	// This handles cases where PersistentPreRunE doesn't fire (e.g., flag parsing errors).
 	// The actual --color flag value will override this in PersistentPreRunE.
 	cli.InitColors(cli.ColorModeAuto)
+	if err := httpclient.LoadNetworkEnv(); err != nil {
+		cli.PrintWarning("ignoring the proxy settings: " + err.Error())
+	}
 
 	err := cmd.Execute()
 
