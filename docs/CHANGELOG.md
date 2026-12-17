@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `install` and `uninstall` support VS Code Insiders (`vscode-insiders`), which keeps its MCP config in `Code - Insiders/User/mcp.json`. It is registered when detected, and `mcp doctor` suggests `armis-cli install` for it. (PPSC-2209)
+
 ### Changed
 
 ### Deprecated

@@ -171,7 +171,7 @@ func (k *ManifestKnowledge) SetCodex(configFile string) {
 // ConfigFormat returns the JSON format identifier for a given editor.
 func ConfigFormat(id EditorID) string {
 	switch id {
-	case EditorVSCode:
+	case EditorVSCode, EditorVSCodeInsiders:
 		return configFormatVSCode
 	case EditorZed:
 		return configFormatZed
