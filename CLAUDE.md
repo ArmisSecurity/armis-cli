@@ -99,7 +99,7 @@ go test -v ./internal/output/... -run TestHumanFormatter
 **API Configuration:**
 
 - `ARMIS_API_URL` - Override base URL for Armis API (advanced; defaults based on --dev flag)
-- `ARMIS_REGION` - Override Armis cloud region (equivalent to `--region`; used for region-aware authentication)
+- `ARMIS_REGION` - Override Armis cloud region (equivalent to `--region`; used for region-aware authentication). Trimmed and lowercased; anything but `us1`, `eu1`, `au1` fails every command. `install` writes it, with `APPSEC_API_URL`, into each MCP `.env`
 - `ARMIS_LOCAL_S3_ENDPOINT` - Comma-separated list of host:port entries for mock S3 services in local development (e.g., `awsmock-dev:4566,localstack:4566`). **SECURITY:** Only enabled when `ARMIS_API_URL` is localhost or RFC 1918 private IP. Allows HTTP access to configured hosts for SBOM/VEX downloads. Blocked for all remote/cloud endpoints.
 
 **Output Configuration:**

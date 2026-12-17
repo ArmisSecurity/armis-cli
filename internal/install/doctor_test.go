@@ -29,6 +29,12 @@ func TestMain(m *testing.M) {
 		runMCPHelperProcess(mode)
 		return
 	}
+	// A proxy or region in the developer's shell would end up in every .env
+	// an install test writes; tests that need one set it with t.Setenv.
+	for _, k := range append([]string{envRegion, envArmisAPI}, networkEnvKeys...) {
+		_ = os.Unsetenv(k)
+	}
+	envNotices = io.Discard
 	// Keep the suite off the network; tests of the version check stub this.
 	latestPluginVersion = func() (string, error) { return "", errors.New("offline") }
 	abortDumpWait = 20 * time.Millisecond

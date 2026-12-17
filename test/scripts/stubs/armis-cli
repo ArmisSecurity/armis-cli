@@ -46,7 +46,7 @@ do_install() {
     while [ $# -gt 0 ]; do
         case $1 in
             --project) project=$2; shift ;;
-            --plugin-version | --format) shift ;;
+            --plugin-version | --format | --region) shift ;;
             --rotate-credentials) rotate=1 ;;
             --*) ;;
             *) targets="$targets $1" ;;
