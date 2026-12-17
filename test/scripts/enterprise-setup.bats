@@ -1008,6 +1008,16 @@ fake_brew_cli() {
     [[ "$output" == *"zed"*"skip (not installed)"* ]]
 }
 
+@test "Zed is configured in ~/.config/zed, the settings file Zed reads" {
+    mkdir -p "$HOME/.config/zed"
+    echo '{"theme":"One Dark"}' > "$HOME/.config/zed/settings.json"
+    setup_run --only zed
+    [ "$status" -eq 0 ]
+    grep -q '"armis-appsec"' "$HOME/.config/zed/settings.json"
+    grep -q '"theme"' "$HOME/.config/zed/settings.json"
+    [ -n "$(backups)" ]
+}
+
 @test "a new editor whose config was emptied is restored" {
     mkdir -p "$HOME/.codeium/windsurf"
     echo '{"mcpServers":{"mine":{"command":"x"}}}' > "$HOME/.codeium/windsurf/mcp_config.json"
@@ -1123,6 +1133,76 @@ return "DIRECT";'
     setup_run
     [ "$status" -eq 3 ]
     [[ "$output" == *"answers 'SOCKS socks.corp:1080'"*"ARMIS_PROXY"* ]]
+}
+
+@test "a PAC file's next proxy is used when the first cannot be reached" {
+    pac_file 'return "PROXY down.corp:8080; PROXY up.corp:3128; DIRECT";'
+    export STUB_NC_DOWN="down.corp:8080"
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://up.corp:3128' "$(NETENV)"
+    [ "$(grep -c '^down.corp:8080$' "$STUB_LOG/nc.dials")" -eq 1 ]
+}
+
+@test "a PAC file's DIRECT fallback is used when its proxy cannot be reached" {
+    pac_file 'return "PROXY down.corp:8080; DIRECT";'
+    export STUB_NC_DOWN="down.corp:8080"
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    [ ! -e "$(NETENV)" ]
+    grep -q '"proxy": "none"' "$T/rep.json"
+}
+
+@test "when no proxy a PAC file lists can be reached the first is kept" {
+    pac_file 'return "PROXY a.corp:8080; PROXY b.corp:8080";'
+    export STUB_NC_DOWN="a.corp:8080 b.corp:8080"
+    setup_run --only cursor
+    grep -qx 'HTTPS_PROXY=http://a.corp:8080' "$(NETENV)"
+}
+
+@test "a SOCKS entry before an HTTP proxy in a PAC file is skipped" {
+    pac_file 'return "SOCKS socks.corp:1080; PROXY pac.corp:8080";'
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://pac.corp:8080' "$(NETENV)"
+}
+
+wpad_on() { # wpad_on SEARCH_DOMAIN: auto-discovery on, with one DNS search domain
+    scutil_dict ProxyAutoDiscoveryEnable=1
+    printf 'resolver #1\n  search domain[0] : %s\n  nameserver[0] : 192.0.2.53\n' "$1" > "$T/scutil.dns"
+    export STUB_SCUTIL_DNS="$T/scutil.dns"
+    printf 'function FindProxyForURL(url, host) { return "PROXY wpad-proxy.corp:8080"; }\n' > "$T/wpad.pac"
+}
+
+@test "with auto-discovery the PAC file at wpad.<domain> is used" {
+    wpad_on lab.corp.example.com
+    export STUB_WPAD="wpad.corp.example.com=$T/wpad.pac"
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://wpad-proxy.corp:8080' "$(NETENV)"
+    grep -q '"proxy_source": "WPAD http://wpad.corp.example.com/wpad.dat"' "$T/rep.json"
+    [ "$(grep -n wpad "$STUB_LOG/curl.urls" | head -n 1)" = "1:http://wpad.lab.corp.example.com/wpad.dat" ]
+}
+
+@test "with auto-discovery the PAC URL from DHCP comes first" {
+    wpad_on corp.example.com
+    export STUB_WPAD_DHCP="http://pac.corp.example.com/proxy.pac"
+    printf 'function FindProxyForURL(url, host) { return "PROXY dhcp-proxy.corp:8080"; }\n' > "$T/dhcp.pac"
+    export STUB_WPAD="pac.corp.example.com=$T/dhcp.pac wpad.corp.example.com=$T/wpad.pac"
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://dhcp-proxy.corp:8080' "$(NETENV)"
+    grep -q '"proxy_source": "WPAD http://pac.corp.example.com/proxy.pac"' "$T/rep.json"
+}
+
+@test "auto-discovery never asks a domain anyone can register under" {
+    wpad_on weizmann.ac.il
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no PAC file was found through DHCP or wpad.<domain>"* ]]
+    grep -qx 'http://wpad.weizmann.ac.il/wpad.dat' "$STUB_LOG/curl.urls"
+    ! grep -q 'wpad.ac.il' "$STUB_LOG/curl.urls"
+    [ ! -e "$(NETENV)" ]
 }
 
 @test "a PAC file cannot use the JavaScript shell's file functions" {

@@ -28,7 +28,7 @@ A component that fails does not stop the others. Only a preflight failure or a f
 | `junie` | `~/.junie/mcp/mcp.json` (JetBrains Junie) | `~/.junie/mcp` exists |
 | `vscode-insiders` | `~/Library/Application Support/Code - Insiders/User/mcp.json` | the `Code - Insiders/User` directory exists |
 | `windsurf` | `~/.codeium/windsurf/mcp_config.json` | `~/.codeium/windsurf` exists |
-| `zed` | `~/Library/Application Support/Zed/settings.json` (`context_servers`) | the `Zed` directory exists |
+| `zed` | `~/.config/zed/settings.json` (`context_servers`) | `~/.config/zed` exists |
 | `cline` | `~/.cline/data/settings/cline_mcp_settings.json`, Cline's `hooks.json` in VS Code's `globalStorage` | `~/.cline/data/settings` exists |
 | `amazonq` | `~/.aws/amazonq/mcp.json` | `~/.aws/amazonq` exists |
 | `continue` | `~/.continue/config.yaml` (backed up, not parsed) | `~/.continue` exists |
@@ -171,9 +171,9 @@ The script picks one proxy, in this order:
 1. `ARMIS_PROXY` (`none` means a direct connection).
 2. `HTTPS_PROXY` in the script's environment.
 3. The macOS proxy settings (`scutil --proxy`):
-   - **A PAC file** is downloaded directly and run for each host in the [table above](#prerequisites). Hosts it sends `DIRECT` go into `NO_PROXY`. If it sends the hosts through more than one proxy, or answers `SOCKS`, the script stops (exit 3) and asks for `ARMIS_PROXY`. The PAC file runs in macOS's JavaScript engine (`jsc`), with its file functions removed, under a 15-second limit, and as `nobody` when the script runs as root. `dnsResolve` answers only for those hosts, and `myIpAddress` is the address of the default interface.
+   - **A PAC file** is downloaded directly and run for each host in the [table above](#prerequisites). From each answer the script takes the first entry that is `DIRECT` or a proxy that accepts a connection (`SOCKS` entries are skipped); if no listed proxy answers, the first is kept. Hosts it sends `DIRECT` go into `NO_PROXY`. If the hosts end up on more than one proxy, or an answer lists only `SOCKS`, the script stops (exit 3) and asks for `ARMIS_PROXY`. The PAC file runs in macOS's JavaScript engine (`jsc`), with its file functions removed, under a 15-second limit, and as `nobody` when the script runs as root. `dnsResolve` answers only for those hosts, and `myIpAddress` is the address of the default interface.
    - **A static HTTPS proxy** is used as it is, with its bypass list as `NO_PROXY`.
-   - **Auto-discovery (WPAD)** cannot be evaluated: the script warns and connects directly unless `ARMIS_PROXY` is set.
+   - **Auto-discovery (WPAD)**: the PAC file comes from DHCP (option 252), else `http://wpad.<domain>/wpad.dat` for each DNS search domain and its parents (never a top-level domain or a shared level such as `ac.il`), and is used as above. If none is found, the script warns and connects directly.
 
 The proxy applies to the script's own downloads and to every armis-cli command it runs. It is saved for each user in `~/.armis/network.env` (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), which armis-cli and the MCP server read. Nothing goes into shell profiles or `launchctl`, so other programs are unaffected. Each time armis-cli or the MCP server starts, it first checks that it can connect to that proxy, waiting at most 1.5 seconds. If it can't, as on a laptop away from the office, it connects directly. The MCP server checks again before scans, at most every 30 seconds. A proxy set in the user's own environment takes precedence over the file. A later run with no proxy removes a `network.env` the script wrote, and leaves one it didn't write alone.
 

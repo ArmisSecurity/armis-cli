@@ -135,8 +135,9 @@ ARMIS_NO_PROXY="${ARMIS_NO_PROXY:-}"
 # ---- CONFIG END ------------------------------------------------------------
 
 SCRIPT_VERSION="2.0.0"
-# --agent-hooks, ~/.armis/network.env, VS Code Insiders and pinned plugin
-# downloads without the GitHub API.
+# --agent-hooks, ~/.armis/network.env, VS Code Insiders, Zed's settings path,
+# pinned plugin downloads without the GitHub API, and a plugin venv that Claude
+# Code keeps instead of rebuilding.
 MIN_CLI_VERSION="1.30.0"
 MARK_BEGIN="# >>> armis-cli (managed) >>>"
 MARK_END="# <<< armis-cli (managed) <<<"
@@ -191,6 +192,10 @@ NO_MCP_USERS=""
 PROXY_URL=""
 PROXY_SOURCE="none"
 PROXY_NO_PROXY=""
+# Proxies found reachable or not this run, as host:port words.
+PROXY_UP=""
+PROXY_DOWN=""
+PAC_CHOICE=""
 
 # ---- logging and results ---------------------------------------------------
 
@@ -562,7 +567,7 @@ client_detect_dir() {
         antigravity) echo "$2/.gemini/config" ;;
         junie) echo "$2/.junie/mcp" ;;
         windsurf) echo "$2/.codeium/windsurf" ;;
-        zed) echo "$as/Zed" ;;
+        zed) echo "$2/.config/zed" ;;
         cline) echo "$2/.cline/data/settings" ;;
         amazonq) echo "$2/.aws/amazonq" ;;
         continue) echo "$2/.continue" ;;
@@ -587,7 +592,7 @@ client_files() {
         junie) printf 'json|%s|mcpServers\n' "$2/.junie/mcp/mcp.json" ;;
         vscode-insiders) printf 'json|%s|servers\n' "$as/Code - Insiders/User/mcp.json" ;;
         windsurf) printf 'json|%s|mcpServers\n' "$2/.codeium/windsurf/mcp_config.json" ;;
-        zed) printf 'json|%s|context_servers\n' "$as/Zed/settings.json" ;;
+        zed) printf 'json|%s|context_servers\n' "$2/.config/zed/settings.json" ;;
         cline) printf 'json|%s|mcpServers\njson|%s|\n' "$2/.cline/data/settings/cline_mcp_settings.json" \
             "$as/Code/User/globalStorage/saoudrizwan.claude-dev/hooks.json" ;;
         amazonq) printf 'json|%s|mcpServers\n' "$2/.aws/amazonq/mcp.json" ;;
@@ -871,22 +876,62 @@ eval_pac() {
     fi
 }
 
-# proxy_from_pac URL: set PROXY_URL and PROXY_NO_PROXY from the PAC file's first
+# proxy_reachable URL: whether a TCP connection to the proxy at URL opens.
+# Answers are cached for the run.
+proxy_reachable() {
+    local hp=${1#*://} host port
+    hp=${hp##*@}
+    host=${hp%%:*}
+    port=${hp##*:}
+    [ "$port" != "$hp" ] || port=80
+    case " $PROXY_UP " in *" $host:$port "*) return 0 ;; esac
+    case " $PROXY_DOWN " in *" $host:$port "*) return 1 ;; esac
+    if nc -z -G 3 "$host" "$port" >/dev/null 2>&1; then
+        PROXY_UP="$PROXY_UP $host:$port"
+        return 0
+    fi
+    PROXY_DOWN="$PROXY_DOWN $host:$port"
+    return 1
+}
+
+# pac_choice RESULT: set PAC_CHOICE to the proxy URL to use for one
+# FindProxyForURL answer, or to DIRECT: the first entry that is DIRECT or a
+# reachable HTTP(S) proxy. When
+# no proxy listed can be reached, the first one (so the network check names
+# the problem). SOCKS entries are skipped; a list of only those fails.
+pac_choice() {
+    local entry url fallback=""
+    local IFS=';'
+    for entry in $1; do
+        entry=$(printf '%s' "$entry" | awk '{ $1 = $1; print }')
+        case $entry in
+            DIRECT) PAC_CHOICE=DIRECT; return 0 ;;
+            "PROXY "* | "HTTP "*) url="http://${entry#* }" ;;
+            "HTTPS "*) url="https://${entry#* }" ;;
+            *) continue ;;
+        esac
+        if proxy_reachable "$url"; then PAC_CHOICE=$url; return 0; fi
+        [ -n "$fallback" ] || fallback=$url
+    done
+    PAC_CHOICE=$fallback
+    [ -n "$fallback" ]
+}
+
+# proxy_from_pac URL: set PROXY_URL and PROXY_NO_PROXY from the PAC file's
 # answer for each setup host. Stops the run when it cannot be turned into one proxy.
 proxy_from_pac() {
-    local host result first proxies="" direct="" n
+    local host result proxies="" direct="" n
     PAC_ERR=""
     eval_pac "$1" || fatal 3 "$PAC_ERR; set ARMIS_PROXY to the proxy to use (or none)"
     while IFS=$'\t' read -r host result; do
         [ -n "$host" ] || continue
-        first=$(printf '%s' "${result%%;*}" | awk '{ $1 = $1; print }')
-        case $first in
+        pac_choice "$result" \
+            || fatal 3 "the PAC file answers '$result' for $host, which armis-cli cannot use; set ARMIS_PROXY to an HTTP proxy (or none)"
+        case $PAC_CHOICE in
             DIRECT) direct="${direct:+$direct,}$host" ;;
-            "PROXY "* | "HTTP "*) proxies="$proxies http://${first#* }" ;;
-            "HTTPS "*) proxies="$proxies https://${first#* }" ;;
-            *) fatal 3 "the PAC file answers '$first' for $host, which armis-cli cannot use; set ARMIS_PROXY to an HTTP proxy (or none)" ;;
+            *) proxies="$proxies $PAC_CHOICE" ;;
         esac
-        vlog "PAC: $host -> $result"
+        vlog "PAC: $host -> $result (using $PAC_CHOICE)"
     done < "$WORK/pac.out"
     # shellcheck disable=SC2086 # one proxy per word
     proxies=$(printf '%s\n' $proxies | sort -u | sed '/^$/d')
@@ -896,6 +941,42 @@ proxy_from_pac() {
     fi
     PROXY_URL=$proxies
     [ -z "$PROXY_URL" ] || PROXY_NO_PROXY=$direct
+}
+
+# wpad_candidates: the PAC URLs proxy auto-discovery tries: the DHCP answer
+# (option 252), then wpad.<domain> for each DNS search domain and its parents.
+# It stops at the organisation's domain: never wpad.<tld>, nor a ccTLD's
+# shared level such as ac.il or co.uk, which anyone can register under.
+wpad_candidates() {
+    local ifc d
+    ifc=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
+    [ -z "$ifc" ] || ipconfig getoption "$ifc" 252 2>/dev/null | awk 'NF { print $1; exit }'
+    scutil --dns 2>/dev/null |
+        awk '$1 == "search" && $2 ~ /^domain/ { print $NF } $1 == "domain" && $2 == ":" { print $3 }' |
+        grep -Ev '(^|\.)(arpa|local)$' | awk '!seen[$0]++' |
+        while read -r d; do
+            while :; do
+                case $d in *.*) ;; *) break ;; esac
+                printf 'http://wpad.%s/wpad.dat\n' "$d"
+                d=${d#*.}
+                case $d in *.*) ;; *) break ;; esac
+                ! matches "$d" '^(ac|co|com|edu|gov|net|org|or|ne|go)\.[a-z]{2}$' || break
+            done
+        done | awk '!seen[$0]++'
+}
+
+# discover_wpad: print the first auto-discovery URL that serves a PAC file.
+discover_wpad() {
+    local url
+    for url in $(wpad_candidates); do
+        vlog "WPAD: trying $url"
+        if curl -fsS --noproxy '*' --connect-timeout 3 --max-time 5 --max-filesize 1048576 \
+            -o "$WORK/wpad.pac" "$url" 2>/dev/null && grep -q FindProxyForURL "$WORK/wpad.pac"; then
+            printf '%s' "$url"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # resolve_proxy: decide the proxy (explicit, environment, PAC or static system
@@ -929,7 +1010,12 @@ resolve_proxy() {
                 PROXY_NO_PROXY=$(scutil_exceptions)
             fi
         elif [ "$(scutil_value ProxyAutoDiscoveryEnable)" = 1 ]; then
-            warn "macOS proxy auto-discovery (WPAD) is on, which this script cannot evaluate; set ARMIS_PROXY if the network needs a proxy"
+            if pac=$(discover_wpad); then
+                proxy_from_pac "$pac"
+                PROXY_SOURCE="WPAD $pac"
+            else
+                warn "macOS proxy auto-discovery (WPAD) is on, but no PAC file was found through DHCP or wpad.<domain>; set ARMIS_PROXY if the network needs a proxy"
+            fi
         fi
     fi
     if [ -z "$PROXY_URL" ]; then
@@ -2280,7 +2366,7 @@ fi
 if [ -n "$ARMIS_MCP_VERSION" ]; then
     ARMIS_MCP_VERSION=${ARMIS_MCP_VERSION#v}
     matches "$ARMIS_MCP_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
-        || die_usage "ARMIS_MCP_VERSION must look like 1.4.2"
+        || die_usage "ARMIS_MCP_VERSION must look like 1.4.3"
 fi
 
 if [ "$DO_UNINSTALL" -eq 0 ]; then
@@ -2292,8 +2378,7 @@ if [ "$DO_UNINSTALL" -eq 0 ]; then
     fi
     if [ "$ARMIS_CLI_VERSION" != latest ]; then
         ARMIS_CLI_VERSION=${ARMIS_CLI_VERSION#v}
-        valid_version "$ARMIS_CLI_VERSION" || die_usage "ARMIS_CLI_VERSION must look like 1.27.0"
-        # This script reads `install --format json`, added in this release.
+        valid_version "$ARMIS_CLI_VERSION" || die_usage "ARMIS_CLI_VERSION must look like 1.30.0"
         if version_lt "$ARMIS_CLI_VERSION" "$MIN_CLI_VERSION"; then
             die_usage "ARMIS_CLI_VERSION $ARMIS_CLI_VERSION is too old; this script needs $MIN_CLI_VERSION or later"
         fi

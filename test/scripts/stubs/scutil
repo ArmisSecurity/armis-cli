@@ -1,9 +1,11 @@
 #!/bin/bash
-# Fake scutil: --proxy prints STUB_SCUTIL_PROXY (a file), or no proxy.
+# Fake scutil: --proxy prints STUB_SCUTIL_PROXY (a file), or no proxy;
+# --dns prints STUB_SCUTIL_DNS (a file), or no search domains.
 case ${1:-} in
     --proxy)
         if [ -n "${STUB_SCUTIL_PROXY:-}" ]; then cat "$STUB_SCUTIL_PROXY"; else
             printf '<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  ProxyAutoConfigEnable : 0\n}\n'
         fi ;;
+    --dns) [ -z "${STUB_SCUTIL_DNS:-}" ] || cat "$STUB_SCUTIL_DNS" ;;
     --get) echo "test-mac" ;;
 esac

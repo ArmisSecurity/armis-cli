@@ -4,6 +4,7 @@
 #   STUB_CURL_FAIL=1          every request fails to connect
 #   STUB_CURL_HOSTS="h=rc:code:connect:ctype ..."  per-host probe answers
 #   STUB_CURL_ISSUER          issuer shown for -w %{certs}
+#   STUB_WPAD="host=file ..." files served for any URL on host (PAC files)
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG="${STUB_LOG:?}"
 url="" out="" fmt="" insecure=0
@@ -26,6 +27,12 @@ case $url in
         cp "${url#file://}" "$out" || exit 37
         exit 0 ;;
 esac
+
+host=${url#*://}; host=${host%%/*}
+for rule in ${STUB_WPAD:-}; do
+    case $rule in "$host="*) cp "${rule#*=}" "$out"; exit 0 ;; esac
+done
+case $url in */wpad.dat) exit 6 ;; esac
 
 if [ -n "$fmt" ]; then
     case $url in

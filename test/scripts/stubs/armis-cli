@@ -18,7 +18,7 @@ target_cfg() {
         junie) echo "$HOME/.junie/mcp/mcp.json|mcpServers" ;;
         vscode-insiders) echo "$HOME/Library/Application Support/Code - Insiders/User/mcp.json|servers" ;;
         windsurf) echo "$HOME/.codeium/windsurf/mcp_config.json|mcpServers" ;;
-        zed) echo "$HOME/Library/Application Support/Zed/settings.json|context_servers" ;;
+        zed) echo "$HOME/.config/zed/settings.json|context_servers" ;;
         cline) echo "$HOME/.cline/data/settings/cline_mcp_settings.json|mcpServers" ;;
         amazonq) echo "$HOME/.aws/amazonq/mcp.json|mcpServers" ;;
         roocode) echo "$HOME/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json|mcpServers" ;;
