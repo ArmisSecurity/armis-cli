@@ -246,10 +246,16 @@ func defaultConfigPath(id EditorID) string {
 		// JSON files under a mcpServers/ directory (which it never creates).
 		return homeDir(".continue", "config.yaml")
 	case EditorZed:
-		if runtime.GOOS == osWindows {
-			return ""
+		// Zed's own data lives in Application Support on macOS, but it reads
+		// settings only from ~/.config/zed there.
+		switch runtime.GOOS {
+		case osWindows:
+			return appSupportPath("Zed", "settings.json")
+		case osLinux:
+			return appSupportPath("zed", "settings.json")
+		default:
+			return homeDir(".config", "zed", "settings.json")
 		}
-		return appSupportPath("Zed", "settings.json")
 	case EditorCline:
 		// Cline moved its settings out of VS Code's globalStorage into a
 		// standalone ~/.cline data directory, so it is no longer VS-Code-scoped.

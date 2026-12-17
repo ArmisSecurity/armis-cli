@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Zed gets the MCP server: `install` wrote it to `~/Library/Application Support/Zed/settings.json` on macOS and `~/.config/Zed/settings.json` on Linux, which Zed does not read. It now writes `~/.config/zed/settings.json` (Linux: `$XDG_CONFIG_HOME/zed`), and on Windows, where Zed was skipped, `%APPDATA%\Zed\settings.json`. (PPSC-2209)
+
 ### Security
 
 ---

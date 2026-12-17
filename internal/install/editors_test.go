@@ -480,3 +480,20 @@ func TestEditorInstallerHasExistingEnv(t *testing.T) {
 		t.Error("HasExistingEnv() should return true when .env exists")
 	}
 }
+
+func TestZedConfigPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("XDG_CONFIG_HOME", "")
+	want := map[string]string{
+		osDarwin:  filepath.Join(home, ".config", "zed", "settings.json"),
+		osLinux:   filepath.Join(home, ".config", "zed", "settings.json"),
+		osWindows: filepath.Join(home, "AppData", "Roaming", "Zed", "settings.json"),
+	}[runtime.GOOS]
+	e, _ := EditorByID(EditorZed)
+	if got := e.ConfigPath(); want != "" && got != want {
+		t.Errorf("Zed ConfigPath() = %q, want %q (the file Zed reads its settings from)", got, want)
+	}
+}
