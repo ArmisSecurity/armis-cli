@@ -26,11 +26,13 @@ setup() {
     export ARMIS_LOGIN_SHELL="$STUBS/loginshell"
     export ARMIS_INSTALL_DIR="$INSTALL_DIR"
     export ARMIS_LOG_DIR="$LOG_DIR"
-    export ARMIS_CLI_VERSION="1.27.0"
+    export ARMIS_CLI_VERSION="1.30.0"
     export ARMIS_SAMPLE_SCAN=0
     export ARMIS_CLIENT_ID="test-id"
     export ARMIS_CLIENT_SECRET="$SECRET"
-    unset ARMIS_TENANT_ID ARMIS_REGION ARMIS_MCP_VERSION ARMIS_CREDENTIALS_FILE ARMIS_API_URL
+    export ARMIS_REGION=us1
+    export ARMIS_MCP_VERSION=1.4.2
+    unset ARMIS_TENANT_ID ARMIS_CREDENTIALS_FILE ARMIS_API_URL ARMIS_AGENT_HOOKS ARMIS_WITH_KNOWLEDGE
     unset ARMIS_JETBRAINS_PROJECTS ARMIS_HOOK_ENABLE ARMIS_HOOK_REPOS HTTPS_PROXY SSL_CERT_FILE
 
     install_fake_cli
@@ -99,7 +101,8 @@ backups() {
     export STUB_CURL_FAIL=1
     setup_run
     [ "$status" -eq 3 ]
-    [[ "$output" == *"cannot reach"* ]]
+    [[ "$output" == *"cannot connect to moose.armis.com"* ]]
+    [[ "$output" == *"cannot continue without Armis API, GitHub releases, GitHub raw files"* ]]
     [[ "$output" == *"ARMIS_STATUS=failed"* ]]
 }
 
@@ -122,7 +125,7 @@ backups() {
     setup_run --only cursor
     [ "$status" -eq 0 ]
     [ -x "$INSTALL_DIR/armis-cli" ]
-    grep -q 'armis-cli/v1.27.0/scripts/install.sh' "$STUB_LOG/curl.urls"
+    grep -q 'armis-cli/v1.30.0/scripts/install.sh' "$STUB_LOG/curl.urls"
 }
 
 @test "a checksum failure in the installer exits 3" {
@@ -204,12 +207,12 @@ fake_cosign() {
 }
 
 @test "an installed CLI whose version only contains the pin is reinstalled" {
-    export STUB_CLI_VERSION=11.27.0
+    export STUB_CLI_VERSION=11.30.0
     make_clients
     setup_run --only cursor
-    grep -q 'armis-cli/v1.27.0/scripts/install.sh' "$STUB_LOG/curl.urls"
+    grep -q 'armis-cli/v1.30.0/scripts/install.sh' "$STUB_LOG/curl.urls"
     [ "$status" -eq 2 ]
-    [[ "$output" == *"does not report version 1.27.0"* ]]
+    [[ "$output" == *"does not report version 1.30.0"* ]]
 }
 
 @test "registers every detected client and exits 0" {
@@ -324,7 +327,7 @@ EOF
 
 @test "missing Python is a warning with exit 1 and no registration" {
     make_clients
-    export ARMIS_EXTRA_PATH="$STUBS"
+    export ARMIS_EXTRA_PATH="$STUBS" ARMIS_INSTALL_PYTHON=0
     setup_run --only cursor
     [ "$status" -eq 1 ]
     [[ "$output" == *"Python 3.11+"* ]]
@@ -333,7 +336,7 @@ EOF
 
 @test "missing Python skips mcp doctor, so a failing doctor does not turn it into exit 2" {
     make_clients
-    export ARMIS_EXTRA_PATH="$STUBS"
+    export ARMIS_EXTRA_PATH="$STUBS" ARMIS_INSTALL_PYTHON=0
     cat > "$T/doctor.json" <<'EOF'
 {"checks":[{"component":"scanner","name":"python venv","status":"fail","detail":"no venv"}]}
 EOF
@@ -365,7 +368,7 @@ EOF
     grep -q "^-n -H -u $(id -un) .* /bin/sh -c umask 077; cp -p .*/.cursor/mcp.json " "$STUB_LOG/sudo.argv"
     # sudo.argv holds one line per argv line; the multi-line scripts end in "exit $rc".
     grep -q 'exit $rc sh .*/\.zshenv # >>> armis-cli' "$STUB_LOG/sudo.argv"
-    grep -q 'install cursor --format json --rotate-credentials' "$STUB_LOG/sudo.argv"
+    grep -q 'install cursor --format json --plugin-version 1.4.2 --rotate-credentials' "$STUB_LOG/sudo.argv"
     grep -q '^ARMIS_CLIENT_ID=test-id$' "$HOME/.armis/plugins/armis-appsec-mcp/.env"
     grep -q "ARMIS_TENANT_ID='acme'" "$HOME/.zshenv"
 }
@@ -555,7 +558,7 @@ EOF
     export ARMIS_CLI_VERSION=1.26.0
     setup_run --only cursor
     [ "$status" -eq 3 ]
-    [[ "$output" == *"needs 1.27.0 or later"* ]]
+    [[ "$output" == *"needs 1.30.0 or later"* ]]
     [ ! -e "$STUB_LOG/curl.urls" ]
 }
 
@@ -784,13 +787,13 @@ EOF
 
 @test "an unpinned install uses the installer from the latest release tag" {
     unset ARMIS_CLI_VERSION
-    export ARMIS_ALLOW_LATEST=1 STUB_LATEST=1.28.0 STUB_CLI_VERSION=1.28.0
+    export ARMIS_ALLOW_LATEST=1 STUB_LATEST=1.31.0 STUB_CLI_VERSION=1.31.0
     rm -f "$INSTALL_DIR/armis-cli"
     setup_run --only cursor --report "$T/rep"
     [ "$status" -eq 0 ]
-    grep -q 'armis-cli/v1.28.0/scripts/install.sh' "$STUB_LOG/curl.urls"
+    grep -q 'armis-cli/v1.31.0/scripts/install.sh' "$STUB_LOG/curl.urls"
     ! grep -q '/main/' "$STUB_LOG/curl.urls"
-    grep -q '"cli_version": "1.28.0"' "$T/rep.json"
+    grep -q '"cli_version": "1.31.0"' "$T/rep.json"
 }
 
 @test "an unpinned install fails when the latest release cannot be resolved" {
@@ -852,7 +855,7 @@ fake_brew_cli() {
     export STUB_CLI_VERSION=1.25.0
     setup_run --dry-run
     [ "$status" -eq 0 ]
-    [[ "$output" == *"would replace armis-cli 1.25.0 at $INSTALL_DIR/armis-cli with 1.27.0"* ]]
+    [[ "$output" == *"would replace armis-cli 1.25.0 at $INSTALL_DIR/armis-cli with 1.30.0"* ]]
     ! printf '%s\n' "$output" | grep -q 'armis-cli .*skip (not installed)'
 }
 
@@ -862,7 +865,7 @@ fake_brew_cli() {
     export STUB_USER_PATH="$T/brew:$INSTALL_DIR"
     setup_run --only cursor
     [ "$status" -eq 1 ]
-    [[ "$output" == *"$T/brew/armis-cli (1.25.0) comes before $INSTALL_DIR/armis-cli (1.27.0)"* ]]
+    [[ "$output" == *"$T/brew/armis-cli (1.25.0) comes before $INSTALL_DIR/armis-cli (1.30.0)"* ]]
     [[ "$output" == *"remove it or move"* ]]
 }
 
@@ -880,7 +883,7 @@ fake_brew_cli() {
 
 @test "the same armis-cli version earlier on PATH is not reported" {
     make_clients
-    fake_brew_cli 1.27.0
+    fake_brew_cli 1.30.0
     export STUB_USER_PATH="$T/brew:$INSTALL_DIR"
     setup_run --only cursor
     [ "$status" -eq 0 ]
@@ -900,4 +903,404 @@ fake_brew_cli() {
     make_clients
     setup_run
     [ "$status" -eq 0 ]
+}
+
+# ---- v2: inputs --------------------------------------------------------------
+
+@test "an install without ARMIS_REGION exits 3" {
+    unset ARMIS_REGION
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"ARMIS_REGION is required: us1, eu1 or au1"* ]]
+}
+
+@test "an unknown ARMIS_REGION exits 3" {
+    export ARMIS_REGION=eu
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"ARMIS_REGION must be us1, eu1 or au1, not 'eu'"* ]]
+}
+
+@test "uninstall needs no region or MCP pin" {
+    unset ARMIS_REGION ARMIS_MCP_VERSION
+    make_clients
+    setup_run --uninstall --only cursor
+    [ "$status" -eq 0 ]
+}
+
+@test "--non-interactive without an MCP pin exits 3" {
+    unset ARMIS_MCP_VERSION
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"ARMIS_MCP_VERSION is required"* ]]
+}
+
+@test "ARMIS_ALLOW_LATEST permits an unpinned MCP server" {
+    unset ARMIS_MCP_VERSION
+    export ARMIS_ALLOW_LATEST=1
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    ! grep -q -- '--plugin-version' "$STUB_LOG/armis-cli.argv"
+}
+
+@test "eu1 skips Knowledge and says why" {
+    export ARMIS_REGION=eu1 ARMIS_WITH_KNOWLEDGE=1
+    make_clients
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    ! grep -q -- '--with-knowledge' "$STUB_LOG/armis-cli.argv"
+    [[ "$output" == *"not available in region eu1"* ]]
+    grep -q '"region": "eu1"' "$T/rep.json"
+    grep -q '"component": "knowledge"' "$T/rep.json"
+}
+
+@test "us1 installs Knowledge when asked" {
+    export ARMIS_WITH_KNOWLEDGE=1
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    grep -q -- 'install cursor .*--with-knowledge' "$STUB_LOG/armis-cli.argv"
+}
+
+@test "every armis-cli command runs without the update check" {
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    ! grep -v 'no_update_check=1$' "$STUB_LOG/env.settings"
+}
+
+@test "ARMIS_AGENT_HOOKS reaches armis-cli install" {
+    export ARMIS_AGENT_HOOKS=off ARMIS_HOOK_ENABLE=1
+    make_clients
+    setup_run --only cursor --report "$T/rep"
+    grep -q '^install agent_hooks=off ' "$STUB_LOG/env.settings"
+    grep -q '"agent_hooks": "off"' "$T/rep.json"
+    [[ "$output" != *"nothing blocks a commit"* ]]
+}
+
+@test "agent hooks off without the commit gate is a warning" {
+    export ARMIS_AGENT_HOOKS=off
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing blocks a commit, push or pull request that was not scanned"* ]]
+}
+
+@test "an invalid ARMIS_AGENT_HOOKS exits 3" {
+    export ARMIS_AGENT_HOOKS=disabled
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"ARMIS_AGENT_HOOKS must be on or off"* ]]
+}
+
+# ---- v2: editors -------------------------------------------------------------
+
+@test "the editors armis-cli supports beyond the original seven are configured" {
+    mkdir -p "$HOME/Library/Application Support/Code - Insiders/User" "$HOME/.codeium/windsurf" "$HOME/.continue"
+    echo '{"mcpServers":{"mine":{"command":"x"}}}' > "$HOME/.codeium/windsurf/mcp_config.json"
+    setup_run --report "$T/rep"
+    [ "$status" -eq 0 ]
+    grep -q '^install vscode-insiders windsurf continue --format json' "$STUB_LOG/armis-cli.argv"
+    grep -q '"mine"' "$HOME/.codeium/windsurf/mcp_config.json"
+    grep -q '"armis-appsec"' "$HOME/.codeium/windsurf/mcp_config.json"
+    grep -q '"armis-appsec"' "$HOME/Library/Application Support/Code - Insiders/User/mcp.json"
+    [[ "$output" == *"zed"*"skip (not installed)"* ]]
+}
+
+@test "a new editor whose config was emptied is restored" {
+    mkdir -p "$HOME/.codeium/windsurf"
+    echo '{"mcpServers":{"mine":{"command":"x"}}}' > "$HOME/.codeium/windsurf/mcp_config.json"
+    export STUB_WIPE_SERVERS=windsurf
+    setup_run --only windsurf
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"existing server 'mine' disappeared"* ]]
+    grep -q '"mine"' "$HOME/.codeium/windsurf/mcp_config.json"
+}
+
+# ---- v2: proxy and network ---------------------------------------------------
+
+NETENV() { printf '%s' "$HOME/.armis/network.env"; }
+
+scutil_dict() { # scutil_dict KEY=VALUE...: a fake `scutil --proxy` answer
+    local kv
+    {
+        echo '<dictionary> {'
+        for kv in "$@"; do printf '  %s : %s\n' "${kv%%=*}" "${kv#*=}"; done
+        echo '}'
+    } > "$T/scutil.proxy"
+    export STUB_SCUTIL_PROXY="$T/scutil.proxy"
+}
+
+pac_file() { # pac_file BODY: a PAC file at a file:// URL, set as the system PAC
+    printf 'function FindProxyForURL(url, host) {\n%s\n}\n' "$1" > "$T/proxy.pac"
+    scutil_dict ProxyAutoConfigEnable=1 "ProxyAutoConfigURLString=file://$T/proxy.pac"
+}
+
+@test "without a proxy no network.env is written" {
+    make_clients
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    [ ! -e "$(NETENV)" ]
+    grep -q '"proxy": "none"' "$T/rep.json"
+}
+
+@test "ARMIS_PROXY is used for the run and saved in network.env" {
+    export ARMIS_PROXY=http://proxy.corp:8080 ARMIS_NO_PROXY=.corp.internal
+    make_clients
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://proxy.corp:8080' "$(NETENV)"
+    grep -qx 'HTTP_PROXY=http://proxy.corp:8080' "$(NETENV)"
+    grep -qx 'NO_PROXY=.corp.internal,localhost,127.0.0.1' "$(NETENV)"
+    [ "$(stat -f %Lp "$(NETENV)")" = 600 ]
+    grep -q 'moose.armis.com proxy=http://proxy.corp:8080' "$STUB_LOG/curl.proxy"
+    grep -q '"proxy_source": "ARMIS_PROXY"' "$T/rep.json"
+}
+
+@test "a proxy password is saved but never logged or reported" {
+    export ARMIS_PROXY=http://alice:Pr0xyPass@proxy.corp:8080
+    make_clients
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    grep -q 'Pr0xyPass' "$(NETENV)"
+    [[ "$output" != *"Pr0xyPass"* ]]
+    ! grep -rq 'Pr0xyPass' "$LOG_DIR" "$T/rep.json"
+    grep -q '"proxy": "http://\*\*\*@proxy.corp:8080"' "$T/rep.json"
+}
+
+@test "HTTPS_PROXY from the environment is saved" {
+    export HTTPS_PROXY=http://envproxy:3128
+    make_clients
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://envproxy:3128' "$(NETENV)"
+    grep -q '"proxy_source": "HTTPS_PROXY"' "$T/rep.json"
+}
+
+@test "the static macOS proxy and its bypass list are saved" {
+    scutil_dict HTTPSEnable=1 HTTPSProxy=static.corp HTTPSPort=3128
+    printf '  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n    2 : intranet.corp\n  }\n}\n' > "$T/ex"
+    sed -i '' '$d' "$T/scutil.proxy"
+    cat "$T/ex" >> "$T/scutil.proxy"
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://static.corp:3128' "$(NETENV)"
+    grep -qx 'NO_PROXY=.local,intranet.corp,localhost,127.0.0.1' "$(NETENV)"
+}
+
+@test "a PAC file is evaluated for the setup hosts" {
+    pac_file 'if (dnsDomainIs(host, "pypi.org") || dnsDomainIs(host, "pythonhosted.org")) return "DIRECT";
+if (isInNet(dnsResolve(host), "203.0.113.0", "255.255.255.0")) return "PROXY pac.corp:8080; DIRECT";
+return "DIRECT";'
+    make_clients
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://pac.corp:8080' "$(NETENV)"
+    grep -q '^NO_PROXY=.*pypi.org' "$(NETENV)"
+    grep -q '^NO_PROXY=.*files.pythonhosted.org' "$(NETENV)"
+    grep -q "\"proxy_source\": \"PAC file file://$T/proxy.pac\"" "$T/rep.json"
+}
+
+@test "a PAC file that answers DIRECT for every host means no proxy" {
+    pac_file 'return "DIRECT";'
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    [ ! -e "$(NETENV)" ]
+}
+
+@test "a PAC file that splits the hosts over two proxies exits 3" {
+    pac_file 'return shExpMatch(host, "*.armis.com") ? "PROXY a.corp:8080" : "PROXY b.corp:8080";'
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"through different proxies (http://a.corp:8080,http://b.corp:8080)"* ]]
+}
+
+@test "a PAC file with a SOCKS proxy exits 3" {
+    pac_file 'return "SOCKS socks.corp:1080";'
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"answers 'SOCKS socks.corp:1080'"*"ARMIS_PROXY"* ]]
+}
+
+@test "a PAC file cannot use the JavaScript shell's file functions" {
+    pac_file "writeFile(\"$T/pwned\", \"x\"); return \"DIRECT\";"
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"could not be evaluated"* ]]
+    [ ! -e "$T/pwned" ]
+}
+
+@test "a PAC file that cannot be downloaded exits 3" {
+    scutil_dict ProxyAutoConfigEnable=1 "ProxyAutoConfigURLString=file://$T/missing.pac"
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"could not download file://$T/missing.pac"*"set ARMIS_PROXY"* ]]
+}
+
+@test "as root the PAC file is evaluated as nobody" {
+    pac_file 'return "PROXY pac.corp:8080";'
+    make_clients
+    export STUB_ROOT=1
+    setup_run --only cursor
+    grep -q -- '-n -u nobody .*jsc' "$STUB_LOG/sudo.argv"
+    grep -qx 'HTTPS_PROXY=http://pac.corp:8080' "$(NETENV)"
+}
+
+@test "ARMIS_PROXY=none removes a network.env this script wrote, not someone else's" {
+    export ARMIS_PROXY=http://proxy.corp:8080
+    make_clients
+    setup_run --only cursor
+    [ -f "$(NETENV)" ]
+    export ARMIS_PROXY=none
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    [ ! -e "$(NETENV)" ]
+    echo 'HTTPS_PROXY=http://mine:1' > "$(NETENV)"
+    setup_run --only cursor
+    grep -qx 'HTTPS_PROXY=http://mine:1' "$(NETENV)"
+}
+
+@test "a full uninstall removes network.env" {
+    export ARMIS_PROXY=http://proxy.corp:8080
+    make_clients
+    setup_run
+    [ -f "$(NETENV)" ]
+    setup_run --uninstall
+    [ "$status" -eq 0 ]
+    [ ! -e "$(NETENV)" ]
+}
+
+@test "a dry run does not write network.env" {
+    export ARMIS_PROXY=http://proxy.corp:8080
+    make_clients
+    setup_run --dry-run
+    [ "$status" -eq 0 ]
+    [ ! -e "$(NETENV)" ]
+    [[ "$output" == *"would write $HOME/.armis/network.env (HTTPS_PROXY=http://proxy.corp:8080)"* ]]
+}
+
+@test "an invalid ARMIS_PROXY exits 3" {
+    export ARMIS_PROXY='http://proxy corp:8080'
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"is not an http(s)://host:port URL"* ]]
+}
+
+@test "an untrusted TLS certificate names its issuer" {
+    export STUB_CURL_HOSTS="pypi.org=60:000:000:" STUB_CURL_ISSUER="Weizmann Inspection CA"
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'issued by "Weizmann Inspection CA", which this Mac does not trust'*"macOS Keychain"* ]]
+}
+
+@test "an untrusted certificate on the Armis API stops the run" {
+    export STUB_CURL_HOSTS="moose.armis.com=60:000:000:"
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"cannot continue without Armis API"* ]]
+}
+
+@test "a proxy that wants a sign-in points to Px or cntlm" {
+    export ARMIS_PROXY=http://proxy.corp:8080 STUB_CURL_HOSTS="codeload.github.com=56:000:407:"
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"asks for a sign-in (HTTP 407)"*"Px, cntlm"* ]]
+}
+
+@test "a block page is reported as a blocked host" {
+    export STUB_CURL_HOSTS="s3.amazonaws.com=0:403:000:text/html"
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"HTTP 403 with a web page"*"blocks s3.amazonaws.com"* ]]
+}
+
+@test "the GitHub download hosts are optional when armis-cli is already at the pin" {
+    export STUB_CURL_HOSTS="raw.githubusercontent.com=28:000:000: github.com=7:000:000:"
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"cannot continue"* ]]
+    grep -q 'install cursor' "$STUB_LOG/armis-cli.argv"
+}
+
+@test "the GitHub download hosts are required when armis-cli must be downloaded" {
+    export STUB_CURL_HOSTS="raw.githubusercontent.com=28:000:000:"
+    rm -f "$INSTALL_DIR/armis-cli"
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"cannot continue without GitHub raw files (ARMIS_INSTALLER_URL can point to an internal copy"* ]]
+}
+
+# ---- v2: Python ----------------------------------------------------------------
+
+python_tarball() { # python_tarball: a fake python-build-standalone tarball, served by URL
+    mkdir -p "$T/pbs/python/bin"
+    cp "$PYSTUB/python3.12" "$T/pbs/python/bin/python3.12"
+    tar -czf "$T/python.tar.gz" -C "$T/pbs" python
+    export STUB_CURL_FILE="$T/python.tar.gz"
+    export ARMIS_PYTHON_URL="https://mirror.corp/python.tar.gz"
+    ARMIS_PYTHON_SHA256=$(shasum -a 256 "$T/python.tar.gz" | awk '{ print $1 }')
+    export ARMIS_PYTHON_SHA256
+}
+
+@test "a user without Python gets a private Python in ~/.armis/python" {
+    make_clients
+    export ARMIS_EXTRA_PATH="$STUBS"
+    python_tarball
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    [ -x "$HOME/.armis/python/bin/python3.12" ]
+    grep -q 'install cursor' "$STUB_LOG/armis-cli.argv"
+    grep -qF 'export PATH="$PATH:$HOME/.armis/python/bin"' "$HOME/.zshenv"
+    grep -q 'mirror.corp/python.tar.gz' "$STUB_LOG/curl.urls"
+}
+
+@test "a Python download with the wrong checksum is not installed" {
+    make_clients
+    export ARMIS_EXTRA_PATH="$STUBS"
+    python_tarball
+    export ARMIS_PYTHON_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"has SHA-256"*"not the expected 0000"* ]]
+    [ ! -e "$HOME/.armis/python" ]
+    ! grep -q 'install cursor' "$STUB_LOG/armis-cli.argv"
+}
+
+@test "the pinned Python checksum is used without a mirror" {
+    make_clients
+    export ARMIS_EXTRA_PATH="$STUBS"
+    python_tarball
+    unset ARMIS_PYTHON_URL ARMIS_PYTHON_SHA256
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    grep -q 'python-build-standalone/releases/download/20261210/cpython-3.12.16+20261210-' "$STUB_LOG/curl.urls"
+    [[ "$output" == *"not the expected"* ]]
+}
+
+@test "a full uninstall removes the private Python, not one the user made" {
+    make_clients
+    export ARMIS_EXTRA_PATH="$STUBS"
+    python_tarball
+    setup_run
+    [ -d "$HOME/.armis/python" ]
+    setup_run --uninstall
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/.armis/python" ]
+    mkdir -p "$HOME/.armis/python/bin"
+    setup_run --uninstall
+    [ -d "$HOME/.armis/python/bin" ]
+}
+
+@test "ARMIS_PYTHON_URL without its checksum exits 3" {
+    export ARMIS_PYTHON_URL=https://mirror.corp/python.tar.gz
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"set ARMIS_PYTHON_URL and ARMIS_PYTHON_SHA256 together"* ]]
 }

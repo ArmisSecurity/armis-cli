@@ -1,0 +1,9 @@
+#!/bin/bash
+# Fake scutil: --proxy prints STUB_SCUTIL_PROXY (a file), or no proxy.
+case ${1:-} in
+    --proxy)
+        if [ -n "${STUB_SCUTIL_PROXY:-}" ]; then cat "$STUB_SCUTIL_PROXY"; else
+            printf '<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  ProxyAutoConfigEnable : 0\n}\n'
+        fi ;;
+    --get) echo "test-mac" ;;
+esac
