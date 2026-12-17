@@ -5,6 +5,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -444,6 +446,24 @@ func buildVenv(python, dir, reqsFile string) error {
 	pipCmd.Stderr = io.MultiWriter(os.Stderr, pipOut)
 	if err := pipCmd.Run(); err != nil {
 		return fmt.Errorf("step 3/3 (installing dependencies): %w%s", err, pipFailureHint(pipOut.String()))
+	}
+	return markDepsInstalled(dir, reqsFile)
+}
+
+// depsSentinel marks a venv whose requirements are installed. The plugin's
+// run.sh deletes and rebuilds a venv without it on first start, using the
+// Python and proxy of the editor's environment rather than this install's.
+const depsSentinel = ".deps-installed"
+
+// markDepsInstalled writes the hex SHA-256 of reqsFile to the venv's sentinel.
+func markDepsInstalled(venvDir, reqsFile string) error {
+	reqs, err := os.ReadFile(reqsFile) //nolint:gosec // G304: requirements.txt inside the plugin dir we just installed
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", reqsFile, err)
+	}
+	sum := sha256.Sum256(reqs)
+	if err := os.WriteFile(filepath.Join(venvDir, depsSentinel), []byte(hex.EncodeToString(sum[:])+"\n"), 0o600); err != nil { //nolint:gosec // G703: venvDir is the venv this install just built
+		return fmt.Errorf("marking the venv as built: %w", err)
 	}
 	return nil
 }

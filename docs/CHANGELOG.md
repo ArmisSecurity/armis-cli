@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Claude Code no longer rebuilds the MCP server's Python environment the first time it starts it. `install` now marks the environment it built as complete, so the plugin keeps it instead of downloading the dependencies again, which failed behind a proxy set only in `~/.armis/network.env`. (PPSC-2209)
+
 ### Security
 
 ---
