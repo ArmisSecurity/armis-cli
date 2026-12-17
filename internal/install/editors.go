@@ -44,23 +44,27 @@ const (
 type EditorID string
 
 const (
-	EditorVSCode        EditorID = "vscode"
-	EditorCursor        EditorID = "cursor"
-	EditorWindsurf      EditorID = "windsurf"
-	EditorZed           EditorID = "zed"
-	EditorCline         EditorID = "cline"
-	EditorAmazonQ       EditorID = "amazonq"
-	EditorContinue      EditorID = "continue"
-	EditorAntigravity   EditorID = "antigravity"
-	EditorRooCode       EditorID = "roocode"
-	EditorJunie         EditorID = "junie"
-	EditorClaudeDesktop EditorID = "claude-desktop"
-	EditorCopilotCLI    EditorID = "copilot"
+	EditorVSCode         EditorID = "vscode"
+	EditorVSCodeInsiders EditorID = "vscode-insiders"
+	EditorCursor         EditorID = "cursor"
+	EditorWindsurf       EditorID = "windsurf"
+	EditorZed            EditorID = "zed"
+	EditorCline          EditorID = "cline"
+	EditorAmazonQ        EditorID = "amazonq"
+	EditorContinue       EditorID = "continue"
+	EditorAntigravity    EditorID = "antigravity"
+	EditorRooCode        EditorID = "roocode"
+	EditorJunie          EditorID = "junie"
+	EditorClaudeDesktop  EditorID = "claude-desktop"
+	EditorCopilotCLI     EditorID = "copilot"
 )
 
-// editorNameVSCode is VS Code's display name, shared by the editor list and
-// the doctor's VS Code checks.
-const editorNameVSCode = "VS Code"
+// Display names of the VS Code builds, shared by the editor list and the
+// doctor's VS Code checks.
+const (
+	editorNameVSCode         = "VS Code"
+	editorNameVSCodeInsiders = "VS Code Insiders"
+)
 
 // Editor represents a code editor with MCP server support.
 type Editor struct {
@@ -71,6 +75,7 @@ type Editor struct {
 // AllEditors lists every editor that can be auto-configured.
 var AllEditors = []Editor{
 	{EditorVSCode, editorNameVSCode},
+	{EditorVSCodeInsiders, editorNameVSCodeInsiders},
 	{EditorCursor, "Cursor"},
 	{EditorWindsurf, "Windsurf"},
 	{EditorZed, "Zed"},
@@ -230,6 +235,8 @@ func defaultConfigPath(id EditorID) string {
 	switch id {
 	case EditorVSCode:
 		return appSupportPath("Code", "User", "mcp.json")
+	case EditorVSCodeInsiders:
+		return appSupportPath("Code - Insiders", "User", "mcp.json")
 	case EditorCursor:
 		return homeDir(".cursor", "mcp.json")
 	case EditorWindsurf:
@@ -347,7 +354,7 @@ func registerEditor(id EditorID, pluginDir, configFile string) error {
 // editor expects, preserving any other servers already present.
 func registerEditorEntry(id EditorID, configFile string, entry mcpEntry) error {
 	switch id {
-	case EditorVSCode:
+	case EditorVSCode, EditorVSCodeInsiders:
 		return registerVSCodeFormat(configFile, entry)
 	case EditorZed:
 		return registerZedFormat(configFile, entry)
