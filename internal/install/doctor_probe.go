@@ -617,7 +617,7 @@ const envHTTPSProxy = "HTTPS_PROXY"
 // hasProxyEnv reports whether a proxy is already configured for the server,
 // either in its env file or the inherited environment.
 func hasProxyEnv(env map[string]string) bool {
-	for _, k := range []string{envHTTPSProxy, "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+	for _, k := range proxyEnvKeys {
 		if env[k] != "" || os.Getenv(k) != "" {
 			return true
 		}

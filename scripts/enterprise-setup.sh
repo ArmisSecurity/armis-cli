@@ -50,8 +50,10 @@ ARMIS_ALLOW_LATEST="${ARMIS_ALLOW_LATEST:-0}"
 # MCP server release to pin, e.g. 1.4.2. Empty follows the latest release.
 ARMIS_MCP_VERSION="${ARMIS_MCP_VERSION:-}"
 
-# Tenant and region. The tenant is required for sso. The region is only needed
-# outside the default one (for example eu1).
+# Tenant and region. The tenant is required for sso. The region is one of us1,
+# eu1 or au1 (case and surrounding spaces are ignored) and is only needed
+# outside the default one (for example eu1). armis-cli install writes it into
+# the MCP server's .env, so the server calls the tenant's regional API.
 ARMIS_TENANT_ID="${ARMIS_TENANT_ID:-}"
 ARMIS_REGION="${ARMIS_REGION:-}"
 
@@ -103,8 +105,10 @@ ARMIS_REPORT_PATH="${ARMIS_REPORT_PATH:-}"
 ARMIS_KEEP_CREDENTIALS="${ARMIS_KEEP_CREDENTIALS:-0}"
 ARMIS_REMOVE_CLI="${ARMIS_REMOVE_CLI:-0}"
 
-# Proxy and TLS inspection: HTTPS_PROXY, HTTP_PROXY, NO_PROXY (either case),
-# SSL_CERT_FILE and ARMIS_API_URL are passed on to curl and to every armis-cli command.
+# Proxy and TLS inspection: HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY (either
+# case), SSL_CERT_FILE, SSL_CERT_DIR, REQUESTS_CA_BUNDLE and ARMIS_API_URL are
+# passed on to every armis-cli command, which writes them into the MCP server's
+# .env. curl uses the proxy variables and SSL_CERT_FILE.
 # ---- CONFIG END ------------------------------------------------------------
 
 SCRIPT_VERSION="1.0.0"
@@ -119,7 +123,7 @@ ALL_CLIENTS="cursor vscode copilot codex claude antigravity junie"
 VALID_NAMES="$ALL_CLIENTS jetbrains hook"
 # Variables passed through sudo to the user's armis-cli commands. Credentials
 # travel only this way, never as arguments.
-PRESERVE_ENV="ARMIS_CLIENT_ID,ARMIS_CLIENT_SECRET,ARMIS_TENANT_ID,ARMIS_REGION,ARMIS_API_URL,ARMIS_DEFAULT_AUTH_METHOD,ARMIS_MCP_VERSION,HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,NO_PROXY,no_proxy,SSL_CERT_FILE"
+PRESERVE_ENV="ARMIS_CLIENT_ID,ARMIS_CLIENT_SECRET,ARMIS_TENANT_ID,ARMIS_REGION,ARMIS_API_URL,ARMIS_DEFAULT_AUTH_METHOD,ARMIS_MCP_VERSION,HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,ALL_PROXY,all_proxy,NO_PROXY,no_proxy,SSL_CERT_FILE,SSL_CERT_DIR,REQUESTS_CA_BUNDLE"
 
 DRY_RUN=0
 DO_UNINSTALL=0
@@ -647,6 +651,8 @@ probe() { # probe URL: prints the HTTP status, 000 if unreachable
     printf '%s' "${code:-000}"
 }
 
+# api_base: the API host armis-cli and the MCP server use, as armis-cli resolves
+# it. au1 has no host of its own and uses the primary one.
 api_base() {
     if [ -n "${ARMIS_API_URL:-}" ]; then
         printf '%s' "$ARMIS_API_URL"
@@ -655,6 +661,14 @@ api_base() {
     else
         printf '%s' "https://moose.armis.com"
     fi
+}
+
+# normalize_region VALUE: VALUE without surrounding whitespace, in lowercase.
+normalize_region() {
+    local v=$1
+    v=${v#"${v%%[![:space:]]*}"}
+    v=${v%"${v##*[![:space:]]}"}
+    printf '%s' "$v" | tr '[:upper:]' '[:lower:]'
 }
 
 stage_preflight() {
@@ -1150,6 +1164,7 @@ stage_mcp() { # stage_mcp USER HOME
     local flags="--format json"
     [ "$ARMIS_WITH_KNOWLEDGE" = 1 ] && flags="$flags --with-knowledge"
     [ -z "$ARMIS_MCP_VERSION" ] || flags="$flags --plugin-version $ARMIS_MCP_VERSION"
+    [ -z "$ARMIS_REGION" ] || flags="$flags --region $ARMIS_REGION"
     # armis-cli keeps an existing .env as is; this brings every one it manages
     # to the configured credentials.
     [ -z "$CRED_ID" ] || flags="$flags --rotate-credentials"
@@ -1786,6 +1801,12 @@ done
 
 [ -t 0 ] || NONINTERACTIVE=1
 
+normalized_region=$(normalize_region "$ARMIS_REGION")
+case $normalized_region in
+    "" | us1 | eu1 | au1) ARMIS_REGION=$normalized_region ;;
+    *) die_usage "ARMIS_REGION must be one of us1, eu1, au1: '$ARMIS_REGION'" ;;
+esac
+
 [ -z "$ARMIS_TENANT_ID" ] || export ARMIS_TENANT_ID
 [ -z "$ARMIS_REGION" ] || export ARMIS_REGION
 
@@ -1804,7 +1825,6 @@ for v in ARMIS_ALLOW_LATEST ARMIS_HOOK_ENABLE ARMIS_HOOK_FAIL_OPEN ARMIS_WITH_KN
     case ${!v} in 0 | 1) ;; *) die_usage "$v must be 0 or 1" ;; esac
 done
 [ -z "$ARMIS_TENANT_ID" ] || require_ident ARMIS_TENANT_ID "$ARMIS_TENANT_ID"
-[ -z "$ARMIS_REGION" ] || require_ident ARMIS_REGION "$ARMIS_REGION"
 # Also keeps a value starting with "-" from reaching curl as an option.
 if [ -n "${ARMIS_API_URL:-}" ]; then
     matches "$ARMIS_API_URL" '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$' \

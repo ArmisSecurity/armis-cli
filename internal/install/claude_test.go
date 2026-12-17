@@ -33,12 +33,12 @@ func TestPluginCacheDir(t *testing.T) {
 	}
 }
 
-func TestHasExistingEnv(t *testing.T) {
+func TestHasCredentials(t *testing.T) {
 	dir := t.TempDir()
 	ci := &ClaudeInstaller{claudeDir: dir, plugin: newPluginInstaller()}
 
-	if ci.HasExistingEnv() {
-		t.Error("HasExistingEnv() should return false when .env doesn't exist")
+	if ci.HasCredentials() {
+		t.Error("HasCredentials() should return false when .env doesn't exist")
 	}
 
 	pluginDir := ci.pluginCacheDir()
@@ -48,8 +48,14 @@ func TestHasExistingEnv(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pluginDir, ".env"), []byte("PLACEHOLDER=test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !ci.HasExistingEnv() {
-		t.Error("HasExistingEnv() should return true when .env exists")
+	if ci.HasCredentials() {
+		t.Error("HasCredentials() should return false for a .env without credentials")
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, ".env"), []byte("ARMIS_CLIENT_ID=id\nARMIS_CLIENT_SECRET=s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !ci.HasCredentials() {
+		t.Error("HasCredentials() should return true when both credentials are set")
 	}
 }
 

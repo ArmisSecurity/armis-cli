@@ -1,6 +1,7 @@
 package install
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -36,9 +37,12 @@ func TestValidateCredentialsWithURL(t *testing.T) {
 		}))
 		defer server.Close()
 
-		err := validateCredentialsWithURL("test-id", "test-secret", server.URL)
+		region, err := validateCredentialsWithURL("test-id", "test-secret", server.URL)
 		if err != nil {
 			t.Fatalf("expected success, got error: %v", err)
+		}
+		if region != "us" {
+			t.Errorf("region = %q, want the one in the response body", region)
 		}
 	})
 
@@ -49,7 +53,7 @@ func TestValidateCredentialsWithURL(t *testing.T) {
 		}))
 		defer server.Close()
 
-		err := validateCredentialsWithURL("bad-id", "bad-secret", server.URL)
+		_, err := validateCredentialsWithURL("bad-id", "bad-secret", server.URL)
 		if err == nil {
 			t.Fatal("expected error for invalid credentials")
 		}
@@ -68,14 +72,14 @@ func TestValidateCredentialsWithURL(t *testing.T) {
 		}))
 		defer server.Close()
 
-		err := validateCredentialsWithURL("id", "secret", server.URL)
+		_, err := validateCredentialsWithURL("id", "secret", server.URL)
 		if err == nil {
 			t.Fatal("expected error for server error")
 		}
 	})
 
 	t.Run("failure on invalid URL", func(t *testing.T) {
-		err := validateCredentialsWithURL("id", "secret", "not-a-url")
+		_, err := validateCredentialsWithURL("id", "secret", "not-a-url")
 		if err == nil {
 			t.Fatal("expected error for invalid URL")
 		}
@@ -87,9 +91,46 @@ func TestValidateCredentialsWithURL(t *testing.T) {
 		addr := server.URL
 		server.Close()
 
-		err := validateCredentialsWithURL("id", "secret", addr)
+		_, err := validateCredentialsWithURL("id", "secret", addr)
 		if err == nil {
 			t.Fatal("expected error for unreachable server")
 		}
 	})
+}
+
+func TestValidateCredentialsReturnsTheTokenRegion(t *testing.T) {
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"customer_id":"t","exp":4102444800,"region":"eu1"}`))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"eyJhbGciOiJIUzI1NiJ9.` + claims + `.sig"}`))
+	}))
+	defer server.Close()
+
+	region, err := validateCredentialsWithURL("id", "secret", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if region != "eu1" {
+		t.Errorf("region = %q, want the token's region claim", region)
+	}
+}
+
+func TestResolveBaseURLFollowsTheInstallRegion(t *testing.T) {
+	clearConnectionEnv(t)
+	if got := resolveBaseURL(); got != "https://moose.armis.com" {
+		t.Errorf("default = %q", got)
+	}
+	t.Setenv("ARMIS_REGION", " EU1 ")
+	if got := resolveBaseURL(); got != "https://eu.moose.armis.com" {
+		t.Errorf("ARMIS_REGION = %q", got)
+	}
+	t.Setenv("ARMIS_REGION", "")
+	SetRegion("eu1")
+	if got := resolveBaseURL(); got != "https://eu.moose.armis.com" {
+		t.Errorf("SetRegion = %q", got)
+	}
+	t.Setenv("ARMIS_API_URL", "http://localhost:8001")
+	if got := resolveBaseURL(); got != "http://localhost:8001" {
+		t.Errorf("ARMIS_API_URL = %q", got)
+	}
 }
