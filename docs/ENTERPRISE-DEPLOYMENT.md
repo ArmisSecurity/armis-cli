@@ -81,7 +81,7 @@ Every value can come from the environment, so an MDM can set them as script para
 |---|---|---|
 | `ARMIS_CLI_VERSION` | none | armis-cli release to install, `1.27.0` or later. The installer is fetched from the same tag. |
 | `ARMIS_ALLOW_LATEST` | `0` | `1` allows an unpinned install with `--non-interactive`. The script resolves the latest release tag and downloads the installer from that tag, never from `main`. |
-| `ARMIS_MCP_VERSION` | latest | MCP server release to pin. A pin is saved and kept by `armis-cli mcp update` and `armis-cli mcp doctor --fix`. |
+| `ARMIS_MCP_VERSION` | latest | MCP server release to pin. A pin is saved and kept by `armis-cli mcp update` and `armis-cli mcp doctor --fix`. A pinned release downloads from `codeload.github.com` without calling the GitHub API, which allows only 60 unauthenticated requests an hour per IP address: pin it when many machines install from one office network. |
 | `ARMIS_TENANT_ID` | none | Tenant. Required for `sso`. |
 | `ARMIS_REGION` | default region | For example `eu1`. |
 | `ARMIS_AUTH_MODE` | `client-credentials` | `client-credentials` or `sso`. |

@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ArmisSecurity/armis-cli/internal/testutil"
 )
@@ -237,19 +239,24 @@ func TestCreatePluginVenvRequiresPython(t *testing.T) {
 }
 
 func TestValidateGitHubURL(t *testing.T) {
+	download := []string{githubAPIHost, githubCodeloadHost}
 	tests := []struct {
 		name    string
 		url     string
+		hosts   []string
 		wantErr bool
 	}{
-		{"valid", "https://api.github.com/repos/test/releases/latest", false},
-		{"http scheme", "http://api.github.com/repos/test", true},
-		{"wrong host", "https://evil.com/repos/test", true},
-		{"malformed", "://bad", true},
+		{"valid", "https://api.github.com/repos/test/releases/latest", nil, false},
+		{"http scheme", "http://api.github.com/repos/test", nil, true},
+		{"wrong host", "https://evil.com/repos/test", nil, true},
+		{"malformed", "://bad", nil, true},
+		{"codeload is not an API host", "https://codeload.github.com/o/r/tar.gz/refs/tags/v1", nil, true},
+		{"codeload download", "https://codeload.github.com/o/r/tar.gz/refs/tags/v1", download, false},
+		{"lookalike download host", "https://codeload.github.com.evil.com/o/r", download, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateGitHubURL(tt.url)
+			err := validateGitHubURL(tt.url, tt.hosts...)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("validateGitHubURL(%q) error = %v, wantErr %v", tt.url, err, tt.wantErr)
 			}
@@ -660,4 +667,39 @@ func createTraversalTarball(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return buf
+}
+
+func TestGitHubRateLimitError(t *testing.T) {
+	reset := time.Date(2026, 12, 17, 14, 5, 0, 0, time.Local)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	pi := &PluginInstaller{httpClient: server.Client(), releasesURL: server.URL, skipURLValidation: true}
+	_, err := pi.fetchLatestRelease()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, want := range []string{"rate limit", "resets at 14:05", EnvMCPVersion} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+func TestGitHubForbiddenWithoutRateLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "42")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	pi := &PluginInstaller{httpClient: server.Client(), releasesURL: server.URL, skipURLValidation: true}
+	_, err := pi.fetchLatestRelease()
+	if err == nil || strings.Contains(err.Error(), "rate limit") || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Errorf("err = %v, want a plain HTTP 403", err)
+	}
 }

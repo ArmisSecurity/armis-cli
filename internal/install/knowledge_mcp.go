@@ -188,7 +188,7 @@ func (ki *KnowledgeMCPInstaller) LatestSHA() (string, error) {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+		return "", newGitHubStatusError(resp)
 	}
 
 	var commit struct {
