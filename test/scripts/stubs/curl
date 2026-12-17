@@ -1,26 +1,62 @@
 #!/bin/bash
-# Fake curl: answers reachability probes and serves a fake installer.
+# Fake curl: answers reachability probes, serves a fake installer, and copies
+# file:// URLs (PAC files).
+#   STUB_CURL_FAIL=1          every request fails to connect
+#   STUB_CURL_HOSTS="h=rc:code:connect:ctype ..."  per-host probe answers
+#   STUB_CURL_ISSUER          issuer shown for -w %{certs}
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG="${STUB_LOG:?}"
-url="" out="" probe=0
+url="" out="" fmt="" insecure=0
 while [ $# -gt 0 ]; do
     case $1 in
         -o) out=$2; shift ;;
-        -w) probe=1; shift ;;
-        http*) url=$1 ;;
+        -w) fmt=$2; shift ;;
+        -k) insecure=1 ;;
+        --noproxy | --connect-timeout | --max-time | --max-filesize | --cacert) shift ;;
+        http* | file://*) url=$1 ;;
     esac
     shift
 done
 printf '%s\n' "$url" >> "$LOG/curl.urls"
-if [ "$probe" = 1 ]; then
+printf '%s proxy=%s\n' "$url" "${HTTPS_PROXY:-}" >> "$LOG/curl.proxy"
+
+case $url in
+    file://*)
+        [ "${STUB_CURL_FAIL:-0}" != 1 ] || exit 7
+        cp "${url#file://}" "$out" || exit 37
+        exit 0 ;;
+esac
+
+if [ -n "$fmt" ]; then
     case $url in
         */releases/latest)
             [ "${STUB_CURL_FAIL:-0}" != 1 ] || exit 7
-            printf '%s' "${url%/latest}/tag/v${STUB_LATEST:-1.28.0}"; exit 0 ;;
+            printf '%s' "${url%/latest}/tag/v${STUB_LATEST:-1.30.0}"; exit 0 ;;
     esac
-    if [ "${STUB_CURL_FAIL:-0}" = 1 ]; then printf '000'; exit 7; fi
-    printf '200'; exit 0
+    host=${url#*://}; host=${host%%/*}
+    rc=0 code=200 connect=000 ctype=text/html
+    [ "${STUB_CURL_FAIL:-0}" != 1 ] || { rc=7; code=000; }
+    for rule in ${STUB_CURL_HOSTS:-}; do
+        case $rule in "$host="*)
+            IFS=: read -r rc code connect ctype <<< "${rule#*=}" ;;
+        esac
+    done
+    if [ "$fmt" = '%{certs}' ]; then
+        [ "$insecure" = 1 ] || exit 60
+        printf 'Subject:CN = %s\nIssuer:C = IL, O = Corp, CN = %s\n' "$host" "${STUB_CURL_ISSUER:-Corp Inspection CA}"
+        exit 0
+    fi
+    o=${fmt//%\{http_code\}/$code}
+    o=${o//%\{http_connect\}/$connect}
+    o=${o//%\{content_type\}/$ctype}
+    printf '%s' "$o"
+    exit "$rc"
 fi
+case $url in
+    *python*.tar.gz)
+        [ -n "${STUB_CURL_FILE:-}" ] || exit 22
+        cp "$STUB_CURL_FILE" "$out"; exit 0 ;;
+esac
 cat > "$out" <<INSTALLER
 #!/bin/bash
 if [ "\${STUB_CHECKSUM_FAIL:-0}" = 1 ]; then echo "❌ Checksum verification failed!"; exit 1; fi
