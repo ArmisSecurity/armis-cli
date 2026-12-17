@@ -117,6 +117,45 @@ jobs:
       - name: Shellcheck and bats
         run: make test-scripts
 
+  # scripts/enterprise-setup.ps1 must run under both Windows PowerShell 5.1 and
+  # PowerShell 7. The tests fake armis-cli, the network and the registry.
+  script-tests-windows:
+    name: Script tests (Windows, ${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Pester and PSScriptAnalyzer
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+
+      - name: PSScriptAnalyzer
+        run: |
+          $found = @('scripts/enterprise-setup.ps1', 'test/scripts/enterprise-setup.Tests.ps1') | ForEach-Object {
+            Invoke-ScriptAnalyzer -Path $_ -Settings test/scripts/PSScriptAnalyzerSettings.psd1
+          }
+          $found | Format-Table -AutoSize -Wrap
+          if (@($found).Count) { throw "PSScriptAnalyzer reported $(@($found).Count) problem(s)" }
+
+      - name: Pester
+        run: |
+          Import-Module Pester -RequiredVersion 5.7.1
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'test/scripts/enterprise-setup.Tests.ps1'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config
+
   lint:
     uses: ./.github/workflows/reusable-lint.yml
 
