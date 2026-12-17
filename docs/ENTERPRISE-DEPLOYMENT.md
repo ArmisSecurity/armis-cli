@@ -1,90 +1,131 @@
-# Enterprise deployment on macOS
+# Enterprise deployment
 
-`scripts/enterprise-setup.sh` installs armis-cli and the Armis AppSec MCP server on macOS developer machines, registers the server in the editors and code agents it finds, checks the result, and reports per machine, user and component. You can run it by hand or push it from an MDM (Jamf, Kandji, Intune for macOS).
+This guide covers rolling out armis-cli and the Armis AppSec MCP server to developer machines from an MDM or by hand. Everything up to [Windows](#windows) is about macOS and `scripts/enterprise-setup.sh`, in deployment order:
 
-It does these things in order, and each stage checks its own result:
+1. [Before you start](#before-you-start): what IT prepares (network, proxy, TLS inspection, versions, credentials).
+2. [Run it](#run-it): by hand, then from Jamf, Kandji or Intune for macOS.
+3. [What the script does](#what-the-script-does), including the proxy, agent hooks, `eu1` and the private Python.
+4. [Results and exit codes](#results-and-exit-codes): the matrix and the JSON report.
+5. [Uninstall and rollback](#uninstall-and-rollback).
+6. [Troubleshooting](#troubleshooting), by symptom.
 
-1. **preflight**: macOS version, tools and disk space; picks the proxy (see [Proxy and TLS inspection](#proxy-and-tls-inspection)) and tests every host the tools need through it.
-2. **cli**: installs a pinned armis-cli, verified with the release checksum (and cosign when it is installed).
-3. **auth**: client credentials or browser sign-in (SSO).
-4. **mcp**: saves the proxy in `~/.armis/network.env`, installs a private Python 3.12 when the user has none, and registers the MCP server in each detected client.
-5. **jetbrains**: JetBrains AI Assistant projects you list.
-6. **hook**: the commit gate in repositories you list (off by default).
-7. **verify**: `armis-cli mcp doctor`. With `ARMIS_SAMPLE_SCAN=1` it runs with `--deep`, which scans a sample through the MCP server. Users without Python 3.11+ get a CLI sample scan instead. The scan is skipped while a user's sign-in is pending.
-8. **report**: a table on stdout, plus a JSON file.
+Reference: [Flags](#flags), [Configuration](#configuration), [Supported clients](#supported-clients), [What changes on disk](#what-changes-on-disk).
 
-A component that fails does not stop the others. Only a preflight failure or a failed armis-cli install stops the run.
+`scripts/enterprise-setup.sh` installs armis-cli and the Armis AppSec MCP server, signs developers in, and registers the server in every editor and code agent it finds. It then checks the result and reports per machine, user and component.
 
-## Supported clients
+## Before you start
 
-| Client name | What gets configured | Detected by |
-|---|---|---|
-| `cursor` | `~/.cursor/mcp.json`, `~/.cursor/hooks.json` | `~/.cursor` exists |
-| `vscode` | `~/Library/Application Support/Code/User/mcp.json` (VS Code with GitHub Copilot Chat) | the `Code/User` directory exists |
-| `copilot` | `~/.copilot/mcp-config.json`, `~/.copilot/settings.json` (GitHub Copilot CLI) | `~/.copilot` exists |
-| `codex` | `~/.codex/config.toml`, `~/.codex/hooks.json` | `~/.codex` exists |
-| `claude` | the Claude Code plugin (`~/.claude/plugins/...`, `~/.claude/settings.json`) | `~/.claude` exists |
-| `antigravity` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config` exists |
-| `junie` | `~/.junie/mcp/mcp.json` (JetBrains Junie) | `~/.junie/mcp` exists |
-| `vscode-insiders` | `~/Library/Application Support/Code - Insiders/User/mcp.json` | the `Code - Insiders/User` directory exists |
-| `windsurf` | `~/.codeium/windsurf/mcp_config.json` | `~/.codeium/windsurf` exists |
-| `zed` | `~/.config/zed/settings.json` (`context_servers`) | `~/.config/zed` exists |
-| `cline` | `~/.cline/data/settings/cline_mcp_settings.json`, Cline's `hooks.json` in VS Code's `globalStorage` | `~/.cline/data/settings` exists |
-| `amazonq` | `~/.aws/amazonq/mcp.json` | `~/.aws/amazonq` exists |
-| `continue` | `~/.continue/config.yaml` (backed up, not parsed) | `~/.continue` exists |
-| `roocode` | Roo Code's `mcp_settings.json` in VS Code's `globalStorage` | its `settings` directory exists |
-| `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` | the `Claude` directory exists |
-| `jetbrains` | `<project>/.jb-mcp.json` for each project you list (JetBrains AI Assistant) | see [JetBrains](#jetbrains) |
-
-A client that is not installed is reported as `skip (not installed)` and is not an error.
-
-## Prerequisites
+### Machines
 
 - macOS 12 or later, on Apple silicon or Intel. The script runs on the stock `/bin/bash` (3.2). You can start it from zsh.
-- `curl`, `git` and `osascript`, which ship with macOS.
-- Python 3.11 or later for the MCP server. A developer who has none on `PATH` gets a private CPython 3.12 in `~/.armis/python`, without admin rights (see `ARMIS_INSTALL_PYTHON`). With `ARMIS_INSTALL_PYTHON=0` a missing Python is reported per user instead (exit 1).
-- Network access to the hosts below, directly or through your proxy. The script tests each one in preflight and says what is wrong (see [Proxy and TLS inspection](#proxy-and-tls-inspection)):
+- `curl`, `git` and `osascript`, which ship with macOS. As root it also needs `dscl`, `launchctl` and `sudo`.
+- 500 MB free on the volume that holds `ARMIS_INSTALL_DIR`.
+- Python 3.11 or later for the MCP server. A developer who has none gets a private Python 3.12 without admin rights (see [Python](#python)).
 
-  | Host | Used for | Required |
-  |---|---|---|
-  | `moose.armis.com` (`eu.moose.armis.com` for `eu1`) | the Armis API | yes |
-  | `github.com`, `raw.githubusercontent.com` | the armis-cli release and its installer | when armis-cli must be downloaded. `ARMIS_INSTALLER_URL` can point to an internal copy of the installer. |
-  | `release-assets.githubusercontent.com` | release downloads (armis-cli, Python) | no |
-  | `codeload.github.com` | the pinned MCP server | no |
-  | `pypi.org`, `files.pythonhosted.org` | the MCP server's Python packages | no |
-  | `s3.amazonaws.com` | scan uploads | no |
+### Network
 
-- armis-cli 1.30.0 or later, for `ARMIS_AGENT_HOOKS`, `~/.armis/network.env`, VS Code Insiders and pinned MCP downloads without the GitHub API. The script exits 3 when `ARMIS_CLI_VERSION` is older.
+Each machine needs to reach these hosts, directly or through the proxy. The script tests every one before it installs anything, and says what is wrong (see [Proxy and TLS inspection](#proxy-and-tls-inspection)).
 
-## Quick start
+| Host | Used for | Required |
+|---|---|---|
+| `moose.armis.com` (`eu.moose.armis.com` for `eu1`, or the `ARMIS_API_URL` host) | the Armis API | yes: a failure stops the run |
+| `github.com` | the armis-cli release, and the private Python download | only when armis-cli must be downloaded. The Python download also starts here |
+| `raw.githubusercontent.com` | the armis-cli installer | only when armis-cli must be downloaded and `ARMIS_INSTALLER_URL` is not set |
+| `release-assets.githubusercontent.com` | release downloads (armis-cli, Python) | no: a failure is reported |
+| `codeload.github.com` | the pinned MCP server | no: a failure is reported |
+| `pypi.org`, `files.pythonhosted.org` | the MCP server's Python packages | no: a failure is reported |
+| `s3.amazonaws.com` | scan uploads | no: a failure is reported |
+
+"Only when armis-cli must be downloaded" means the installed `armis-cli` does not already report `ARMIS_CLI_VERSION`.
+
+Two hosts are used but not tested:
+
+- `api.github.com` is used only when `ARMIS_MCP_VERSION` is not set, or with `ARMIS_WITH_KNOWLEDGE=1` (see [Pinned versions](#pinned-versions)).
+- The Armis Knowledge hosts are used only with `ARMIS_WITH_KNOWLEDGE=1`.
+
+### Proxy
+
+Find out how the machines reach the internet:
+
+- **No proxy, or a PAC file or static proxy in the macOS network settings.** No setting is needed. The script reads the macOS settings, and evaluates a PAC file.
+- **A PAC file that sends these hosts through more than one proxy, or through SOCKS, or WPAD auto-discovery only.** Set `ARMIS_PROXY=http://<proxy>:<port>`.
+- **A proxy that asks for a sign-in (HTTP 407).** armis-cli and the MCP server cannot answer it. Either allow the hosts above without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it.
+
+### TLS inspection
+
+If the proxy inspects TLS, its CA must be trusted in the macOS Keychain before the script runs. IT deploys it, usually as an MDM certificate payload. The script does not add certificates: it checks TLS to every host and names the issuer it does not trust. Alternatively, exempt the hosts above from inspection.
+
+### Versions
+
+Pin both releases:
+
+- `ARMIS_CLI_VERSION`: armis-cli 1.30.0 or later.
+- `ARMIS_MCP_VERSION`: the MCP server, for example `1.4.3`.
+
+`--non-interactive` (and any run without a terminal, as from an MDM) requires both, unless `ARMIS_ALLOW_LATEST=1`. See [Pinned versions](#pinned-versions) for why.
+
+### Credentials and region
+
+- `ARMIS_REGION`: `us1`, `eu1` or `au1`. Required.
+- Client credentials (`ARMIS_CLIENT_ID`, `ARMIS_CLIENT_SECRET`), or `ARMIS_AUTH_MODE=sso` with `ARMIS_TENANT_ID`. See [Credentials](#credentials).
+
+## Run it
+
+### By hand
 
 ```bash
-# Interactive, as the developer
+# See what would change; writes nothing
+ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.4.3 ARMIS_REGION=eu1 \
+    ./scripts/enterprise-setup.sh --dry-run
+
+# Install, as the developer
 ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.4.3 ARMIS_REGION=eu1 \
     ARMIS_CLIENT_ID=... ARMIS_CLIENT_SECRET=... ./scripts/enterprise-setup.sh
-
-# See what would change first
-ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.4.3 ARMIS_REGION=eu1 ./scripts/enterprise-setup.sh --dry-run
-
-# From an MDM, as root, for the logged-in user
-sudo ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.4.3 ARMIS_REGION=eu1 \
-    ARMIS_CREDENTIALS_FILE=/var/db/armis/credentials \
-    ./scripts/enterprise-setup.sh --non-interactive --report /Library/Logs/Armis/last
 ```
 
-The script reads its settings from the environment. Run `./scripts/enterprise-setup.sh --help` to see the commented configuration block.
+Run as a developer, armis-cli goes to `~/.local/bin`, and logs go to `~/Library/Logs/Armis`. Run `./scripts/enterprise-setup.sh --help` to see every setting.
+
+### From an MDM
+
+An MDM runs the script as root. The script then configures the user logged in at the console, or the accounts in `ARMIS_TARGET_USERS`. Each step under a home directory runs as that user. armis-cli goes to `/usr/local/bin`, and logs and reports go to `/Library/Logs/Armis`.
+
+Run it while a user is logged in, for example at login or on a recurring check-in. With nobody logged in, the run reports a `users` warning (exit 1) and configures nobody. Run it again later.
+
+The script reads its settings from the environment, which an MDM does not set. Use one of these:
+
+- **Set the defaults in the script.** Every setting between `# ---- CONFIG BEGIN` and `# ---- CONFIG END` is `NAME="${NAME:-default}"`. Edit the defaults in your copy, then upload it as the MDM script. Do not put the client secret there (see [Credentials](#credentials)).
+- **A wrapper** that exports the settings and runs the script. Jamf passes script parameters as `$4` to `$11`, so a wrapper can map them:
+
+  ```bash
+  #!/bin/bash
+  export ARMIS_CLI_VERSION="$4" ARMIS_MCP_VERSION="$5" ARMIS_REGION="$6"
+  export ARMIS_CREDENTIALS_FILE=/var/db/armis/credentials
+  exec /path/to/enterprise-setup.sh --non-interactive
+  ```
+
+The command line itself is:
+
+```bash
+ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.4.3 ARMIS_REGION=eu1 \
+    ARMIS_CREDENTIALS_FILE=/var/db/armis/credentials \
+    ./scripts/enterprise-setup.sh --non-interactive
+```
+
+In Intune for macOS, add it as a shell script that is not run as the signed-in user, so it runs as root.
+
+Try it first on one machine with `--dry-run`. Then read the report (see [Results and exit codes](#results-and-exit-codes)) before rolling out more widely.
 
 ## Flags
 
 | Flag | Effect |
 |---|---|
-| `--dry-run` | Prints what would change and writes nothing: no files, no backups, no logs, no reports. Read-only probes still run. |
+| `--dry-run` | Prints what would change and writes nothing: no files, no backups, no logs, no reports. Read-only probes, including the host checks, still run. |
 | `--uninstall` | Removes what the script installed. See [Uninstall](#uninstall-and-rollback). |
 | `--non-interactive` | Never prompts. Implied when stdin is not a terminal. Requires `ARMIS_CLI_VERSION` and `ARMIS_MCP_VERSION` unless `ARMIS_ALLOW_LATEST=1`. |
-| `--only a,b` | Only these components: any client name from the [table above](#supported-clients), `jetbrains`, `hook`. |
+| `--only a,b` | Only these components: any client name from [Supported clients](#supported-clients), `jetbrains`, `hook`. |
 | `--skip a,b` | Everything except these. |
-| `--report PATH` | Writes the JSON report to `PATH.json` (a `.json` extension is ignored). Default: next to the log. |
-| `--bundle` | Also writes an `armis-cli mcp doctor` support bundle per user, next to the log. It contains no credentials. |
+| `--report PATH` | Writes the JSON report to `PATH.json` (a `.json` extension is ignored). Default: `ARMIS_LOG_DIR/enterprise-setup-<timestamp>.json`. |
+| `--bundle` | Also writes an `armis-cli mcp doctor` support bundle per user to `ARMIS_LOG_DIR/doctor-<user>-<timestamp>.zip`. It contains no credentials. |
 | `--verbose` | Logs every command the script runs. |
 | `--help` | Usage and the configuration block. |
 
@@ -92,53 +133,193 @@ An unknown flag or component exits 3.
 
 ## Configuration
 
-Every value can come from the environment, so an MDM can set them as script parameters or variables.
+Every value can come from the environment, or from the defaults in the script's configuration block.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ARMIS_CLI_VERSION` | none | armis-cli release to install, `1.30.0` or later. The installer is fetched from the same tag. |
+| `ARMIS_CLI_VERSION` | none | armis-cli release to install, `1.30.0` or later. The installer is fetched from the same tag. Unset in an interactive run, or `latest`, means the latest release. |
 | `ARMIS_ALLOW_LATEST` | `0` | `1` allows unpinned armis-cli and MCP server installs with `--non-interactive`. The script resolves the latest release tag and downloads the installer from that tag, never from `main`. |
-| `ARMIS_MCP_VERSION` | none | MCP server release to pin, for example `1.4.3`. Required with `--non-interactive` unless `ARMIS_ALLOW_LATEST=1`. A pinned release downloads from `codeload.github.com` without the GitHub API, whose limit of 60 requests an hour is shared by every machine behind one office address. The pin is saved and kept by `armis-cli mcp update` and `armis-cli mcp doctor --fix`. |
+| `ARMIS_MCP_VERSION` | none | MCP server release to pin, for example `1.4.3`. Required with `--non-interactive` unless `ARMIS_ALLOW_LATEST=1`. See [Pinned versions](#pinned-versions). |
+| `ARMIS_REGION` | none | Required for installs: `us1`, `eu1` or `au1`. |
 | `ARMIS_TENANT_ID` | none | Tenant. Required for `sso`. |
-| `ARMIS_REGION` | none | Required: `us1`, `eu1` or `au1`. |
 | `ARMIS_AUTH_MODE` | `client-credentials` | `client-credentials` or `sso`. |
 | `ARMIS_CLIENT_ID`, `ARMIS_CLIENT_SECRET` | none | Client credentials. |
-| `ARMIS_CREDENTIALS_FILE` | none | A file with `ARMIS_CLIENT_ID=` and `ARMIS_CLIENT_SECRET=` lines. Used when the variables are not set. |
+| `ARMIS_CREDENTIALS_FILE` | none | A file with `ARMIS_CLIENT_ID=` and `ARMIS_CLIENT_SECRET=` lines, owned by the user running the script, mode `0600` or `0400`. Used when the variables are not set. |
 | `ARMIS_SSO_LOGIN` | `auto` | `now` opens the sign-in page, `skip` leaves it, `auto` signs in when a developer runs the script in a terminal. |
-| `ARMIS_CLIENTS` | every client in the [table](#supported-clients) | Which clients to configure. |
+| `ARMIS_CLIENTS` | every client in [Supported clients](#supported-clients) | Which clients to configure (space or comma separated). |
 | `ARMIS_JETBRAINS_PROJECTS` | none | Comma-separated project directories for JetBrains AI Assistant. |
 | `ARMIS_HOOK_ENABLE`, `ARMIS_HOOK_REPOS` | `0`, none | Install the commit gate in these repositories (comma-separated). |
 | `ARMIS_HOOK_FAIL_OPEN` | `0` | `1` makes the gate warn instead of block. |
-| `ARMIS_AGENT_HOOKS` | unchanged | `on` or `off`: the scan-before-commit/push/PR gate inside Claude Code, Cursor, Codex CLI, Copilot CLI and Cline. See [Agent hooks](#agent-hooks). |
-| `ARMIS_WITH_KNOWLEDGE` | `0` | Also install Armis Knowledge. It cannot be pinned. **Not available in `eu1`**: there it is skipped and reported. |
+| `ARMIS_AGENT_HOOKS` | unset: each user's setting is kept | `on` or `off`. See [Agent hooks](#agent-hooks). |
+| `ARMIS_WITH_KNOWLEDGE` | `0` | Also install Armis Knowledge. It cannot be pinned. Not available in `eu1`, where it is skipped and reported. |
 | `ARMIS_PROXY` | from the environment or macOS | The proxy to use and save, such as `http://proxy.example:8080`, or `none` for a direct connection. See [Proxy and TLS inspection](#proxy-and-tls-inspection). |
-| `ARMIS_NO_PROXY` | none | Extra hosts that bypass the proxy (comma-separated). |
-| `ARMIS_INSTALL_PYTHON` | `auto` | `auto` installs a private Python 3.12 for a user who has no Python 3.11+; `0` reports it instead. |
-| `ARMIS_PYTHON_URL`, `ARMIS_PYTHON_SHA256` | the pinned release | An internal copy of the python-build-standalone `install_only` tarball and its SHA-256, set together. A download that does not match is not installed. |
+| `ARMIS_NO_PROXY` | none | Extra hosts that bypass the proxy (comma-separated), added to `NO_PROXY`. |
+| `ARMIS_INSTALL_PYTHON` | `auto` | `auto` installs a private Python 3.12 for a user who has no Python 3.11+. `0` reports it instead. |
+| `ARMIS_PYTHON_URL`, `ARMIS_PYTHON_SHA256` | the pinned release | An internal copy of the python-build-standalone `install_only` tarball and its SHA-256, set together. The URL must be `https://` with no query or credentials. A download that does not match is not installed. |
 | `ARMIS_SAMPLE_SCAN` | `1` | Scan a two-line sample once per user to prove the whole path. This uses tenant scan quota. `0` skips it, including `mcp doctor --deep`. |
-| `ARMIS_TARGET_USERS` | console user | Comma-separated accounts to configure. |
+| `ARMIS_TARGET_USERS` | the console user as root, otherwise the current user | Comma-separated accounts to configure. |
 | `ARMIS_INSTALL_DIR` | `/usr/local/bin` as root, `~/.local/bin` otherwise | Where armis-cli goes. |
 | `ARMIS_INSTALLER_URL` | GitHub raw | Internal mirror of `scripts/install.sh`. |
 | `ARMIS_INSTALLER_SHA256` | unset | SHA-256 of the installer. A download that does not match is not run (exit 3). Recommended with `ARMIS_INSTALLER_URL`. |
 | `ARMIS_REQUIRE_COSIGN` | `0` | `1` fails the install (exit 3) when cosign is missing or the release signature cannot be verified, so a checksum alone is not enough. |
-| `ARMIS_EXTRA_PATH` | none | Extra directories to search for Python. |
+| `ARMIS_EXTRA_PATH` | none | Extra directories to search for Python, put before the usual `PATH`. |
 | `ARMIS_LOG_DIR` | `/Library/Logs/Armis` as root, `~/Library/Logs/Armis` otherwise | Log and report location. |
+| `ARMIS_REPORT_PATH` | next to the log | Same as `--report`. |
 | `ARMIS_KEEP_CREDENTIALS`, `ARMIS_REMOVE_CLI` | `0`, `0` | Uninstall options. |
+| `ARMIS_API_URL`, `SSL_CERT_FILE` | unset | Passed on to curl and to every armis-cli command the script runs, and not saved. `ARMIS_API_URL` must be `https://`. |
 
-## Credentials
+The script sets `ARMIS_NO_UPDATE_CHECK=1` for every armis-cli command it runs. The release is pinned, and an update check would also call GitHub.
+
+## What the script does
+
+It runs these stages in order, and each stage checks its own result:
+
+1. **preflight**: checks the macOS version, the tools and disk space. Picks the proxy (see [Proxy and TLS inspection](#proxy-and-tls-inspection)) and tests every host in [Network](#network) through it.
+2. **cli**: installs the pinned armis-cli, verified with the release checksum, and with cosign when it is installed. It skips the download when that version is already installed.
+3. For each user:
+   - The first user runs `armis-cli mcp doctor --network`. Problems are reported on the `armis-cli` row.
+   - The proxy is saved in `~/.armis/network.env`.
+   - **auth**: writes the [managed profile block](#what-changes-on-disk), then checks client credentials, or signs in through the browser (SSO).
+   - Checks that the developer's login shell finds this armis-cli and not another copy.
+   - **mcp**: installs a private Python 3.12 if the user has none. Then registers the MCP server in each detected client with `armis-cli install`.
+   - **jetbrains**: JetBrains AI Assistant projects you list.
+   - **hook**: the commit gate in repositories you list (off by default).
+   - **verify**: `armis-cli mcp doctor`. With `ARMIS_SAMPLE_SCAN=1` it adds `--deep`, which scans a sample through the MCP server. A user without the MCP server (no Python, or no client) gets a CLI sample scan instead. The scan is skipped while a user's sign-in is pending.
+4. **report**: a table on stdout and a JSON file.
+
+A component that fails does not stop the others. Only a preflight failure or a failed armis-cli install stops the run.
+
+### Supported clients
+
+| Client name | What gets configured | Detected by |
+|---|---|---|
+| `cursor` | `~/.cursor/mcp.json`, `~/.cursor/hooks.json` | `~/.cursor` exists |
+| `vscode` | `~/Library/Application Support/Code/User/mcp.json` (VS Code with GitHub Copilot Chat) | the `Code/User` directory exists |
+| `vscode-insiders` | `~/Library/Application Support/Code - Insiders/User/mcp.json` | the `Code - Insiders/User` directory exists |
+| `copilot` | `~/.copilot/mcp-config.json`, `~/.copilot/settings.json` (GitHub Copilot CLI) | `~/.copilot` exists |
+| `codex` | `~/.codex/config.toml`, `~/.codex/hooks.json` | `~/.codex` exists |
+| `claude` | the Claude Code plugin (`~/.claude/plugins/...`, `~/.claude/settings.json`) | `~/.claude` exists |
+| `antigravity` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config` exists |
+| `junie` | `~/.junie/mcp/mcp.json` (JetBrains Junie) | `~/.junie/mcp` exists |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` | `~/.codeium/windsurf` exists |
+| `zed` | `~/Library/Application Support/Zed/settings.json` (`context_servers`) | the `Zed` directory exists |
+| `cline` | `~/.cline/data/settings/cline_mcp_settings.json`, Cline's `hooks.json` in VS Code's `globalStorage` | `~/.cline/data/settings` exists |
+| `amazonq` | `~/.aws/amazonq/mcp.json` | `~/.aws/amazonq` exists |
+| `continue` | `~/.continue/config.yaml` (backed up, not parsed) | `~/.continue` exists |
+| `roocode` | Roo Code's `mcp_settings.json` in VS Code's `globalStorage` | its `settings` directory exists |
+| `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` | the `Claude` directory exists |
+| `jetbrains` | `<project>/.jb-mcp.json` for each project you list (JetBrains AI Assistant) | see [JetBrains](#jetbrains) |
+
+A client that is not installed is reported as `skip (not installed)`, which is not an error.
+
+### Proxy and TLS inspection
+
+The script picks one proxy, in this order:
+
+1. `ARMIS_PROXY` (`none` means a direct connection).
+2. `HTTPS_PROXY` in the script's environment.
+3. The macOS proxy settings (`scutil --proxy`):
+   - **A PAC file** is downloaded directly, not through a proxy. It must be an `http://`, `https://` or `file://` URL. It is run for each host in [Network](#network), and the first answer for each host is used:
+     - Hosts it sends `DIRECT` go into `NO_PROXY`.
+     - If it sends the hosts through more than one proxy, or answers anything other than `DIRECT`, `PROXY`, `HTTP` or `HTTPS` (such as `SOCKS`), the script stops (exit 3) and asks for `ARMIS_PROXY`.
+
+     The PAC file runs in macOS's JavaScript engine (`jsc`) with its file functions removed, under a 15-second limit, and as `nobody` when the script runs as root. `dnsResolve` answers only for those hosts, and `myIpAddress` is the address of the default interface.
+   - **A static HTTPS proxy** is used as it is. Its bypass list becomes `NO_PROXY`. Entries such as `*.corp` become `.corp`, and partial IP ranges are left out.
+   - **Auto-discovery (WPAD)** cannot be evaluated. The script warns and connects directly, unless `ARMIS_PROXY` is set.
+
+The proxy must be an `http(s)://host:port` URL. Credentials in it are masked in the log and the report. `localhost,127.0.0.1` and `ARMIS_NO_PROXY` are added to `NO_PROXY`.
+
+The proxy applies to the script's own downloads and to every armis-cli command it runs. It is saved for each user in `~/.armis/network.env` (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`; mode 0600; the first line is `# managed by armis enterprise-setup`). armis-cli and the MCP server read that file. A later run with no proxy removes a `network.env` the script wrote, and leaves one it didn't write alone.
+
+**Laptops that leave the office.** armis-cli checks the proxy in `network.env` each time it starts, and the MCP server checks it when it starts. Each waits at most 1.5 seconds for a connection to the proxy. If the proxy can't be reached, for example at home, they connect directly. The MCP server checks again before scans, at most every 30 seconds, so it switches back and forth without a restart. A proxy set in the user's own environment takes precedence over the file. This is why the script installs no LaunchAgent, and sets no system-wide or `launchctl` proxy variables.
+
+**Editors started from the Dock** do not read shell profiles, so the proxy is never put in one. The MCP server reads it from `network.env` however the editor was started. It reads credentials from its `.env` (see [Credentials](#credentials)). Other programs on the machine are unaffected.
+
+**TLS inspection.** The inspecting proxy's CA must be trusted in the macOS Keychain. IT deploys it, usually through MDM; the script does not add certificates. curl, armis-cli and the MCP server all use the Keychain. When a host's certificate is not trusted, the host check names the issuer, so IT knows which CA to deploy. For example:
+
+```text
+the TLS certificate for pypi.org is issued by "Corp Inspection CA", which this Mac does not trust
+```
+
+`SSL_CERT_FILE` is passed to curl and armis-cli during the run, but it is not saved.
+
+**What the host checks report.** Each failing host gets a `network: <name>` row, such as `network: Armis API`:
+
+| Report | Meaning |
+|---|---|
+| `the proxy asks for a sign-in (HTTP 407)` | The proxy needs authentication, which armis-cli and the MCP server cannot provide. Allow the host without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it. |
+| `the TLS certificate for <host> is issued by "...", which this Mac does not trust` | Deploy that CA to the Keychain, or exempt the host from inspection. |
+| `the TLS handshake with <host> timed out` | A TLS-inspecting proxy or firewall is holding the connection. Allow the host. |
+| `answered HTTP 403 with a web page` | A block page: a proxy or firewall blocks the host. |
+| `cannot resolve the proxy host` | The proxy's name does not resolve. Check `ARMIS_PROXY` or the macOS proxy settings. |
+| `cannot resolve <host> (DNS)` | DNS cannot resolve the host. |
+| `cannot connect to <host>: refused or no route` | A firewall may block it. |
+| `connecting to <host> timed out` | A firewall may be dropping the connection. |
+| `the proxy refused the connection to <host> (HTTP <code>)` | The proxy blocks the host. |
+| `cannot reach <url> (curl exit <n>: ...)` | Anything else; the curl error is included. |
+
+A required host that fails stops the run with `cannot continue without <hosts>; see the network rows` (exit 3). The other hosts are reported (exit 1).
+
+### Pinned versions
+
+Set `ARMIS_MCP_VERSION`. A pinned MCP server downloads from `codeload.github.com` without calling the GitHub API. Unauthenticated, that API allows 60 requests an hour, and every machine behind one office address shares that limit. An unpinned install, and Armis Knowledge, call `api.github.com`. On a large rollout they can hit the limit and fail.
+
+The pin is saved, and `armis-cli mcp update` and `armis-cli mcp doctor --fix` keep it. The armis-cli release is pinned too (`ARMIS_CLI_VERSION`). Its installer is fetched from that release's tag.
+
+### Agent hooks
+
+The Armis agent hooks block an agent's `git commit`, `git push` and `gh pr create` until the change was scanned. They run in Claude Code, Cursor, Codex CLI, Copilot CLI and Cline.
+
+- `ARMIS_AGENT_HOOKS=off` removes them, and `on` turns them on. Unset keeps each user's current setting, and the report shows `unchanged`.
+- Only Armis entries are removed. The user's other hooks, the MCP server and its tools stay.
+- The choice is kept by `armis-cli mcp update` and `mcp doctor --fix`.
+
+With agent hooks off and no [commit gate](#commit-gate), nothing blocks an unscanned commit. The script then reports a `commit-gate` warning (exit 1): `ARMIS_AGENT_HOOKS=off and ARMIS_HOOK_ENABLE=0: nothing blocks a commit, push or pull request that was not scanned`. Set `ARMIS_HOOK_ENABLE=1` with `ARMIS_HOOK_REPOS` to keep a gate in Git itself.
+
+### Region eu1
+
+Set `ARMIS_REGION=eu1`. The script then tests `eu.moose.armis.com` instead of `moose.armis.com`, and writes `ARMIS_REGION` to the managed profile block.
+
+Armis Knowledge is not available in `eu1`. With `ARMIS_WITH_KNOWLEDGE=1`, it is not installed, and a `knowledge` row says `Armis Knowledge is not available in region eu1; not installed`. That row does not change the exit code.
+
+### Python
+
+The MCP server needs Python 3.11 or later. The script looks for it on the user's `PATH`, plus `ARMIS_EXTRA_PATH`. Apple's `/usr/bin/python3` stub counts only when the developer tools are installed.
+
+A user who has none gets a private CPython 3.12 (python-build-standalone, pinned, SHA-256 checked) in `~/.armis/python`:
+
+- It is installed as that user, so no admin rights are needed.
+- It is downloaded once per run, and only for users who need it.
+- The managed profile block adds `~/.armis/python/bin` to the end of `PATH`, so it never shadows another Python.
+- A full uninstall removes it. A Python the script did not install is never touched.
+
+To use an internal copy, set `ARMIS_PYTHON_URL` and `ARMIS_PYTHON_SHA256`. With `ARMIS_INSTALL_PYTHON=0`, a missing Python is reported for each user instead (exit 1), and that user's clients are not configured.
+
+### Credentials
 
 Do not pass credentials as MDM policy parameters, because Jamf and Kandji show parameters in their logs and consoles. Use one of:
 
 - Secret variables that your MDM injects into the script's environment at run time.
-- A credentials file owned by the user running the script, with mode `0600` or `0400`, for example `/var/db/armis/credentials` owned by root. The script refuses a file with wider permissions.
+- A credentials file owned by the user running the script (root, from an MDM), with mode `0600` or `0400`, for example `/var/db/armis/credentials`. The script refuses a file with another owner or wider permissions.
 
-The script never puts credentials in command-line arguments, so they do not appear in `ps`. They reach armis-cli only through the process environment. They are not written to the log or the report; a masking filter also hides the secret value if a command echoes it.
+The script never puts credentials in command-line arguments, so they do not appear in `ps`. They reach armis-cli only through the process environment. They are not written to the log or the report, and a masking filter also hides the secret value if a command echoes it.
 
-Each editor starts the MCP server without your shell environment, so credentials must also be in the `.env` files that armis-cli writes. armis-cli does not overwrite an existing `.env` on its own, so the script runs `armis-cli install --rotate-credentials`. That rewrites every `.env` armis-cli manages (the shared plugin, the Claude Code plugin cache and Knowledge) at mode `0600`, keeps other keys such as `HTTPS_PROXY`, and deletes the `.env.bak` copies that hold the old secret. Rotating a credential is therefore a re-run with the new value.
+Each editor starts the MCP server without your shell environment, so credentials must also be in the `.env` files that armis-cli writes. armis-cli does not overwrite an existing `.env` on its own. With client credentials, the script therefore runs `armis-cli install --rotate-credentials`, which:
 
-With `ARMIS_AUTH_MODE=sso`, developers sign in through the identity provider you registered (see [SSO-SETUP.md](SSO-SETUP.md)). Under `--non-interactive` the script does not open a browser unless `ARMIS_SSO_LOGIN=now`. A user who has not signed in is reported as `sign-in pending: run 'armis-cli auth login'`. When run as root, a browser sign-in only works for the user logged in at the console. In `sso` mode and during `--uninstall`, `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` in the environment are removed before any armis-cli command runs, so they cannot take precedence over the SSO session.
+- rewrites every `.env` armis-cli manages (the shared plugin, the Claude Code plugin cache and Knowledge) at mode `0600`;
+- keeps other keys;
+- deletes the `.env.bak` copies that hold the old secret.
 
-## What changes on disk
+To rotate a credential, re-run with the new value.
+
+With `ARMIS_AUTH_MODE=sso`, developers sign in through the identity provider you registered (see [SSO-SETUP.md](SSO-SETUP.md)):
+
+- Under `--non-interactive` the script does not open a browser unless `ARMIS_SSO_LOGIN=now`.
+- A user who has not signed in is reported as `sign-in pending: run 'armis-cli auth login'`.
+- When run as root, a browser sign-in only works for the user logged in at the console.
+- In `sso` mode and during `--uninstall`, `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` are removed from the environment before any armis-cli command runs, so they cannot take precedence over the SSO session.
+
+### What changes on disk
 
 For each user (the home directory is that user's):
 
@@ -148,73 +329,81 @@ For each user (the home directory is that user's):
 | `~/.armis/plugins/armis-appsec-mcp/` | The MCP server, its Python environment and `.env` (mode 0600). |
 | `~/.armis/network.env` | The proxy (mode 0600), only when one is in use. See [Proxy and TLS inspection](#proxy-and-tls-inspection). |
 | `~/.armis/python/` | A private Python 3.12, only for a user who had no Python 3.11+. |
-| The client files in the [table above](#supported-clients) | One `armis-appsec` entry added. Other servers are kept. |
-| `~/.zshenv`, `~/.profile` or `~/.bash_profile`, `~/.bashrc` | A block between `# >>> armis-cli (managed) >>>` and `# <<< armis-cli (managed) <<<` with `ARMIS_TENANT_ID`, `ARMIS_REGION`, `ARMIS_DEFAULT_AUTH_METHOD` (sso) and `PATH` (including `~/.armis/python/bin` when the script installed Python). The proxy is never written here. Written only when it has content. Everything outside the markers is untouched. A file with the begin marker but no end marker is left unchanged and reported, so a hand-edited block cannot truncate it. |
+| The client files in [Supported clients](#supported-clients) | One `armis-appsec` entry added. Other servers are kept. |
+| `~/.zshenv`, `~/.profile` or `~/.bash_profile`, `~/.bashrc` (if it exists) | The managed profile block (see below). |
 | `<project>/.jb-mcp.json`, `<repo>/.git/hooks/pre-commit` | Only for the projects and repositories you list. |
-| `ARMIS_LOG_DIR` | `enterprise-setup-<timestamp>.log` and `.json`. |
+| `ARMIS_LOG_DIR` | `enterprise-setup-<timestamp>.log` and `.json`, and `doctor-<user>-<timestamp>.zip` with `--bundle`. |
+
+The managed profile block sits between `# >>> armis-cli (managed) >>>` and `# <<< armis-cli (managed) <<<`:
+
+- It holds `ARMIS_TENANT_ID`, `ARMIS_REGION`, `ARMIS_DEFAULT_AUTH_METHOD` (sso) and `PATH`. `PATH` gets `~/.local/bin` when a developer installs to it, and `~/.armis/python/bin` when the script installed Python.
+- The proxy is never written there.
+- It is written only when it has content, and everything outside the markers is untouched.
+- A file with the begin marker but no end marker is left unchanged and reported, so a hand-edited block cannot truncate it.
 
 The script also reads, but never edits, VS Code's `settings.json` to check that Copilot Agent mode and MCP are not switched off.
 
-### Backups and safety
+#### Backups and safety
 
-Before changing a file the script copies it to `<file>.armis-bak.<timestamp>` (mode 0600, owned by the user). Then:
+Before changing a file, the script copies it to `<file>.armis-bak.<timestamp>`, owned by the user, with the original's permissions. Then:
 
 - A config that does not parse as JSON is **skipped** and left byte-for-byte as it was. armis-cli would otherwise replace it and delete the user's other servers. Comments and trailing commas (as VS Code allows) are accepted.
-- After the install the script checks that the file parses, that `armis-appsec` is present and that every earlier server is still there. If not, it restores the backup for that client and reports it as failed. Other clients are not affected.
+- After the install, the script checks that armis-cli reported the client as done, that the file still parses, and that every earlier server is still there. If not, it restores the backup for that client and reports it as failed. Other clients are not affected.
 - A backup whose original did not change is deleted, so re-running the script does not pile up backups.
 - VS Code's `mcp.json` loses its comments the first time armis-cli rewrites it. The backup keeps them.
 
-## Proxy and TLS inspection
+### Idempotent re-runs
 
-The script picks one proxy, in this order:
+A second run with the same settings makes no new backups, does not download armis-cli again (the installed version matches the pin) and, when `ARMIS_MCP_VERSION` is set, does not call GitHub or rebuild the Python environment. A private Python that is already installed is found and reused.
 
-1. `ARMIS_PROXY` (`none` means a direct connection).
-2. `HTTPS_PROXY` in the script's environment.
-3. The macOS proxy settings (`scutil --proxy`):
-   - **A PAC file** is downloaded directly and run for each host in the [table above](#prerequisites). From each answer the script takes the first entry that is `DIRECT` or a proxy that accepts a connection (`SOCKS` entries are skipped); if no listed proxy answers, the first is kept. Hosts it sends `DIRECT` go into `NO_PROXY`. If the hosts end up on more than one proxy, or an answer lists only `SOCKS`, the script stops (exit 3) and asks for `ARMIS_PROXY`. The PAC file runs in macOS's JavaScript engine (`jsc`), with its file functions removed, under a 15-second limit, and as `nobody` when the script runs as root. `dnsResolve` answers only for those hosts, and `myIpAddress` is the address of the default interface.
-   - **A static HTTPS proxy** is used as it is, with its bypass list as `NO_PROXY`.
-   - **Auto-discovery (WPAD)**: the PAC file comes from DHCP (option 252), else `http://wpad.<domain>/wpad.dat` for each DNS search domain and its parents (never a top-level domain or a shared level such as `ac.il`), and is used as above. If none is found, the script warns and connects directly.
+### JetBrains
 
-The proxy applies to the script's own downloads and to every armis-cli command it runs. It is saved for each user in `~/.armis/network.env` (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), which armis-cli and the MCP server read. Nothing goes into shell profiles or `launchctl`, so other programs are unaffected. Each time armis-cli or the MCP server starts, it first checks that it can connect to that proxy, waiting at most 1.5 seconds. If it can't, as on a laptop away from the office, it connects directly. The MCP server checks again before scans, at most every 30 seconds. A proxy set in the user's own environment takes precedence over the file. A later run with no proxy removes a `network.env` the script wrote, and leaves one it didn't write alone.
+Junie is automatic (`junie` above). JetBrains AI Assistant reads a `.jb-mcp.json` in each project, so list the projects:
 
-**TLS inspection.** The inspecting proxy's CA must be trusted in the macOS Keychain. IT deploys it, usually through MDM; the script does not add certificates. curl, armis-cli and the MCP server all use the Keychain. When a host's certificate is not trusted, the host check names the issuer, for example `the TLS certificate for pypi.org is issued by "Corp Inspection CA", which this Mac does not trust`, so IT knows which CA to deploy. `SSL_CERT_FILE` is still passed to curl and armis-cli during the run, but it is not saved.
+```bash
+ARMIS_JETBRAINS_PROJECTS="$HOME/code/api,$HOME/code/web" ./scripts/enterprise-setup.sh --only jetbrains
+```
 
-**What the host checks report:**
+The script runs `armis-cli install jetbrains --project <path>` for each project that belongs to the user. The developer then enables the server in the IDE's AI Assistant MCP settings.
 
-| Report | Meaning |
-|---|---|
-| `asks for a sign-in (HTTP 407)` | The proxy needs authentication, which armis-cli and the MCP server cannot provide. Allow the hosts without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it. |
-| `issued by "...", which this Mac does not trust` | Deploy that CA to the Keychain. |
-| `the TLS handshake ... timed out` | A TLS-inspecting proxy or firewall is holding the connection. Allow the host. |
-| `HTTP 403 with a web page` | A block page: a proxy or firewall blocks the host. |
-| `cannot resolve`, `cannot connect`, `timed out` | DNS, a refused connection or a dropped connection. |
+Without a project list, the report says: `JetBrains AI Assistant is per project: run 'armis-cli install jetbrains --project <repo>' in each repo, set ARMIS_JETBRAINS_PROJECTS, or use Junie`. On a run without `--only`, this is a hint and does not change the exit code. With `--only jetbrains`, it is a warning (exit 1).
 
-A required host that fails stops the run (exit 3); the others are reported (exit 1).
+### Commit gate
 
-## Agent hooks
+`armis-cli hook init` installs a pre-commit hook in one repository, so the gate is per repository. Set `ARMIS_HOOK_ENABLE=1` and `ARMIS_HOOK_REPOS` to the repositories to cover. The script then:
 
-`ARMIS_AGENT_HOOKS=off` removes the Armis agent hooks, which block an agent's `git commit`, `git push` and `gh pr create` until the change was scanned, from Claude Code, Cursor, Codex CLI, Copilot CLI and Cline. Only Armis entries are removed, and the choice is kept by `armis-cli mcp update` and `mcp doctor --fix`. The MCP server and its tools stay. With agent hooks off and no [commit gate](#commit-gate) (`ARMIS_HOOK_ENABLE=0`), nothing blocks an unscanned commit, so the script reports a `commit-gate` warning (exit 1).
+- backs up an existing `pre-commit`;
+- installs the hook where Git resolves the hooks directory (`core.hooksPath` is honoured);
+- checks that the hook is executable.
 
-## Region eu1
-
-Set `ARMIS_REGION=eu1`. Armis Knowledge is not available in `eu1`: `ARMIS_WITH_KNOWLEDGE=1` is skipped there and reported in a `knowledge` row.
-
-## Idempotent re-runs
-
-A second run with the same settings makes no new backups, does not download armis-cli again (the installed version matches the pin) and, when `ARMIS_MCP_VERSION` is set, does not call GitHub or rebuild the Python environment.
+`ARMIS_HOOK_FAIL_OPEN=1` makes it warn instead of block.
 
 ## Results and exit codes
 
-The matrix has one row per endpoint, user and component, with these columns: Endpoint, User, Component, Detected, Installed, Auth, Verified, Action needed. Statuses are `ok`, `warn` (needs attention), `fail` and `skip`; `-` means not applicable. The last line is `ARMIS_STATUS=<ok|partial|failed> components=<n> failing=<n>`.
+The matrix has one row per endpoint, user and component, with these columns: Endpoint, User, Component, Detected, Installed, Auth, Verified, Action needed.
+
+- Statuses are `ok`, `warn` (needs attention), `fail` and `skip`; `-` means not applicable.
+- Machine-wide rows have the user `(machine)`: `armis-cli`, `preflight`, `network: <host>`, `knowledge`, `commit-gate` and `users`.
+- Per-user rows: one per client, plus `mcp-server`, `network-env`, `python`, `profile`, `cli-path`, `jetbrains`, `hook` and `sample-scan`.
+- The last line is `ARMIS_STATUS=<ok|partial|failed> components=<n> failing=<n>`.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Everything succeeded. |
-| 1 | Partial: something needs attention (a client failed, Python is missing, sign-in is pending, a JetBrains project is not set up, an optional host failed its check, agent hooks are off without a commit gate, or the developer's login shell runs a different `armis-cli` than the one installed). |
-| 2 | A verification failed (`mcp doctor`, the sample scan), or armis-cli could not be installed. |
-| 3 | Bad arguments, an unreadable credentials file, a checksum or signature mismatch, or a preflight failure. |
+| 1 | Partial: something needs attention. For example: a client failed; Python is missing or could not be installed; sign-in is pending; a JetBrains project is not set up; an optional host failed its check; `mcp doctor --network` reported problems; agent hooks are off without a commit gate; nobody was logged in; or the developer's login shell runs a different `armis-cli` than the one installed. |
+| 2 | A verification failed (`mcp doctor`, the sample scan). Or armis-cli could not be installed: the installer download failed, the installer failed, or the latest release could not be resolved or is older than 1.30.0. |
+| 3 | Bad arguments or settings, an unreadable credentials file, a checksum or signature mismatch, or a preflight failure. Preflight failures include an unsupported macOS, a missing tool, low disk space, a PAC file that cannot be used, an invalid proxy URL, or a required host that failed. |
 
-The JSON report has `endpoint`, `serial`, `timestamp`, `script_version`, `cli_version`, `mcp_version`, `region`, `agent_hooks`, `proxy` (credentials masked), `proxy_source`, `exit_code`, `status` and a `components` list with `user`, `component`, `detected`, `installed`, `auth`, `verified` and `action`.
+The JSON report has these fields:
+
+- `endpoint`, `serial`, `timestamp`
+- `script_version`, `cli_version`, `mcp_version` (`latest` when not pinned)
+- `region`, `agent_hooks` (`on`, `off` or `unchanged`)
+- `proxy` (`none`, or the URL with credentials masked), `proxy_source` (`none`, `ARMIS_PROXY`, `HTTPS_PROXY`, `PAC file <url>` or `macOS proxy settings`)
+- `cosign_verified` (`yes`, `no` or `unknown`)
+- `mode` (`install` or `uninstall`)
+- `exit_code`, `status`
+- a `components` list, each with `user`, `component`, `detected`, `installed`, `auth`, `verified` and `action`
 
 ### Jamf Extension Attribute
 
@@ -226,65 +415,71 @@ status=$(sed -n 's/.*"status": "\(.*\)",/\1/p' "$last" | head -n 1)
 echo "<result>$status</result>"
 ```
 
-## JetBrains
-
-Junie is automatic (`junie` above). JetBrains AI Assistant reads a `.jb-mcp.json` in each project, so list the projects:
-
-```bash
-ARMIS_JETBRAINS_PROJECTS="$HOME/code/api,$HOME/code/web" ./scripts/enterprise-setup.sh --only jetbrains
-```
-
-The script runs `armis-cli install jetbrains --project <path>` for each project that belongs to the user. The developer then enables the server in the IDE's AI Assistant MCP settings. Without a project list, the script reports `run 'armis-cli install jetbrains --project <repo>' in each repo, or use Junie`. On a run without `--only` this is a hint and does not change the exit code; with `--only jetbrains` it is a warning (exit 1).
-
-## Commit gate
-
-`armis-cli hook init` installs a pre-commit hook in one repository, so the gate is per repository. Set `ARMIS_HOOK_ENABLE=1` and `ARMIS_HOOK_REPOS` to the repositories to cover. The script backs up an existing `pre-commit`, installs the hook where Git resolves the hooks directory (`core.hooksPath` is honoured) and checks that it is executable.
-
 ## Uninstall and rollback
 
 ```bash
 ./scripts/enterprise-setup.sh --uninstall --non-interactive
 ```
 
-- **Without `--only`, `--skip` or an `ARMIS_CLIENTS` subset**: runs `armis-cli uninstall --force`, which removes the MCP server from every client and deletes the plugin directory and its `.env`. Add `ARMIS_KEEP_CREDENTIALS=1` to keep credentials.
-- **With `--only`, `--skip`, or `ARMIS_CLIENTS` naming fewer than all clients**: runs `armis-cli uninstall <clients>`. This removes only those registrations and leaves the shared plugin directory and `.env` in place. When the selection names no client (for example `--only hook`), armis-cli is not called.
-- The managed profile blocks and `~/.armis/network.env` are removed by a full uninstall, or when the selection covers every client. A full uninstall also removes the private Python in `~/.armis/python`, if the script installed it. A partial uninstall keeps them, because the remaining clients need `ARMIS_TENANT_ID`, `ARMIS_REGION` and the sign-in method.
-- Uninstall skips the network and disk-space checks, so it also works offline.
-- Also removed: hooks in `ARMIS_HOOK_REPOS` (`hook init --remove`, run before the plugin directory is deleted; `ARMIS_HOOK_ENABLE` is not needed) and the `armis-appsec` entry in `.jb-mcp.json` of the listed JetBrains projects. With `ARMIS_REMOVE_CLI=1` as root, `/usr/local/bin/armis-cli` too.
-- The result is checked: a client that armis-cli reports as failed, that is missing from its report, or whose JSON config still has the `armis-appsec` entry is reported as failed.
+Uninstall needs no version, region or credentials. It skips the network and disk-space checks, so it also works offline.
 
-The script never restores `*.armis-bak.*` files by itself, because that could undo changes the developer made later. To roll a file back by hand, copy the backup over the original, for example `cp -p ~/.cursor/mcp.json.armis-bak.20260101-120000 ~/.cursor/mcp.json`, then restart the editor.
+- **Without `--only`, `--skip` or an `ARMIS_CLIENTS` subset.** Runs `armis-cli uninstall --force`, which removes the MCP server from every client and deletes the plugin directory and its `.env`. Add `ARMIS_KEEP_CREDENTIALS=1` to keep credentials.
+- **With `--only`, `--skip`, or `ARMIS_CLIENTS` naming fewer than all clients.** Runs `armis-cli uninstall <clients>`. This removes only those registrations and leaves the shared plugin directory and `.env` in place. When the selection names no client (for example `--only hook`), armis-cli is not called.
+- **Profile blocks, `network.env` and Python.** A full uninstall, or one whose selection covers every client, removes the managed profile blocks and `~/.armis/network.env`. A full uninstall also removes the private Python in `~/.armis/python`, if the script installed it. A partial uninstall keeps them, because the remaining clients need `ARMIS_TENANT_ID`, `ARMIS_REGION` and the sign-in method.
+- **Also removed:**
+  - the hooks in `ARMIS_HOOK_REPOS` (`hook init --remove`, run before the plugin directory is deleted; `ARMIS_HOOK_ENABLE` is not needed);
+  - the `armis-appsec` entry in `.jb-mcp.json` of the listed JetBrains projects;
+  - the `.env.bak` files;
+  - with `ARMIS_REMOVE_CLI=1`, as root, on a full uninstall: `ARMIS_INSTALL_DIR/armis-cli`.
+- **The result is checked.** A client is reported as failed when armis-cli reports it as failed, when it is missing from armis-cli's report, or when its JSON config still has the `armis-appsec` entry.
+
+The script never restores `*.armis-bak.*` files by itself, because that could undo changes the developer made later. To roll a file back by hand, copy the backup over the original, then restart the editor:
+
+```bash
+cp -p ~/.cursor/mcp.json.armis-bak.20260101-120000 ~/.cursor/mcp.json
+```
 
 ## Troubleshooting
 
+Find the row's Action text in this table. The log is at `ARMIS_LOG_DIR/enterprise-setup-<timestamp>.log`; add `--verbose` to see every command.
+
 | Symptom | What to do |
 |---|---|
+| Exits 3 at once with `ERROR: ... Run with --help for usage.` | A setting is missing or invalid. Typical causes: `ARMIS_REGION is required: us1, eu1 or au1`; `ARMIS_MCP_VERSION is required with --non-interactive`; `ARMIS_CLI_VERSION ... is too old`; a credentials file with the wrong owner or mode. |
 | A `network: <host>` row | See [what the host checks report](#proxy-and-tls-inspection). Run `armis-cli mcp doctor --network` as the user for a step-by-step report (proxy, DNS, TLS, certificate issuer). |
-| `could not download Python` or a Python checksum mismatch | Allow `github.com` and `release-assets.githubusercontent.com`, or set `ARMIS_PYTHON_URL` and `ARMIS_PYTHON_SHA256` to an internal copy. |
-| `Python 3.11+ is missing` | Only with `ARMIS_INSTALL_PYTHON=0`. `brew install python@3.12` or the python.org installer, then re-run. If Python is in an unusual place, add it to `ARMIS_EXTRA_PATH`. |
+| `cannot continue without GitHub raw files ...` | Allow `raw.githubusercontent.com`, or set `ARMIS_INSTALLER_URL` (and `ARMIS_INSTALLER_SHA256`) to an internal copy of the installer. |
+| `the PAC file answers '...'`, `sends the setup hosts through different proxies`, `could not be evaluated`, `could not download` or `unsupported PAC URL` | Set `ARMIS_PROXY` to the HTTP proxy to use, or `none`. |
+| `macOS proxy auto-discovery (WPAD) is on` (in the log) | The script cannot evaluate WPAD and connected directly. Set `ARMIS_PROXY` if the network needs a proxy. |
+| `network check reported problems` on the `armis-cli` row | Run `armis-cli mcp doctor --network` as the user. |
+| `could not write .../network.env` | armis-cli and the MCP server will not use the proxy. Check that the user owns `~/.armis`. |
+| `could not download Python from ...` or `the Python download ... has SHA-256 ...` | Allow `github.com` and `release-assets.githubusercontent.com`, or set `ARMIS_PYTHON_URL` and `ARMIS_PYTHON_SHA256` to an internal copy. |
+| `blocked: Python 3.11+ is missing` | With `ARMIS_INSTALL_PYTHON=0`, or after the private Python failed (see its `python` row). Install Python 3.11+ (`brew install python@3.12`, or the python.org installer), or set `ARMIS_INSTALL_PYTHON=auto`, then re-run. If Python is in an unusual place, add it to `ARMIS_EXTRA_PATH`. |
 | `client credentials were rejected` | Check `ARMIS_CLIENT_ID`, `ARMIS_CLIENT_SECRET` and `ARMIS_REGION`. Run `armis-cli auth whoami` as the user. |
 | `sign-in pending` | The user runs `armis-cli auth login`, or you re-run with `ARMIS_SSO_LOGIN=now` while they are logged in. |
+| `no user account to configure` | Nobody was logged in. Re-run when a user is, or set `ARMIS_TARGET_USERS`. |
 | `config at ... is not valid JSON` | The file was left untouched. Fix or remove it and re-run. |
-| The editor does not show the Armis tools | Restart the editor (the matrix says `restart <editor>` when it is running). For VS Code, open "MCP: List Servers". |
+| `armis-cli is not on <user>'s PATH`, or `... comes before ...` | The developer's shell runs no armis-cli, or another copy (often Homebrew's). Follow the row's advice. |
+| `has an unterminated armis-cli managed block` | Fix the markers in that file by hand, then re-run. |
+| `commit-gate`: `nothing blocks a commit ...` | Expected with `ARMIS_AGENT_HOOKS=off`. Set `ARMIS_HOOK_ENABLE=1` and `ARMIS_HOOK_REPOS` to keep a gate. |
+| The editor does not show the Armis tools | Restart the editor (the matrix says `restart <editor>` when it was running). For VS Code, open "MCP: List Servers". |
 | VS Code: `chat.mcp.enabled`, `chat.mcp.access` or `chat.agent.enabled` in an `mcp doctor` failure | A VS Code setting or a GitHub organization policy turns MCP or Agent mode off. The script only reports this and never edits settings. |
 | `mcp doctor` failures | Run `armis-cli mcp doctor` as the user. Use `--bundle` here, or `armis-cli mcp doctor --bundle`, to produce a support bundle. In an editor, call the `debug_config` tool. |
 | The sample scan fails | Check `armis-cli auth whoami` and the network. Set `ARMIS_SAMPLE_SCAN=0` to skip it. |
 | `only the checksum was verified` | Install [cosign](https://docs.sigstore.dev/cosign/installation/) to also verify the release signature. This is advice and does not change the exit code, unless `ARMIS_REQUIRE_COSIGN=1`. |
 
-Exit code 1 for a missing Python is deliberate: armis-cli itself installed correctly, so the run is partial rather than failed.
-
-The log is at `ARMIS_LOG_DIR/enterprise-setup-<timestamp>.log`. Add `--verbose` to see every command.
+A missing Python exits 1 on purpose: armis-cli itself installed correctly, so the run is partial rather than failed.
 
 ## Example output
 
-A re-run on a machine where the CLI is already installed, with one malformed Junie config. The endpoint and paths are shortened.
+A re-run on a machine where the CLI is already installed, with one malformed Junie config. The endpoint and paths are shortened, and the rows for other clients that are not installed are left out.
 
-```
+```text
 [armis-setup] armis enterprise-setup 2.0.0
 [armis-setup] Preflight
 [armis-setup] macOS 26.7.1 on arm64
+[armis-setup] proxy: none (direct connection)
 [armis-setup] armis-cli
-[armis-setup] armis-cli 9.9.9 already installed at ~/bin/armis-cli
+[armis-setup] armis-cli 1.30.0 already installed at ~/.local/bin/armis-cli
 [armis-setup] [alice] auth (client-credentials)
 [armis-setup] [alice] MCP server
 [armis-setup] [alice] JetBrains
@@ -305,3 +500,7 @@ ARMIS_STATUS=partial components=11 failing=1
 ```
 
 The exit code of that run is 1. Fixing the Junie file and re-running turns the row green and the exit code to 0.
+
+## Windows
+
+A Windows version of this setup, `scripts/enterprise-setup.ps1`, is in progress. Its guide will be added here.
