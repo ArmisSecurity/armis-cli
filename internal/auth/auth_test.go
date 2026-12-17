@@ -997,3 +997,25 @@ func TestAuthProvider_CachedRegionRetryOnFailure(t *testing.T) {
 		t.Errorf("Expected cached region %q, got %q", correctRegion, cachedRegion)
 	}
 }
+
+func TestTokenIssuedAt(t *testing.T) {
+	payload := func(s string) string {
+		return "e30." + base64.RawURLEncoding.EncodeToString([]byte(s)) + ".sig"
+	}
+	for _, tt := range []struct {
+		name, token string
+		want        time.Time
+	}{
+		{name: "iat", token: payload(`{"iat":1700000000}`), want: time.Unix(1700000000, 0)},
+		{name: "fractional iat", token: payload(`{"iat":1700000000.9}`), want: time.Unix(1700000000, 0)},
+		{name: "no iat", token: payload(`{"exp":1700000000}`)},
+		{name: "not a JWT", token: "opaque"},
+		{name: "bad payload", token: "e30.!!.sig"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := TokenIssuedAt(tt.token); !got.Equal(tt.want) {
+				t.Errorf("TokenIssuedAt = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

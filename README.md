@@ -1250,7 +1250,10 @@ This overwrites the two values in every `.env` the run manages: the shared plugi
 - the plugin version against the latest release, plugin files, the Python venv (including a base Python that was uninstalled or upgraded), and credentials
 - every editor config: the entry still exists, its command and envFile exist, and the server starts **exactly as that editor launches it** and answers `initialize`, `tools/list`, and a diagnostic tool call, each timed separately, so a server that starts fine but hangs in a tool call isn't reported as a slow start
 - the scanner's `server.log`: tool calls from real editor sessions that never finished or were unusually slow
-- that the credentials are accepted, and that the server's own Python runtime can reach the Armis API (proxy and TLS-inspection problems often affect it and not the CLI)
+- which API the server calls (`APPSEC_API_URL`, else `APPSEC_ENV=dev`, else `ARMIS_REGION` on releases after 1.4.2, else the default host) and which setting chose it. On releases after 1.4.2 an `ARMIS_REGION` that is not `us1`, `eu1` or `au1` fails here, because the server then fails every scan
+- that the credentials are accepted, and that the server's own Python runtime and the CLI can reach the API the server calls (proxy and TLS-inspection problems often affect it and not the CLI)
+- that your tenant's region (from the token, or from the `armis-cli auth login` session) is served by that API. An EU tenant whose server is pinned to `https://moose.armis.com`, or runs plugin 1.4.2 or older, fails here with the fix: set `APPSEC_API_URL=https://eu.moose.armis.com/api/v1` in the server's `.env`. On releases after 1.4.2 with nothing pinning the host, the server follows the token's region, so this passes and the network checks use that region's host
+- without client credentials in `.env`, that `~/.armis/.sessions` has a login for the host the server calls; a login for another host fails. On releases after 1.4.2 with nothing pinning the host, a login for `https://moose.armis.com` or `https://eu.moose.armis.com` will do, chosen as the server chooses it
 - VS Code / Copilot: VS Code Insiders and VSCodium, per-profile and workspace configs, duplicate or stale entries, settings and Windows Group Policy that disable MCP or Agent mode, and the last error in VS Code's own MCP log for the server
 
 ```bash
@@ -1266,6 +1269,10 @@ armis-cli mcp doctor --bundle-path C:\Users\me\Desktop\armis-doctor.zip
 
 # Structural checks only (don't start servers or make network calls)
 armis-cli mcp doctor --no-handshake
+
+# Only the connection check: the CLI's API, and the MCP server's API when it
+# is a different one
+armis-cli mcp doctor --network
 ```
 
 Run it from your project folder to include that workspace's `.vscode/mcp.json` and `.vscode/settings.json`. If every check passes but Copilot still doesn't call the tools, the report ends with the remaining manual checks: Agent mode, the tools picker, **MCP: List Servers → Start Server**, and your GitHub organization's "MCP servers in Copilot" policy.
