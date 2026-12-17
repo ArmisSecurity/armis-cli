@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `install --agent-hooks on|off` (or `ARMIS_AGENT_HOOKS`) turns the scan-before-commit/push/PR agent hooks on or off in Claude Code, Cursor, Codex CLI, Copilot CLI and Cline. Off removes only Armis entries; the choice is kept by `mcp update` and `mcp doctor --fix`. (PPSC-2209)
+
 ### Changed
 
 ### Deprecated

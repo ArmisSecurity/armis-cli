@@ -275,36 +275,7 @@ func installMergedHook(pluginDir, configPath string, client HookClient) error {
 
 // removeMergedHook removes Armis hook entries from a merged config file.
 func removeMergedHook(configPath string, _ HookClient) error {
-	data, err := readJSONFileAsMapSafe(configPath)
-	if err != nil {
-		return err
-	}
-
-	hooksSection, _ := data["hooks"].(map[string]interface{})
-	if hooksSection == nil {
-		return nil
-	}
-
-	for key, entries := range hooksSection {
-		arr, ok := entries.([]interface{})
-		if !ok {
-			continue
-		}
-		filtered := filterNonArmisEntries(arr)
-		if len(filtered) == 0 {
-			delete(hooksSection, key)
-		} else {
-			hooksSection[key] = filtered
-		}
-	}
-
-	if len(hooksSection) == 0 {
-		delete(data, "hooks")
-	} else {
-		data["hooks"] = hooksSection
-	}
-
-	return writeJSONAtomic(configPath, data)
+	return removeArmisHookEntries(configPath)
 }
 
 // installCursorHook handles Cursor's hook format.
@@ -344,6 +315,12 @@ func installCursorHook(pluginDir, configPath string) error {
 
 // removeCursorHook removes Armis entries from Cursor hook config.
 func removeCursorHook(configPath string) error {
+	return removeArmisHookEntries(configPath)
+}
+
+// removeArmisHookEntries drops Armis entries from the "hooks" section of a
+// JSON hook config. The file is rewritten only when an entry was removed.
+func removeArmisHookEntries(configPath string) error {
 	data, err := readJSONFileAsMapSafe(configPath)
 	if err != nil {
 		return err
@@ -354,25 +331,30 @@ func removeCursorHook(configPath string) error {
 		return nil
 	}
 
+	removed := false
 	for key, entries := range hooksSection {
 		arr, ok := entries.([]interface{})
 		if !ok {
 			continue
 		}
 		filtered := filterNonArmisEntries(arr)
+		if len(filtered) == len(arr) {
+			continue
+		}
+		removed = true
 		if len(filtered) == 0 {
 			delete(hooksSection, key)
 		} else {
 			hooksSection[key] = filtered
 		}
 	}
+	if !removed {
+		return nil
+	}
 
 	if len(hooksSection) == 0 {
 		delete(data, "hooks")
-	} else {
-		data["hooks"] = hooksSection
 	}
-
 	return writeJSONAtomic(configPath, data)
 }
 
