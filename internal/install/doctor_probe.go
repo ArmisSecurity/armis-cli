@@ -642,24 +642,6 @@ const (
 	appsecDevURL  = "https://moose-dev.armis.com/api/v1"
 )
 
-// serverAPIURL resolves the API URL the scanner server will call, mirroring
-// scanner_core.py: APPSEC_API_URL wins, else APPSEC_ENV picks dev or prod.
-func serverAPIURL(env map[string]string) string {
-	get := func(k string) string {
-		if v := env[k]; v != "" {
-			return v
-		}
-		return os.Getenv(k)
-	}
-	if u := get("APPSEC_API_URL"); u != "" {
-		return u
-	}
-	if strings.EqualFold(get("APPSEC_ENV"), "dev") {
-		return appsecDevURL
-	}
-	return appsecProdURL
-}
-
 // knowledgeAPIURLs are the bridge's default API hosts per environment
 // directory, mirroring _DEFAULT_API_URL in armis-knowledge-mcp's bridge.py.
 var knowledgeAPIURLs = map[KnowledgeEnv]string{
