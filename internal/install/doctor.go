@@ -15,9 +15,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ArmisSecurity/armis-cli/internal/auth"
+	"github.com/ArmisSecurity/armis-cli/internal/httpclient"
 )
 
 // maxHandshakeLineSize bounds a single line read from a spawned MCP server's
@@ -826,9 +828,21 @@ func tryProxyFix(d *doctorRun, c *DoctorCheck, python string, env map[string]str
 		c.hint(c.Remediation + "\nThe system proxy " + masked + " was tried and also failed: " + truncate(err.Error(), 200))
 		return
 	}
-	d.report.envFix = &envFix{EnvFile: envFile, Vars: [][2]string{{envHTTPSProxy, proxy}}}
+	target, note := envFile, ""
+	if networkEnv := httpclient.NetworkEnvPath(); networkEnv != "" && readsNetworkEnv(d.scannerVersion) {
+		target, note = networkEnv, ", which is used only while the proxy can be reached"
+	}
+	d.report.envFix = &envFix{EnvFile: target, Vars: [][2]string{{envHTTPSProxy, proxy}}}
 	c.fix(FixSetProxy, "Your system proxy "+masked+" works but the MCP server doesn't use it. "+
-		"armis-cli mcp doctor --fix adds HTTPS_PROXY="+masked+" to "+envFile+"; then restart VS Code.")
+		"armis-cli mcp doctor --fix adds HTTPS_PROXY="+masked+" to "+target+note+"; then restart VS Code.")
+}
+
+// readsNetworkEnv reports whether a scanner plugin version reads
+// ~/.armis/network.env. A proxy there is skipped while it can't be reached,
+// so a laptop away from the office keeps working; one in .env is always used.
+func readsNetworkEnv(version string) bool {
+	v, err := semver.NewVersion(version)
+	return err == nil && !v.LessThan(semver.MustParse(networkEnvPluginVersion))
 }
 
 // probe runs a live MCP session for launch and reports the handshake, tool

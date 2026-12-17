@@ -29,6 +29,10 @@ var latestPluginVersion = func() (string, error) {
 // tool call stalls until git's 5s timeout or hangs outright.
 const windowsToolHangFixedIn = "1.4.2"
 
+// networkEnvPluginVersion is the first scanner plugin that reads
+// ~/.armis/network.env.
+const networkEnvPluginVersion = "1.4.3"
+
 const windowsToolHangHint = "This is a known bug in scanner plugin versions before v" + windowsToolHangFixedIn +
 	" on Windows: the server's git calls inherit the editor's stdin pipe and block until the editor sends another message, " +
 	"so every tool call, scans included, stalls for 5 seconds or hangs. Fixed in v" + windowsToolHangFixedIn +
