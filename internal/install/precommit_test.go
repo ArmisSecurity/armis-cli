@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInstallPreCommit(t *testing.T) {
@@ -375,4 +376,57 @@ func TestPreCommitSectionWithMissingScanner(t *testing.T) {
 			t.Errorf("code=%d out=%q, want exit 0, the warning and the rest of the hook", code, out)
 		}
 	})
+}
+
+func TestInstallPreCommitUpdatesExistingSection(t *testing.T) {
+	repoRoot := t.TempDir()
+	hookDir := filepath.Join(repoRoot, ".git", "hooks")
+	if err := os.MkdirAll(hookDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hookPath := filepath.Join(hookDir, "pre-commit")
+	pluginDir := setupFakePluginDirWithPreCommit(t)
+	old := "#!/bin/sh\necho mine-before\n\n" + preCommitMarkerStart + "\n# Armis AppSec: security scan verification\nexec '/old/plugin/git-hooks/pre-commit'\n" +
+		preCommitMarkerEnd + "\necho mine-after\n"
+	if err := os.WriteFile(hookPath, []byte(old), 0o755); err != nil { //nolint:gosec // executable hook for test
+		t.Fatal(err)
+	}
+	read := func() string {
+		data, err := os.ReadFile(hookPath) //nolint:gosec // G304: test reading from t.TempDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	if err := InstallPreCommit(repoRoot, pluginDir, PreCommitOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	got := read()
+	want := "#!/bin/sh\necho mine-before\n\n" + buildPreCommitSection(pluginDir, PreCommitOpts{}) + "echo mine-after\n"
+	if got != want {
+		t.Fatalf("hook after update:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.Count(got, preCommitMarkerStart) != 1 || strings.Contains(got, "/old/plugin") {
+		t.Errorf("old section not replaced:\n%s", got)
+	}
+
+	before, _ := os.Stat(hookPath)
+	past := before.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(hookPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallPreCommit(repoRoot, pluginDir, PreCommitOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(hookPath); !after.ModTime().Equal(past) {
+		t.Error("an up-to-date hook was rewritten")
+	}
+
+	if err := InstallPreCommit(repoRoot, pluginDir, PreCommitOpts{FailOpen: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); !strings.Contains(got, "fail-open mode") || strings.Count(got, preCommitMarkerStart) != 1 {
+		t.Errorf("switching to fail-open did not take effect:\n%s", got)
+	}
 }

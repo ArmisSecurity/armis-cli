@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A symlinked editor or agent config (for example one kept in a dotfiles repository) stays a symlink when install, hooks or uninstall rewrite it; the change goes to the file it points at. (PPSC-2209)
 - A pre-commit hook from `hook init` no longer blocks every commit once the plugin or armis-cli it calls has been removed (for example by an uninstall that did not remove the hook): it warns and lets the commit through, or blocks with `APPSEC_HOOK_STRICT=1`. Run `hook init` again in a repository to get the new hook. (PPSC-2209)
+- `hook init` in a repository that already has the Armis pre-commit section now updates it (keeping the rest of the hook) instead of leaving it as it was, so a hook from an older armis-cli, or a switch to or from `--fail-open`, takes effect. (PPSC-2209)
 
 ### Security
 

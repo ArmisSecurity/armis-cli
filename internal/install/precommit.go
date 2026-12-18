@@ -63,10 +63,16 @@ func InstallPreCommit(repoRoot, pluginDir string, opts PreCommitOpts) error {
 		content = "#!/bin/sh\n" + armisSection
 	} else {
 		existingStr := string(existing)
-		if strings.Contains(existingStr, preCommitMarkerStart) {
-			return nil // already installed
+		if start, end, ok := preCommitSectionBounds(existingStr); ok {
+			// Replace the section, so a hook written by an older armis-cli
+			// or with other options is brought up to date.
+			content = existingStr[:start] + armisSection + existingStr[end:]
+			if content == existingStr {
+				return nil
+			}
+		} else {
+			content = existingStr + "\n" + armisSection
 		}
-		content = existingStr + "\n" + armisSection
 	}
 
 	// armis:ignore cwe:73 cwe:22 cwe:23 reason:hookPath = git hooks dir (from git rev-parse) + hardcoded "pre-commit"; repoRoot validated absolute above
@@ -74,6 +80,24 @@ func InstallPreCommit(repoRoot, pluginDir string, opts PreCommitOpts) error {
 		return fmt.Errorf("writing pre-commit hook: %w", err)
 	}
 	return nil
+}
+
+// preCommitSectionBounds returns where the Armis section starts in content and
+// where it ends, past its end marker and that line's newline.
+func preCommitSectionBounds(content string) (int, int, bool) {
+	start := strings.Index(content, preCommitMarkerStart)
+	if start == -1 {
+		return 0, 0, false
+	}
+	n := strings.Index(content[start:], preCommitMarkerEnd)
+	if n == -1 {
+		return 0, 0, false
+	}
+	end := start + n + len(preCommitMarkerEnd)
+	if end < len(content) && content[end] == '\n' {
+		end++
+	}
+	return start, end, true
 }
 
 // RemovePreCommit removes the Armis section from the git pre-commit hook.
@@ -98,20 +122,9 @@ func RemovePreCommit(repoRoot string) error {
 	}
 
 	content := string(data)
-	startIdx := strings.Index(content, preCommitMarkerStart)
-	if startIdx == -1 {
+	startIdx, endIdx, ok := preCommitSectionBounds(content)
+	if !ok {
 		return nil // no armis section found
-	}
-	endIdx := strings.Index(content[startIdx:], preCommitMarkerEnd)
-	if endIdx == -1 {
-		return nil // no armis section found
-	}
-	endIdx += startIdx
-
-	// Remove the armis section including trailing newline
-	endIdx += len(preCommitMarkerEnd)
-	if endIdx < len(content) && content[endIdx] == '\n' {
-		endIdx++
 	}
 	// Remove leading newline before start marker if present
 	if startIdx > 0 && content[startIdx-1] == '\n' {
