@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// fallbackFindingsExit is the exit code the direct-scan fallback asks armis-cli
+// to use for findings, since armis-cli also exits 1 on errors.
+const fallbackFindingsExit = 10
+
 const (
 	preCommitMarkerStart = "# --- armis-appsec pre-commit hook (start) ---"
 	preCommitMarkerEnd   = "# --- armis-appsec pre-commit hook (end) ---"
@@ -225,7 +229,11 @@ func DetectGitRoot() string {
 // commit goes ahead unless APPSEC_HOOK_STRICT=1, and the lines after this
 // section in the hook still run.
 func writeMissingScanner(sb *strings.Builder, why string) {
-	sb.WriteString(fmt.Sprintf("echo \"Armis: %s, so this commit was not scanned. Run 'armis-cli hook init --remove' to remove this hook.\" >&2\n", why))
+	writeUnscanned(sb, why, "Run 'armis-cli hook init --remove' to remove this hook.")
+}
+
+func writeUnscanned(sb *strings.Builder, why, hint string) {
+	sb.WriteString(fmt.Sprintf("echo \"Armis: %s, so this commit was not scanned. %s\" >&2\n", why, hint))
 	sb.WriteString("if [ \"${APPSEC_HOOK_STRICT:-0}\" = 1 ]; then exit 1; fi\n")
 }
 
@@ -262,9 +270,22 @@ func buildPreCommitSection(pluginDir string, opts PreCommitOpts) string {
 			sb.WriteString("  echo \"⚠️  Armis: security findings detected (continuing in fail-open mode)\" >&2\n")
 			sb.WriteString("fi\n")
 		} else {
+			// The scan's own exit code tells findings apart from a scan that
+			// could not run (no credentials, no network), which, like a
+			// missing armis-cli, lets the commit through unless strict.
 			sb.WriteString("# Armis AppSec: security scan\n")
-			sb.WriteString(fmt.Sprintf("if command -v armis-cli >/dev/null 2>&1; then\n  exec %s\nfi\n", cmd))
+			sb.WriteString("if command -v armis-cli >/dev/null 2>&1; then\n")
+			sb.WriteString(fmt.Sprintf("  %s --exit-code %d\n", cmd, fallbackFindingsExit))
+			sb.WriteString("  _armis_rc=$?\n")
+			sb.WriteString("  case $_armis_rc in\n")
+			sb.WriteString("    0) exit 0 ;;\n")
+			sb.WriteString(fmt.Sprintf("    %d) echo \"Armis: commit blocked by the findings above. Fix them, or mark accepted ones with armis:ignore, then commit again.\" >&2; exit 1 ;;\n", fallbackFindingsExit))
+			sb.WriteString("    130) exit 1 ;;\n")
+			sb.WriteString("  esac\n")
+			writeUnscanned(&sb, "the scan could not run (armis-cli exit $_armis_rc)", "Set APPSEC_HOOK_STRICT=1 to block commits that cannot be scanned.")
+			sb.WriteString("else\n")
 			writeMissingScanner(&sb, "armis-cli is not installed")
+			sb.WriteString("fi\n")
 		}
 	}
 

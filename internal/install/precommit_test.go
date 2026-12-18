@@ -359,14 +359,38 @@ func TestPreCommitSectionWithMissingScanner(t *testing.T) {
 		}
 	})
 
-	t.Run("no plugin, armis-cli present: armis-cli decides the commit", func(t *testing.T) {
+	t.Run("no plugin, armis-cli present: the scan result decides the commit", func(t *testing.T) {
 		bin := t.TempDir()
-		if err := os.WriteFile(filepath.Join(bin, "armis-cli"), []byte("#!/bin/sh\necho \"cli-ran $*\"\nexit 5\n"), 0o755); err != nil { //nolint:gosec // executable for test
+		fake := "#!/bin/sh\necho \"cli-ran $*\"\nexit $FAKE_EXIT\n"
+		if err := os.WriteFile(filepath.Join(bin, "armis-cli"), []byte(fake), 0o755); err != nil { //nolint:gosec // executable for test
 			t.Fatal(err)
 		}
-		code, out := runHook(t, buildPreCommitSection(t.TempDir(), PreCommitOpts{}), bin+":"+sysPath)
-		if code != 5 || !strings.Contains(out, "cli-ran scan repo . --changed=staged") {
-			t.Errorf("code=%d out=%q, want armis-cli's exit 5", code, out)
+		section := buildPreCommitSection(t.TempDir(), PreCommitOpts{})
+		for _, tc := range []struct {
+			name, exit, strict string
+			want               int
+			wantOut, notOut    string
+		}{
+			{"findings block", "10", "", 1, "commit blocked by the findings", "user-hook-ran"},
+			{"clean allows", "0", "", 0, "cli-ran scan repo . --changed=staged --no-progress --fail-on HIGH --exit-code 10", "user-hook-ran"},
+			{"scan error allows with a warning", "1", "", 0, "the scan could not run (armis-cli exit 1)", ""},
+			{"incomplete results allow with a warning", "2", "", 0, "could not run (armis-cli exit 2)", ""},
+			{"scan error, strict: blocked", "1", "APPSEC_HOOK_STRICT=1", 1, "could not run", "user-hook-ran"},
+			{"cancelled: blocked", "130", "", 1, "cli-ran", "user-hook-ran"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := []string{"FAKE_EXIT=" + tc.exit}
+				if tc.strict != "" {
+					env = append(env, tc.strict)
+				}
+				code, out := runHook(t, section, bin+":"+sysPath, env...)
+				if code != tc.want || !strings.Contains(out, tc.wantOut) || (tc.notOut != "" && strings.Contains(out, tc.notOut)) {
+					t.Errorf("code=%d out=%q, want exit %d with %q", code, out, tc.want, tc.wantOut)
+				}
+			})
+		}
+		if _, out := runHook(t, section, bin+":"+sysPath, "FAKE_EXIT=1"); !strings.Contains(out, "user-hook-ran") {
+			t.Errorf("after an unscanned commit the rest of the hook did not run: %q", out)
 		}
 	})
 

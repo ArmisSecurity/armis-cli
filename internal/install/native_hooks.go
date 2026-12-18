@@ -360,6 +360,10 @@ func removeArmisHookEntries(configPath string) error {
 
 // --- Hook config builders ---
 
+// gateHookTimeoutSec is the time limit for the commit gate hooks: without a
+// scan pass for the staged changes, the gate scans them itself.
+const gateHookTimeoutSec = 120
+
 // armis:ignore cwe:78 reason:pluginDir from known install location; quotedCommand uses posixQuote to escape shell metacharacters
 func buildCursorHooks(pluginDir string) map[string]interface{} {
 	py := venvPython(pluginDir)
@@ -370,7 +374,7 @@ func buildCursorHooks(pluginDir string) map[string]interface{} {
 			map[string]interface{}{
 				jsonKeyCommand: cmd,
 				jsonKeyMatcher: `git\s+(commit|push)|gh\s+pr\s+create`,
-				jsonKeyTimeout: 10,
+				jsonKeyTimeout: gateHookTimeoutSec,
 			},
 		},
 		"preToolUse": []interface{}{
@@ -396,7 +400,7 @@ func buildCodexHooks(pluginDir string) map[string]interface{} {
 					map[string]interface{}{
 						jsonKeyType:    jsonTypeCommand,
 						jsonKeyCommand: cmd,
-						jsonKeyTimeout: 10,
+						jsonKeyTimeout: gateHookTimeoutSec,
 					},
 				},
 			},
@@ -425,7 +429,7 @@ func buildCopilotHooks(pluginDir string) map[string]interface{} {
 				jsonKeyType:    jsonTypeCommand,
 				"bash":         cmd,
 				jsonKeyMatcher: "bash|shell|terminal|powershell|create|edit",
-				"timeoutSec":   10,
+				"timeoutSec":   gateHookTimeoutSec,
 			},
 		},
 	}
@@ -442,7 +446,7 @@ func buildClineHooks(pluginDir string) map[string]interface{} {
 				"type":    "command",
 				"command": cmd,
 				"matcher": "execute_command|write_to_file|replace_in_file",
-				"timeout": 10,
+				"timeout": gateHookTimeoutSec,
 			},
 		},
 	}
