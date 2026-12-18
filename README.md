@@ -1292,8 +1292,10 @@ The server reads extra environment variables from `~/.armis/plugins/armis-appsec
 # the Armis AppSec MCP is enabled. Run with sudo to scan all user profiles.
 armis-cli agent-detection
 
-# Install a git pre-commit hook that blocks commits unless scanning passed.
-# Use --fail-open to warn instead of block, or --remove to uninstall.
+# Install a git pre-commit hook that blocks commits with HIGH/CRITICAL findings.
+# A commit the scan can't check (offline, no credentials) goes through with a
+# warning; APPSEC_HOOK_STRICT=1 blocks it. Use --fail-open to warn about
+# findings instead of blocking, or --remove to uninstall.
 armis-cli hook init
 
 # Generate a shell completion script (bash, zsh, fish, PowerShell).
