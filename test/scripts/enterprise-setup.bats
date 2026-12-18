@@ -325,6 +325,27 @@ EOF
     [[ "$output" == *"server did not start"* ]]
 }
 
+@test "a failing Knowledge server fails the knowledge row, not the editors" {
+    make_clients
+    cat > "$T/doctor.json" <<'EOF'
+{"checks":[{"component":"scanner","editor":"Cursor","name":"Cursor","status":"ok","detail":"ok"},
+{"component":"knowledge prod","name":"live handshake","status":"fail","detail":"server exited: {\"detail\":\"invalid_client_credentials\"}"},
+{"component":"knowledge","editor":"Cursor","name":"Cursor launch","status":"fail","detail":"same launch command as above","remediation":"See the check above"}]}
+EOF
+    export STUB_DOCTOR_JSON="$T/doctor.json" STUB_DOCTOR_EXIT=1
+    setup_run --only cursor --report "$T/out.json"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"not enabled for Knowledge"* ]]
+    [[ "$output" != *"same launch command"* ]]
+    /usr/bin/python3 - "$T/out.json" <<'EOF'
+import json, sys
+rows = {c["component"]: c for c in json.load(open(sys.argv[1]))["components"]}
+assert rows["cursor"]["verified"] == "ok", rows["cursor"]
+assert rows["knowledge"]["verified"] == "fail", rows["knowledge"]
+EOF
+    ls "$LOG_DIR"/doctor-*.json
+}
+
 @test "missing Python is a warning with exit 1 and no registration" {
     make_clients
     export ARMIS_EXTRA_PATH="$STUBS" ARMIS_INSTALL_PYTHON=0
@@ -1324,13 +1345,21 @@ wpad_on() { # wpad_on SEARCH_DOMAIN: auto-discovery on, with one DNS search doma
     [[ "$output" == *"cannot continue without Armis API"* ]]
 }
 
-@test "a proxy that wants an NTLM or Kerberos sign-in points to Px or cntlm" {
+@test "a proxy that wants an NTLM sign-in points to cntlm" {
     export ARMIS_PROXY=http://proxy.corp:8080 STUB_CURL_HOSTS="codeload.github.com=56:000:407:" STUB_PROXY_AUTH="Negotiate NTLM"
     make_clients
     setup_run --only cursor
     [ "$status" -eq 1 ]
-    [[ "$output" == *"asks for a Negotiate,NTLM sign-in (HTTP 407)"* ]]
-    [[ "$output" == *"Px, cntlm"* ]]
+    [[ "$output" == *"asks for a sign-in (HTTP 407: Negotiate (Kerberos) or NTLM)"* ]]
+    [[ "$output" == *"run cntlm (brew install cntlm)"* ]]
+}
+
+@test "a proxy that wants only Kerberos points to Px" {
+    export ARMIS_PROXY=http://proxy.corp:8080 STUB_CURL_HOSTS="codeload.github.com=56:000:407:" STUB_PROXY_AUTH=Negotiate
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"(HTTP 407: Negotiate (Kerberos))"*"run Px (pip install px-proxy)"* ]]
 }
 
 @test "a proxy that wants a Basic sign-in suggests credentials in ARMIS_PROXY" {

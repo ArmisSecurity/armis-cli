@@ -1067,7 +1067,23 @@ proxy_signin_problem() {
         *,basic,*)
             echo "the proxy asks for a user name and password (HTTP 407, Basic) for $name. Set ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port> (a service account: it is saved in each developer's ~/.armis/network.env, mode 0600), or ask IT to allow $host without proxy sign-in" ;;
         *)
-            echo "the proxy asks for a ${schemes:-proxy} sign-in (HTTP 407) for $name, which armis-cli and the MCP server cannot answer. Ask IT to allow $host without proxy sign-in, or run a local signing-in proxy (Px, cntlm) and set ARMIS_PROXY to it" ;;
+            echo "the proxy asks for a sign-in (HTTP 407: $(signin_names "$schemes")) for $name, which armis-cli and the MCP server cannot answer. Ask IT to allow $host without proxy sign-in, or run $(signin_helper "$schemes") on the Mac and set ARMIS_PROXY to it" ;;
+    esac
+}
+
+# signin_names SCHEMES: "NTLM or Negotiate (Kerberos)" from "NTLM,Negotiate".
+signin_names() {
+    [ -n "$1" ] || { printf 'no scheme named'; return; }
+    printf '%s' "$1" | sed -e 's/Negotiate/Negotiate (Kerberos)/' -e 's/,/ or /g'
+}
+
+# signin_helper SCHEMES: the local proxy that can answer them on macOS. Px's
+# macOS build has no NTLM, and cntlm has no Kerberos.
+signin_helper() {
+    case ",$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')," in
+        *,ntlm,*) printf 'cntlm (brew install cntlm) with a domain account' ;;
+        *,negotiate,* | *,kerberos,*) printf "Px (pip install px-proxy) with the Mac's Kerberos ticket" ;;
+        *) printf 'a local signing-in proxy (cntlm for NTLM, Px for Kerberos)' ;;
     esac
 }
 
@@ -1992,6 +2008,10 @@ stage_verify() { # stage_verify USER HOME
     with_timeout 300 as_user "$user" "$home" 1 0 "$CLI_BIN" mcp doctor -f json $deep $bundle > "$report" 2> "$LAST_OUT"
     LAST_RC=$?
     show_out "$LAST_OUT"
+    if cp "$report" "$LOG_DIR/doctor-$user-$RUN_TS.json" 2> /dev/null; then
+        chmod 644 "$LOG_DIR/doctor-$user-$RUN_TS.json"
+        log "[$user] mcp doctor report: $LOG_DIR/doctor-$user-$RUN_TS.json"
+    fi
     if [ -n "$bdir" ]; then
         # Read as the user: bdir is theirs, and root following a planted symlink
         # would copy a file only root can read into LOG_DIR.
@@ -2007,13 +2027,28 @@ stage_verify() { # stage_verify USER HOME
         rec "$user" mcp-server verified fail
         rec "$user" mcp-server action "mcp doctor produced no report; run 'armis-cli mcp doctor' as $user"
     else
+        # Knowledge is a second server in the same editors: its failures go on a
+        # knowledge row so an editor whose armis-appsec works is not marked failed.
+        local k_seen=0 k_state=ok k_action="" k_root=0
         while IFS=$'\037' read -r comp editor name status detail fix; do
             [ -n "$comp" ] || continue
             client=""
             [ -z "$editor" ] || client=$(client_from_doctor "$editor")
+            case $comp in knowledge*) k_seen=1 ;; esac
             case $status in ok | info) continue ;; esac
             c=warn
             [ "$status" = fail ] && c=fail
+            case $comp in
+                knowledge*)
+                    [ "$k_state" = fail ] || k_state=$c
+                    # The editor-less check names the cause; editor checks only point back to it.
+                    if [ -z "$k_action" ] || { [ -z "$editor" ] && [ "$k_root" = 0 ]; }; then
+                        k_action=$(knowledge_action "$name" "$detail" "$fix")
+                        [ -n "$editor" ] || k_root=1
+                    fi
+                    continue
+                    ;;
+            esac
             if [ -n "$client" ]; then
                 if in_list "$client" "$CLIENT_LIST" && ! install_failed "$user" "$client"; then
                     rec "$user" "$client" verified "$c"
@@ -2024,6 +2059,12 @@ stage_verify() { # stage_verify USER HOME
                 rec "$user" mcp-server action "$(doctor_action "$name" "$detail" "$fix")"
             fi
         done < "$WORK/doctor.$user.tsv"
+        if [ "$k_seen" = 1 ]; then
+            rec "$user" knowledge detected yes
+            rec "$user" knowledge installed ok
+            rec "$user" knowledge verified "$k_state"
+            [ -z "$k_action" ] || rec "$user" knowledge action "$k_action"
+        fi
     fi
     for client in $CLIENT_LIST; do
         in_list "$client" "$ALL_CLIENTS" || continue
@@ -2044,6 +2085,16 @@ doctor_action() {
     [ -z "$3" ] || t="$t. $3"
     if [ "${#t}" -gt 300 ]; then t="${t:0:297}..."; fi
     printf '%s' "$t"
+}
+
+# knowledge_action NAME DETAIL REMEDIATION: action text for a failing Knowledge check.
+knowledge_action() {
+    case $2 in
+        *invalid_client_credentials*)
+            printf '%s' "Armis Knowledge rejected the client ID and secret (invalid_client_credentials): this API client is not enabled for Knowledge. Ask Armis to enable it; armis-appsec does not depend on it"
+            ;;
+        *) doctor_action "Knowledge $1" "$2" "$3" ;;
+    esac
 }
 
 install_failed() { # install_failed USER CLIENT
