@@ -2122,9 +2122,9 @@ function Get-ProxySigninProblem {
     if (@($Schemes -split ',') -contains 'Basic') {
         return "the proxy asks for a user name and password (HTTP 407, Basic) for $Name. Set ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port> (a service account: it is saved in each developer's %USERPROFILE%\.armis\network.env, readable only by them and administrators), or ask IT to allow $HostName without proxy sign-in"
     }
-    $what = 'proxy'
-    if ($Schemes) { $what = $Schemes }
-    return "the proxy asks for a $what sign-in (HTTP 407) for $Name, which armis-cli and the MCP server cannot answer. Ask IT to allow $HostName without proxy sign-in, or run a local signing-in proxy (Px, cntlm) and set ARMIS_PROXY to it"
+    $names = 'no scheme named'
+    if ($Schemes) { $names = ($Schemes -replace 'Negotiate', 'Negotiate (Kerberos)') -replace ',', ' or ' }
+    return "the proxy asks for a sign-in (HTTP 407: $names) for $Name, which armis-cli and the MCP server cannot answer. Ask IT to allow $HostName without proxy sign-in, or run Px (pip install px-proxy), which signs in to the proxy with the developer's Windows login, and set ARMIS_PROXY to it"
 }
 
 # Get-HostDiagnosis NAME URL PROBE: '' when PROBE reached URL, else a
@@ -3142,6 +3142,15 @@ function Test-SignInPending {
     return ($a -eq 'warn')
 }
 
+# Format-KnowledgeAction NAME DETAIL REMEDIATION: action text for a failing Knowledge check.
+function Format-KnowledgeAction {
+    param([string]$Name, [string]$Detail, [string]$Fix)
+    if ($Detail -match 'invalid_client_credentials') {
+        return 'Armis Knowledge rejected the client ID and secret (invalid_client_credentials): this API client is not enabled for Knowledge. Ask Armis to enable it; armis-appsec does not depend on it'
+    }
+    return (Format-DoctorAction "Knowledge $Name" $Detail $Fix)
+}
+
 # Format-DoctorAction NAME DETAIL REMEDIATION: one-line action text, capped in length.
 function Format-DoctorAction {
     param([string]$Name, [string]$Detail, [string]$Fix)
@@ -3239,6 +3248,11 @@ function Invoke-VerifyStage {
     $reportFile = Join-Path $script:Work "doctor.$($script:Seq).json"
     Invoke-AsUser -User $User -File $script:CliBin -Arguments $doctorArgs -Creds -OutFile $reportFile -TimeoutSec 300
     Show-Output $script:LastOut
+    if (Test-Path -LiteralPath $reportFile -PathType Leaf) {
+        $keep = Join-Path $script:LogDir "doctor-$n-$($script:RunTs).json"
+        Copy-Item -LiteralPath $reportFile -Destination $keep -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $keep) { Write-SetupLog "[$n] mcp doctor report: $keep" }
+    }
     if ($bundleFile) {
         $dest = Join-Path $script:LogDir "doctor-$n-$($script:RunTs).zip"
         $item = Get-Item -LiteralPath $bundleFile -Force -ErrorAction SilentlyContinue
@@ -3259,8 +3273,16 @@ function Invoke-VerifyStage {
     } else {
         $checks = @()
         if ($doc.PSObject.Properties['checks']) { $checks = @($doc.checks | Where-Object { $_ }) }
+        # Knowledge is a second server in the same editors: its failures go on a
+        # knowledge row so an editor whose armis-appsec works is not marked failed.
+        $kSeen = $false
+        $kState = 'ok'
+        $kAction = ''
+        $kRoot = $false
         foreach ($c in $checks) {
             if (-not $c.component) { continue }
+            $isKnowledge = ([string]$c.component) -like 'knowledge*'
+            if ($isKnowledge) { $kSeen = $true }
             $status = [string]$c.status
             if ($status -in @('ok', 'info')) { continue }
             $editor = ''
@@ -3271,6 +3293,15 @@ function Invoke-VerifyStage {
             if ($status -eq 'fail') { $v = 'fail' }
             $fix = ''
             if ($c.PSObject.Properties['remediation']) { $fix = [string]$c.remediation }
+            if ($isKnowledge) {
+                if ($kState -ne 'fail') { $kState = $v }
+                # The editor-less check names the cause; editor checks only point back to it.
+                if (-not $kAction -or (-not $editor -and -not $kRoot)) {
+                    $kAction = Format-KnowledgeAction ([string]$c.name) ([string]$c.detail) $fix
+                    if (-not $editor) { $kRoot = $true }
+                }
+                continue
+            }
             $action = Format-DoctorAction ([string]$c.name) ([string]$c.detail) $fix
             if ($client) {
                 if ($script:ClientList -contains $client -and -not (Test-InstallFailed $n $client)) {
@@ -3281,6 +3312,12 @@ function Invoke-VerifyStage {
                 Add-Result $n mcp-server verified $v
                 Add-Result $n mcp-server action $action
             }
+        }
+        if ($kSeen) {
+            Add-Result $n knowledge detected yes
+            Add-Result $n knowledge installed ok
+            Add-Result $n knowledge verified $kState
+            if ($kAction) { Add-Result $n knowledge action $kAction }
         }
     }
     foreach ($client in $script:ClientList) {

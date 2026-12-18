@@ -66,7 +66,7 @@ BeforeAll {
     }
 
     function Get-Report {
-        $f = @(Get-ChildItem -LiteralPath $script:LogDirT -Filter '*.json' -ErrorAction SilentlyContinue)
+        $f = @(Get-ChildItem -LiteralPath $script:LogDirT -Filter 'enterprise-setup-*.json' -ErrorAction SilentlyContinue)
         if (-not $f.Count) { return $null }
         return ([IO.File]::ReadAllText($f[0].FullName) | ConvertFrom-Json)
     }
@@ -956,6 +956,27 @@ Describe 'enterprise-setup.ps1' {
             (Get-Row cursor).Action | Should -Match 'config: broken. reinstall'
         }
 
+        It 'a failing Knowledge server fails the knowledge row, not the editors' {
+            New-Client
+            $script:Stub.DoctorJson = '{"checks":[' +
+                '{"component":"editor","editor":"Cursor","name":"config","status":"ok","detail":"ok"},' +
+                '{"component":"knowledge","name":"Knowledge server","status":"fail","detail":"Authentication failed: invalid client_id/client_secret (HTTP 401) - body: {\"detail\":\"invalid_client_credentials\"}"},' +
+                '{"component":"knowledge","editor":"Cursor","name":"Knowledge in Cursor","status":"fail","detail":"server did not start","remediation":"see the Knowledge server check"}]}'
+            (Invoke-Setup).Code | Should -Be 2
+            (Get-Row cursor).Verified | Should -Be 'ok'
+            (Get-Row knowledge).Verified | Should -Be 'fail'
+            (Get-Row knowledge).Action | Should -Match 'not enabled for Knowledge. Ask Armis to enable it'
+            @(Get-ChildItem $script:LogDirT -Filter 'doctor-dev-*.json').Count | Should -Be 1
+        }
+
+        It 'a passing Knowledge server gets an ok knowledge row' {
+            New-Client
+            $script:Stub.DoctorJson = '{"checks":[{"component":"knowledge","name":"Knowledge server","status":"ok","detail":"ok"}]}'
+            (Invoke-Setup).Code | Should -Be 0
+            (Get-Row knowledge).Verified | Should -Be 'ok'
+            (Get-Row cursor).Verified | Should -Be 'ok'
+        }
+
         It 'a user with no detected client is not checked by mcp doctor' {
             (Invoke-Setup).Code | Should -Be 0
             @($script:Calls | Where-Object { $_.Args -contains '-f' }).Count | Should -Be 0
@@ -1084,7 +1105,7 @@ Describe 'enterprise-setup.ps1' {
             $r.All | Should -Not -Match $script:Secret
             $r.Log | Should -Not -Match $script:Secret
             $r.Log | Should -Match 'ARMIS_CLIENT_SECRET=\*\*\*'
-            [IO.File]::ReadAllText(@(Get-ChildItem $script:LogDirT -Filter *.json)[0].FullName) | Should -Not -Match $script:Secret
+            foreach ($j in @(Get-ChildItem $script:LogDirT -Filter *.json)) { [IO.File]::ReadAllText($j.FullName) | Should -Not -Match $script:Secret }
             @($script:Calls | Where-Object { ($_.Args -join ' ') -match $script:Secret }).Count | Should -Be 0
             @($script:Calls | Where-Object { $_.SecretInEnv }).Count | Should -Be 0
             @($script:Calls | Where-Object { $_.Creds } | ForEach-Object { $_.Args[0] } | Sort-Object -Unique) | Should -Be @('auth', 'install', 'mcp')
@@ -1441,7 +1462,7 @@ Describe 'enterprise-setup.ps1' {
             (Get-Report).proxy | Should -Be 'http://***@proxy.corp:8080'
             $r.All | Should -Not -Match 'Pr0xyPass'
             $r.Log | Should -Not -Match 'Pr0xyPass'
-            [IO.File]::ReadAllText(@(Get-ChildItem $script:LogDirT -Filter *.json)[0].FullName) | Should -Not -Match 'Pr0xyPass'
+            foreach ($j in @(Get-ChildItem $script:LogDirT -Filter *.json)) { [IO.File]::ReadAllText($j.FullName) | Should -Not -Match 'Pr0xyPass' }
         }
 
         It 'HTTPS_PROXY from the environment wins over the Windows settings' {
@@ -1635,12 +1656,21 @@ Describe 'enterprise-setup.ps1' {
             (Invoke-Setup).Code | Should -Be 3
         }
 
-        It 'a proxy that wants an NTLM or Kerberos sign-in points to Px or cntlm' {
+        It 'a proxy that wants an NTLM or Kerberos sign-in points to Px' {
             $script:ProxyUrl = 'http://proxy.corp:8080'
             $script:ProxyNoProxy = ''
             $d = Get-HostDiagnosis 'Armis API' 'https://moose.armis.com' ([pscustomobject]@{ Stage = 'connect'; Code = 0; ConnectCode = 407; ProxyAuth = 'NTLM,Negotiate'; ContentType = ''; Issuer = ''; Error = '' })
-            $d | Should -Match 'NTLM,Negotiate sign-in \(HTTP 407\)'
-            $d | Should -Match 'Px, cntlm'
+            $d | Should -Match 'sign-in \(HTTP 407: NTLM or Negotiate \(Kerberos\)\)'
+            $d | Should -Match "run Px \(pip install px-proxy\), which signs in to the proxy with the developer's Windows login"
+            $d | Should -Not -Match 'cntlm'
+        }
+
+        It 'a proxy that names no sign-in scheme still points to Px' {
+            $script:ProxyUrl = 'http://proxy.corp:8080'
+            $script:ProxyNoProxy = ''
+            $d = Get-HostDiagnosis 'Armis API' 'https://moose.armis.com' ([pscustomobject]@{ Stage = 'connect'; Code = 0; ConnectCode = 407; ProxyAuth = ''; ContentType = ''; Issuer = ''; Error = '' })
+            $d | Should -Match 'HTTP 407: no scheme named'
+            $d | Should -Match 'run Px'
         }
 
         It 'a proxy that wants a Basic sign-in suggests credentials in ARMIS_PROXY' {
