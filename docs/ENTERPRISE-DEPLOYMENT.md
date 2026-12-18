@@ -286,6 +286,8 @@ The Armis agent hooks block an agent's `git commit`, `git push` and `gh pr creat
 - Only Armis entries are removed. The user's other hooks, the MCP server and its tools stay.
 - The choice is kept by `armis-cli mcp update` and `mcp doctor --fix`.
 
+A commit goes ahead when the agent scanned the staged changes first. Otherwise, with MCP server 1.4.3 or later, the hook scans them itself, so the rules are the same as for the [commit gate](#commit-gate): HIGH or CRITICAL findings block the commit, and the agent sees them; a clean scan lets it through. When the scan cannot run (no network, credentials missing or rejected, the MCP server does not start), the commit goes through with a warning. With `APPSEC_HOOK_STRICT=1` in the environment the editor starts with, it is blocked. A push or pull request still needs an earlier scan. With MCP server 1.4.2 and earlier, an unscanned commit is always blocked until the agent scans.
+
 With agent hooks off and no [commit gate](#commit-gate), nothing blocks an unscanned commit. The script then reports a `commit-gate` warning (exit 1): `ARMIS_AGENT_HOOKS=off and ARMIS_HOOK_ENABLE=0: nothing blocks a commit, push or pull request that was not scanned`. Set `ARMIS_HOOK_ENABLE=1` with `ARMIS_HOOK_REPOS` to keep a gate in Git itself.
 
 ### Region eu1
@@ -404,7 +406,7 @@ The hook runs the MCP server's own pre-commit script. A commit goes ahead when t
 
 MCP server 1.4.2 and earlier only warn when the changes were not scanned. `ARMIS_HOOK_FAIL_OPEN=1` makes the hook warn about findings instead of blocking. `git commit --no-verify` skips the hook, as for any Git hook.
 
-When the MCP server is missing at `hook init` time, the hook runs `armis-cli scan repo . --changed=staged --fail-on HIGH` instead. That hook also blocks when the scan cannot run.
+When the MCP server is missing at `hook init` time, the hook runs `armis-cli scan repo . --changed=staged --fail-on HIGH` instead, with the same results. With armis-cli 1.29 and earlier, that hook also blocks when the scan cannot run; run `armis-cli hook init` again in the repository after upgrading.
 
 ## Results and exit codes
 
