@@ -39,19 +39,19 @@ A client that is not installed is reported as `skip (not installed)` and is not 
   - `moose.armis.com` (`eu.moose.armis.com` for region `eu1`)
   - `github.com` and `raw.githubusercontent.com`. Set `ARMIS_INSTALLER_URL` to an internal mirror of `scripts/install.sh` if you cannot reach `raw.githubusercontent.com`.
 - A proxy or TLS inspection is supported through `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (upper or lower case) and `SSL_CERT_FILE` (a PEM file with your root CA). The script passes them, and `ARMIS_API_URL` when set (it must be an `https://` URL), to `curl` and to every armis-cli command.
-- armis-cli 1.27.0 or later. The script reads the `install --format json` report and uses `--rotate-credentials`, and it exits 3 when `ARMIS_CLI_VERSION` is older.
+- armis-cli 1.30.0 or later. The script reads the `install --format json` report and uses `--rotate-credentials`, and it exits 3 when `ARMIS_CLI_VERSION` is older. Older releases don't write `ARMIS_REGION` and `APPSEC_API_URL` into an existing MCP `.env`, so their MCP servers in region `eu1` call the US API.
 
 ## Quick start
 
 ```bash
 # Interactive, as the developer
-ARMIS_CLI_VERSION=1.27.0 ARMIS_CLIENT_ID=... ARMIS_CLIENT_SECRET=... ./scripts/enterprise-setup.sh
+ARMIS_CLI_VERSION=1.30.0 ARMIS_CLIENT_ID=... ARMIS_CLIENT_SECRET=... ./scripts/enterprise-setup.sh
 
 # See what would change first
-ARMIS_CLI_VERSION=1.27.0 ./scripts/enterprise-setup.sh --dry-run
+ARMIS_CLI_VERSION=1.30.0 ./scripts/enterprise-setup.sh --dry-run
 
 # From an MDM, as root, for the logged-in user
-sudo ARMIS_CLI_VERSION=1.27.0 ARMIS_CREDENTIALS_FILE=/var/db/armis/credentials \
+sudo ARMIS_CLI_VERSION=1.30.0 ARMIS_CREDENTIALS_FILE=/var/db/armis/credentials \
     ./scripts/enterprise-setup.sh --non-interactive --report /Library/Logs/Armis/last
 ```
 
@@ -79,7 +79,7 @@ Every value can come from the environment, so an MDM can set them as script para
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ARMIS_CLI_VERSION` | none | armis-cli release to install, `1.27.0` or later. The installer is fetched from the same tag. |
+| `ARMIS_CLI_VERSION` | none | armis-cli release to install, `1.30.0` or later. The installer is fetched from the same tag. |
 | `ARMIS_ALLOW_LATEST` | `0` | `1` allows an unpinned install with `--non-interactive`. The script resolves the latest release tag and downloads the installer from that tag, never from `main`. |
 | `ARMIS_MCP_VERSION` | latest | MCP server release to pin. A pin is saved and kept by `armis-cli mcp update` and `armis-cli mcp doctor --fix`. |
 | `ARMIS_TENANT_ID` | none | Tenant. Required for `sso`. |
