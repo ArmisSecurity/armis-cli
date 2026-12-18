@@ -1,6 +1,6 @@
 # Enterprise deployment
 
-This guide covers rolling out armis-cli and the Armis AppSec MCP server to developer machines from an MDM or by hand. Everything up to [Windows](#windows) is about macOS and `scripts/enterprise-setup.sh`, in deployment order:
+This guide covers rolling out armis-cli and the Armis AppSec MCP server to developer machines from an MDM or by hand. Everything up to [Windows](#windows) is about macOS and `scripts/enterprise-setup.sh`; [Windows](#windows) covers what is different with `scripts/enterprise-setup.ps1`. In deployment order:
 
 1. [Before you start](#before-you-start): what IT prepares (network, proxy, TLS inspection, versions, credentials).
 2. [Run it](#run-it): by hand, then from Jamf, Kandji or Intune for macOS.
@@ -8,6 +8,7 @@ This guide covers rolling out armis-cli and the Armis AppSec MCP server to devel
 4. [Results and exit codes](#results-and-exit-codes): the matrix and the JSON report.
 5. [Uninstall and rollback](#uninstall-and-rollback).
 6. [Troubleshooting](#troubleshooting), by symptom.
+7. [Windows](#windows): Intune, the Windows proxy settings, TLS inspection, application control.
 
 Reference: [Flags](#flags), [Configuration](#configuration), [Supported clients](#supported-clients), [What changes on disk](#what-changes-on-disk).
 
@@ -503,4 +504,120 @@ The exit code of that run is 1. Fixing the Junie file and re-running turns the r
 
 ## Windows
 
-A Windows version of this setup, `scripts/enterprise-setup.ps1`, is in progress. Its guide will be added here.
+`scripts/enterprise-setup.ps1` is the Windows version. It takes the same settings, runs the same stages, and writes the same matrix, JSON report and exit codes as the macOS script. This section covers only what is different.
+
+### Before you start on Windows
+
+- **Machines.**
+  - Windows 10 1809 (build 17763) or later, or Windows 11, on x64. armis-cli is not released for Windows on Arm, so on ARM64 the script reports that it cannot install armis-cli (exit 2).
+  - Windows PowerShell 5.1, which ships with Windows, or PowerShell 7.
+  - 500 MB free on the volume that holds `ARMIS_INSTALL_DIR`.
+  - Python 3.11 or later, or the script installs a private one (see [Python](#python)).
+- **Git for Windows for Claude Code.** Claude Code starts the MCP server and runs the agent hooks with Git's `bash.exe`. A developer with Claude Code but without Git for Windows gets a `git-bash` warning (exit 1).
+- **Network.** The same hosts as in [Network](#network). As SYSTEM, the script downloads armis-cli and the private Python itself (`github.com`, `raw.githubusercontent.com`, `release-assets.githubusercontent.com`). Everything else is reached by armis-cli and the MCP server, running as each developer.
+- **Proxy.** The script reads the Windows proxy settings (Settings > Network & internet > Proxy) of the first user it configures. When Group Policy makes proxy settings per machine (`ProxySettingsPerUser=0`), it reads the machine's settings instead. See [Proxy on Windows](#proxy-on-windows).
+- **TLS inspection.** Deploy the inspecting CA to **Local Computer > Trusted Root Certification Authorities**, for example with an Intune trusted certificate profile for the device. armis-cli and the MCP server use the Windows certificate store. A CA deployed only to each user's store is enough for them, but not for the downloads the script makes as SYSTEM (see [TLS inspection on Windows](#tls-inspection-on-windows)).
+- **Application control.** If WDAC or AppLocker enforce script rules, see [Application control](#application-control).
+
+### Run it on Windows
+
+By hand, as the developer, from PowerShell:
+
+```powershell
+# See what would change; writes nothing
+$env:ARMIS_CLI_VERSION = '1.30.0'; $env:ARMIS_MCP_VERSION = '1.4.3'; $env:ARMIS_REGION = 'eu1'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\enterprise-setup.ps1 -DryRun
+
+# Install
+$env:ARMIS_CREDENTIALS_FILE = "$HOME\armis-setup\credentials"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\enterprise-setup.ps1
+```
+
+Run as a developer, armis-cli goes to `%LOCALAPPDATA%\armis-cli`, and logs go to `%LOCALAPPDATA%\Armis\Logs`. Only that account is configured. `-Help` shows every setting.
+
+The flags are the ones in [Flags](#flags), written PowerShell's way: `-DryRun`, `-Uninstall`, `-NonInteractive`, `-Only a,b`, `-Skip a,b`, `-Report PATH`, `-Bundle`, `-Verbose`, `-Help`.
+
+**From Intune**, the script runs as SYSTEM:
+
+- It configures every user signed in to the PC, or the signed-in accounts among `ARMIS_TARGET_USERS`. A listed user who is not signed in is reported, because as SYSTEM the script can only act for a user who has a session. Run it while developers are signed in.
+- Each step in a developer's profile runs as that developer, in their session.
+- armis-cli goes to `%ProgramFiles%\armis-cli`, and logs and reports go to `%ProgramData%\Armis\Logs`.
+- **Settings.** An Intune platform script takes no parameters, so edit the defaults in the configuration block of your copy. Every setting is `$c.NAME = Get-Setting 'NAME' '<default>'`. For example: `$c.ARMIS_REGION = Get-Setting 'ARMIS_REGION' 'eu1'`. Do not put the client secret there.
+- **Add it as a platform script** (Devices > Scripts and remediations > Platform scripts):
+  - Run this script using the logged on credentials: **No**, so it runs as SYSTEM.
+  - Run script in 64-bit PowerShell host: **Yes**. The script restarts itself in 64-bit PowerShell if it is started in 32-bit.
+  - Enforce script signature check: **Yes** only if you sign the script (see [Application control](#application-control)).
+- Intune reports any exit code other than 0 as a failure. Read the JSON report for the reason. To run the script again later, for example after new developers sign in, use it as the remediation script of an Intune remediation.
+
+### Proxy on Windows
+
+The order is the one in [Proxy and TLS inspection](#proxy-and-tls-inspection), with the Windows proxy settings in place of the macOS ones:
+
+- **A PAC file** (the "Use setup script" address) is evaluated by Windows' own proxy engine (WinHTTP) for each host in [Network](#network). The fallback rules are the same: the first `DIRECT` entry, or the first proxy that accepts a connection within 3 seconds.
+- **A static proxy** ("Use a proxy server"): the `https=` entry of a per-protocol value, otherwise the `http=` entry or the single address. The bypass list becomes `NO_PROXY`. `*.corp` becomes `.corp`, and `<local>` and other wildcards are left out.
+- **Automatically detect settings (WPAD)**: the PAC file from DHCP (option 252), then `http://wpad.<domain>/wpad.dat` for the DNS search domains, the primary DNS suffix and each adapter's suffix, with the same limits as on macOS.
+
+`proxy_source` in the report is `Windows proxy settings` for a static proxy. The proxy is saved in `%USERPROFILE%\.armis\network.env`, readable only by the developer, SYSTEM and Administrators. armis-cli and the MCP server use it only while it can be reached, as on macOS.
+
+### TLS inspection on Windows
+
+As SYSTEM, the script trusts only the machine's root CAs. armis-cli and the MCP server run as each developer, so they also trust the CAs in that developer's own store. When SYSTEM does not trust a host's certificate, the script checks it again as each signed-in developer:
+
+- **Every developer trusts it, and only their tools use the host** (the Armis API, `codeload.github.com`, `pypi.org`, `files.pythonhosted.org`, `s3.amazonaws.com`): the host passes.
+- **Every developer trusts it, but the script downloads from the host as SYSTEM** (the GitHub hosts): `the TLS certificate for <host> is issued by "<CA>", which the signed-in users trust but this PC (SYSTEM) does not`. Deploy the CA to Local Computer, not only to users.
+- **Nobody trusts it**: `... which this PC does not trust`, as on macOS. If only some developers trust it, the row names the others.
+
+### Application control
+
+When WDAC or AppLocker enforce script rules, PowerShell runs untrusted scripts in ConstrainedLanguage mode. The script cannot work in that mode. It stops at once with exit 3 and says so:
+
+```text
+[armis-setup] ERROR: PowerShell runs this script in ConstrainedLanguage mode, which application control (WDAC or AppLocker) imposes on scripts it does not trust. ...
+```
+
+To run it under application control:
+
+- **Sign `enterprise-setup.ps1`** with a code-signing certificate your policy trusts, after you edit its settings. Then upload the signed file to Intune.
+- **Or allow it by publisher or hash, not by path.** The script runs a copy of itself from `%ProgramData%\Armis\setup-<id>` for the steps it carries out as each developer. A path rule would not cover that copy.
+- At start, the script also compiles a small C# helper. It uses the helper to run commands in each developer's session and to evaluate PAC files. If the policy blocks code compiled at run time, the script stops with exit 3 and names the cause. Allow it in the policy. Or set `ARMIS_PROXY`, or `none`, and run the script as each developer instead of as SYSTEM, which needs no helper.
+
+### What is different on disk
+
+- **No shell profile.** The script sets **user environment variables** instead:
+  - `ARMIS_TENANT_ID`, `ARMIS_REGION`, and `ARMIS_DEFAULT_AUTH_METHOD` (sso).
+  - In the user's `PATH`: `%ProgramFiles%\armis-cli` at the end, when it is not on the machine `PATH`. The private Python at the front, when the script installed one, so that the Microsoft Store `python.exe` aliases do not take its place.
+  - What it set is recorded in `HKCU\Software\Armis\EnterpriseSetup`, so uninstall removes only that.
+  - Programs started afterwards see the new values; running editors need a restart. The proxy is never put there.
+- **Client files.** As in [Supported clients](#supported-clients), with `%APPDATA%` in place of `~/Library/Application Support`:
+  - VS Code: `%APPDATA%\Code\User\mcp.json`, and Insiders: `%APPDATA%\Code - Insiders\User\mcp.json`.
+  - Zed: `%APPDATA%\Zed\settings.json`.
+  - Claude Desktop: `%APPDATA%\Claude\claude_desktop_config.json`.
+  - Roo Code, and Cline's hooks: under `%APPDATA%\Code\User\globalStorage`.
+  - Every other client: the same path under `%USERPROFILE%`, such as `%USERPROFILE%\.cursor\mcp.json`.
+- **Private Python:** `%USERPROFILE%\.armis\python`.
+- **Credentials file.** Instead of mode `0600`, the file must be owned by the account running the script, SYSTEM or Administrators, and be readable only by that account, SYSTEM and Administrators. For example, `C:\ProgramData\Armis\credentials`, created by an administrator:
+
+  ```powershell
+  icacls C:\ProgramData\Armis\credentials /setowner "*S-1-5-32-544"
+  icacls C:\ProgramData\Armis\credentials /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F"
+  ```
+
+  A file that another account can read is refused: `... is readable by <account>; only the account running this script, SYSTEM and Administrators may read it`.
+- **Uninstall** (`-Uninstall -NonInteractive`) also removes the user environment variables and `PATH` entries the script set. `ARMIS_REMOVE_CLI=1`, as SYSTEM, deletes `%ProgramFiles%\armis-cli\armis-cli.exe`.
+
+### Troubleshooting on Windows
+
+| Symptom | What to do |
+|---|---|
+| `PowerShell runs this script in ConstrainedLanguage mode ...` (exit 3) | Application control does not trust the script. See [Application control](#application-control). |
+| `Windows would not compile or load this script's native helper ...` (exit 3) | Application control blocks code compiled at run time. See [Application control](#application-control). |
+| `<user> is not signed in; as SYSTEM only signed-in users can be configured` | Re-run while that user is signed in. |
+| `only SYSTEM can configure another account` | Run as SYSTEM, or as that user. |
+| `Git for Windows was not found for <user>` | Install Git for Windows. Claude Code needs it for the MCP server and the agent hooks. |
+| `... which the signed-in users trust but this PC (SYSTEM) does not` | The CA is in the users' certificate stores only. Deploy it to Local Computer > Trusted Root Certification Authorities. |
+| `Windows proxy auto-discovery (WPAD) is on, but no PAC file was found` | As on macOS: set `ARMIS_PROXY` if the network needs a proxy. |
+| `armis-cli is not released for Windows on Arm (ARM64)` | Not supported. |
+| `... comes before ... on <user>'s PATH` | Another armis-cli (often from Scoop or WinGet) comes first. Follow the row. |
+| `could not set the user environment variables` | Check that the developer can write `HKCU\Environment`, then re-run. |
+
+The other messages are the same as in [Troubleshooting](#troubleshooting).
