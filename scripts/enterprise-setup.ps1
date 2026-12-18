@@ -761,6 +761,10 @@ function Start-ToolProcess {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    # Windows PowerShell decodes redirected output with the console's OEM code
+    # page, which garbles armis-cli's UTF-8 (non-ASCII user names, paths).
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $psi.StandardErrorEncoding = New-Object Text.UTF8Encoding $false
     foreach ($k in $Env.Keys) {
         if ($null -eq $Env[$k]) { [void]$psi.EnvironmentVariables.Remove($k) } else { $psi.EnvironmentVariables[$k] = [string]$Env[$k] }
     }
