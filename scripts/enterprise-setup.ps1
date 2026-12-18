@@ -47,8 +47,18 @@ param(
     [string]$Report = '',
     [switch]$Bundle,
     [switch]$Verbose,
-    [switch]$Help
+    [switch]$Help,
+    # Internal: run one file operation for Invoke-UserOp and exit.
+    [string]$UserOp = ''
 )
+
+# Application control (WDAC, AppLocker) runs the scripts it does not trust in
+# ConstrainedLanguage mode, where nothing below can run.
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    $why = "PowerShell runs this script in $($ExecutionContext.SessionState.LanguageMode) mode, which application control (WDAC or AppLocker) imposes on scripts it does not trust. Sign enterprise-setup.ps1 with a code-signing certificate the policy trusts, or allow the file by its hash, and run the signed file"
+    if ($UserOp) { Write-Error $why -ErrorAction Continue } else { Write-Output "[armis-setup] ERROR: $why" }
+    exit 3
+}
 
 function Get-Setting {
     param([string]$Name, [string]$Default = '')
@@ -678,7 +688,12 @@ public static class ArmisNative
 '@
 
 function Initialize-Native {
-    if (-not ('ArmisNative' -as [type])) { Add-Type -TypeDefinition $script:NativeSource -Language CSharp }
+    if ('ArmisNative' -as [type]) { return }
+    try {
+        Add-Type -TypeDefinition $script:NativeSource -Language CSharp -ErrorAction Stop
+    } catch {
+        throw "Windows would not compile or load this script's native helper ($(Get-InnerMessage $_.Exception)); application control (WDAC) may block code compiled at run time. Allow it in the policy, or set ARMIS_PROXY (or none) and run the script as each developer instead of as SYSTEM"
+    }
 }
 
 # ---- running commands ------------------------------------------------------
@@ -777,10 +792,7 @@ function Invoke-AsUser {
     $script:LastOut = Join-Path $script:Work "out.$($script:Seq)"
     $who = 'self'
     if ($User) { $who = $User.Name }
-    $shown = @($Arguments)
-    $i = [array]::IndexOf($shown, '-EncodedCommand')
-    if ($i -ge 0 -and $i + 1 -lt $shown.Count) { $shown[$i + 1] = '<file operation>' }
-    Write-SetupVerbose ('as {0}: {1} {2}' -f $who, $File, ($shown -join ' '))
+    Write-SetupVerbose ('as {0}: {1} {2}' -f $who, $File, ($Arguments -join ' '))
     $e = @{}
     foreach ($k in $Env.Keys) { $e[$k] = $Env[$k] }
     if ($User) { $e['PATH'] = Get-ChildPath $User }
@@ -912,6 +924,14 @@ $script:UserOps = @{
             Remove-Item -Path 'HKCU:\Software\Armis' -Force -ErrorAction SilentlyContinue
         }
     }
+    # Not a file operation: the TLS check as the developer, whose certificate
+    # store can trust CAs that SYSTEM's does not.
+    'host-probe'     = {
+        param($Url, $ProxyUrl, $NoProxy)
+        $script:ProxyUrl = $ProxyUrl
+        $script:ProxyNoProxy = $NoProxy
+        Invoke-HostProbe $Url | ConvertTo-Json -Compress
+    }
     'jb-delserver'   = {
         param($Path, $Top, $Key)
         $o = (Remove-JsonComment ([IO.File]::ReadAllText($Path).TrimStart([char]0xFEFF))) | ConvertFrom-Json -ErrorAction Stop
@@ -921,16 +941,6 @@ $script:UserOps = @{
         [IO.File]::WriteAllText($Path, ($o | ConvertTo-Json -Depth 100) + "`n", (New-Object Text.UTF8Encoding $false))
         return 'removed'
     }
-}
-
-# ConvertTo-PsLiteral VALUE: VALUE as a single-quoted PowerShell string.
-function ConvertTo-PsLiteral {
-    param([string]$Value)
-    $v = $Value
-    foreach ($q in @("'", [string][char]0x2018, [string][char]0x2019, [string][char]0x201A, [string][char]0x201B)) {
-        $v = $v.Replace($q, $q + $q)
-    }
-    return "'" + $v + "'"
 }
 
 # Invoke-UserOp USER NAME ARGS: run one of UserOps as USER. Returns an object
@@ -947,18 +957,49 @@ function Invoke-UserOp {
             return [pscustomobject]@{ Ok = $false; Output = $_.Exception.Message }
         }
     }
-    $lits = @($Arguments | ForEach-Object { ConvertTo-PsLiteral ([string]$_) }) -join ', '
-    $code = "`$ErrorActionPreference = 'Stop'`nfunction Remove-JsonComment {`n$(${function:Remove-JsonComment})`n}`n" +
-    "`$a = @($lits)`ntry { `$o = & {`n$sb`n} @a; if (`$null -ne `$o) { [Console]::Out.Write((@(`$o) -join ""``n"")) }; exit 0 }`n" +
-    'catch { [Console]::Error.Write($_.Exception.Message); exit 1 }'
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+    # The arguments go in the environment, which only the developer and
+    # administrators can read, not on the command line.
+    $json = ConvertTo-Json -InputObject ([string[]]@($Arguments | ForEach-Object { [string]$_ })) -Compress
+    $opEnv = @{ ARMIS_SETUP_OP_ARGS = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)) }
     $outFile = Join-Path $script:Work "op.$($script:Seq + 1)"
-    Invoke-AsUser -User $User -File (Get-WindowsPowerShellExe) -OutFile $outFile -TimeoutSec 300 `
-        -Arguments @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+    Invoke-AsUser -User $User -File (Get-WindowsPowerShellExe) -OutFile $outFile -TimeoutSec 300 -Env $opEnv `
+        -Arguments @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Get-OpScript), '-UserOp', $Name)
     if ($script:LastRc -ne 0) {
         return [pscustomobject]@{ Ok = $false; Output = (Get-FileText $script:LastOut).Trim() }
     }
     return [pscustomobject]@{ Ok = $true; Output = (Get-FileText $outFile) }
+}
+
+# Get-OpScript: a copy of this script in the work directory, which signed-in
+# users can read but not change. Application control that trusts this file by
+# signature or hash trusts the copy; code passed with -EncodedCommand it would
+# run in ConstrainedLanguage mode.
+function Get-OpScript {
+    $f = Join-Path $script:Work 'enterprise-setup.ps1'
+    if (-not (Test-Path -LiteralPath $f)) { Copy-Item -LiteralPath $script:ScriptPath -Destination $f -ErrorAction Stop }
+    return $f
+}
+
+# Invoke-UserOpEntry NAME: run the file operation NAME that Invoke-UserOp
+# started, with the arguments it passed in ARMIS_SETUP_OP_ARGS. Writes the
+# result to stdout or the error to stderr; returns the exit code.
+function Invoke-UserOpEntry {
+    param([string]$Name)
+    $ErrorActionPreference = 'Stop'
+    try {
+        if (-not $script:UserOps.ContainsKey($Name)) { throw "unknown file operation '$Name'" }
+        $json = '[]'
+        if ($env:ARMIS_SETUP_OP_ARGS) { $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:ARMIS_SETUP_OP_ARGS)) }
+        Remove-Item Env:ARMIS_SETUP_OP_ARGS -ErrorAction SilentlyContinue
+        $parsed = ConvertFrom-Json -InputObject $json
+        $a = @($parsed | Where-Object { $null -ne $_ })
+        $o = & $script:UserOps[$Name] @a
+        if ($null -ne $o) { [Console]::Out.Write((@($o) -join "`n")) }
+        return 0
+    } catch {
+        [Console]::Error.Write($_.Exception.Message)
+        return 1
+    }
 }
 
 # ---- JSON ------------------------------------------------------------------
@@ -1479,6 +1520,10 @@ function Invoke-Preflight {
     if ($os.Build -lt 17763) { Stop-Setup 3 "Windows build $($os.Build) is not supported (Windows 10 1809 or later is required)" }
     Write-SetupLog ('{0} (build {1}) on {2}, PowerShell {3}' -f $os.Caption, $os.Build, $os.Arch, $PSVersionTable.PSVersion)
 
+    if ($script:IsSystem -and @($script:Users | Where-Object { -not $_.Current }).Count) {
+        try { Initialize-Native } catch { Stop-Setup 3 $_.Exception.Message }
+    }
+
     # Uninstall downloads nothing and writes nothing new.
     if ($script:UninstallMode) { return }
 
@@ -1514,22 +1559,24 @@ function Get-UrlHost {
 
 # Get-SetupHost: the hosts this setup and the tools it installs connect to. A
 # Required host that fails stops the run. The armis-cli download hosts are
-# required only when armis-cli has to be downloaded.
+# required only when armis-cli has to be downloaded. ByUser hosts are reached
+# only by the tools running as each developer; this script downloads from the
+# others itself.
 function Get-SetupHost {
     $download = ($script:Cfg.ARMIS_CLI_VERSION -eq 'latest') -or -not (Test-CliVersion)
     $h = @(
-        [pscustomobject]@{ Name = 'Armis API'; Url = (Get-ApiBase); Required = $true }
-        [pscustomobject]@{ Name = 'GitHub releases'; Url = "https://github.com/$($script:Repo)/releases"; Required = $download }
-        [pscustomobject]@{ Name = 'GitHub release downloads'; Url = 'https://release-assets.githubusercontent.com'; Required = $false }
+        [pscustomobject]@{ Name = 'Armis API'; Url = (Get-ApiBase); Required = $true; ByUser = $true }
+        [pscustomobject]@{ Name = 'GitHub releases'; Url = "https://github.com/$($script:Repo)/releases"; Required = $download; ByUser = $false }
+        [pscustomobject]@{ Name = 'GitHub release downloads'; Url = 'https://release-assets.githubusercontent.com'; Required = $false; ByUser = $false }
     )
     if (-not $script:Cfg.ARMIS_INSTALLER_URL) {
-        $h += [pscustomobject]@{ Name = 'GitHub raw files'; Url = 'https://raw.githubusercontent.com'; Required = $download }
+        $h += [pscustomobject]@{ Name = 'GitHub raw files'; Url = 'https://raw.githubusercontent.com'; Required = $download; ByUser = $false }
     }
     $h += @(
-        [pscustomobject]@{ Name = 'MCP server download'; Url = 'https://codeload.github.com'; Required = $false }
-        [pscustomobject]@{ Name = 'Python packages'; Url = 'https://pypi.org/simple/'; Required = $false }
-        [pscustomobject]@{ Name = 'Python package files'; Url = 'https://files.pythonhosted.org'; Required = $false }
-        [pscustomobject]@{ Name = 'Scan uploads (S3)'; Url = 'https://s3.amazonaws.com'; Required = $false }
+        [pscustomobject]@{ Name = 'MCP server download'; Url = 'https://codeload.github.com'; Required = $false; ByUser = $true }
+        [pscustomobject]@{ Name = 'Python packages'; Url = 'https://pypi.org/simple/'; Required = $false; ByUser = $true }
+        [pscustomobject]@{ Name = 'Python package files'; Url = 'https://files.pythonhosted.org'; Required = $false; ByUser = $true }
+        [pscustomobject]@{ Name = 'Scan uploads (S3)'; Url = 'https://s3.amazonaws.com'; Required = $false; ByUser = $true }
     )
     return $h
 }
@@ -1676,7 +1723,7 @@ function Resolve-PacProxy {
     param([string]$PacUrl)
     $what = "the PAC file at $PacUrl"
     $hosts = @(Get-SetupHost | ForEach-Object { Get-UrlHost $_.Url } | Sort-Object -Unique)
-    $answers = Get-PacAnswer -PacUrl $PacUrl -Hosts $hosts
+    try { $answers = Get-PacAnswer -PacUrl $PacUrl -Hosts $hosts } catch { Stop-Setup 3 $_.Exception.Message }
     $proxies = @()
     $direct = @()
     foreach ($h in $hosts) {
@@ -2074,7 +2121,9 @@ function Get-HostDiagnosis {
 function Test-SetupHost {
     $stop = @()
     foreach ($h in @(Get-SetupHost)) {
-        $problem = Get-HostDiagnosis $h.Name $h.Url (Invoke-HostProbe $h.Url)
+        $probe = Invoke-HostProbe $h.Url
+        $problem = Get-HostDiagnosis $h.Name $h.Url $probe
+        if ($probe.Stage -eq 'tls-untrusted') { $problem = Get-UserTrustDiagnosis $h $probe $problem }
         if (-not $problem) {
             Write-SetupVerbose "reachable: $($h.Url)"
             continue
@@ -2093,6 +2142,41 @@ function Test-SetupHost {
         if ($stop -contains 'GitHub raw files') { $s += ' (ARMIS_INSTALLER_URL can point to an internal copy of the installer)' }
         Stop-Setup 3 "cannot continue without $s; see the network rows"
     }
+}
+
+# Test-UserTrust USER URL: does URL's TLS certificate chain to a root USER
+# trusts? As SYSTEM, Invoke-HostProbe trusts only the machine's roots.
+function Test-UserTrust {
+    param($User, [string]$Url)
+    $r = Invoke-UserOp $User 'host-probe' @($Url, $script:ProxyUrl, $script:ProxyNoProxy)
+    $stage = 'not checked'
+    if ($r.Ok) {
+        try { $stage = [string]($r.Output | ConvertFrom-Json).Stage } catch { $stage = 'unreadable' }
+    }
+    Write-SetupVerbose "[$($User.Name)] TLS check of ${Url}: $stage"
+    return ($stage -eq 'ok')
+}
+
+# Get-UserTrustDiagnosis HOST PROBE PROBLEM: PROBLEM, the diagnosis of a
+# certificate SYSTEM does not trust, rechecked for the signed-in developers.
+# '' when every one of them trusts it and only their tools use HOST.
+function Get-UserTrustDiagnosis {
+    param($HostInfo, $Probe, [string]$Problem)
+    $users = @($script:Users | Where-Object { -not $_.Current })
+    if (-not $script:IsSystem -or -not $users.Count) { return $Problem }
+    $untrusting = @($users | Where-Object { -not (Test-UserTrust $_ $HostInfo.Url) } | ForEach-Object { $_.Name })
+    $h = Get-UrlHost $HostInfo.Url
+    $issuer = $Probe.Issuer
+    if (-not $issuer) { $issuer = 'unknown' }
+    if (-not $untrusting.Count) {
+        if ($HostInfo.ByUser) {
+            Write-SetupVerbose "the certificate for $h is trusted through the signed-in users' certificate stores"
+            return ''
+        }
+        return "the TLS certificate for $h is issued by `"$issuer`", which the signed-in users trust but this PC (SYSTEM) does not, and this script downloads from $h as SYSTEM. Ask IT to deploy that CA to Local Computer, Trusted Root Certification Authorities, not only to users"
+    }
+    if ($untrusting.Count -lt $users.Count) { return "$Problem (not trusted for $($untrusting -join ', '))" }
+    return $Problem
 }
 
 # Write-NetworkEnv USER: save the proxy in %USERPROFILE%\.armis\network.env, or
@@ -3661,6 +3745,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         & (Join-Path $env:SystemRoot 'Sysnative\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @argv
         exit $LASTEXITCODE
     }
+    if ($UserOp) { exit (Invoke-UserOpEntry $UserOp) }
     Invoke-Main @PSBoundParameters
     exit $script:FinalCode
 }

@@ -268,15 +268,18 @@ BeforeAll {
         return 0
     }
 
-    # A file operation as another user: the encoded command really runs, in a
+    # A file operation as another user: the script copy really runs it, in a
     # child PowerShell, unless it edits the registry.
     function Invoke-FakeUserOp {
-        param([string[]]$A, [string]$OutFile, [string]$ErrFile)
-        $code = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($A[[array]::IndexOf($A, '-EncodedCommand') + 1]))
-        $script:UserOpCode.Add($code)
-        if ($code -match 'HKCU:') { [IO.File]::WriteAllText($OutFile, ''); return 0 }
-        $p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $A -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput $OutFile -RedirectStandardError $ErrFile
+        param([string[]]$A, [hashtable]$OpEnv, [string]$OutFile, [string]$ErrFile)
+        if ($A[[array]::IndexOf($A, '-UserOp') + 1] -like 'user-env*') { [IO.File]::WriteAllText($OutFile, ''); return 0 }
+        $env:ARMIS_SETUP_OP_ARGS = $OpEnv['ARMIS_SETUP_OP_ARGS']
+        try {
+            $p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList (ConvertTo-CommandLine $A) -NoNewWindow -Wait -PassThru `
+                -RedirectStandardOutput $OutFile -RedirectStandardError $ErrFile
+        } finally {
+            $env:ARMIS_SETUP_OP_ARGS = $null
+        }
         return $p.ExitCode
     }
 
@@ -309,8 +312,8 @@ BeforeAll {
                 $rc = 99
             }
             $ErrorActionPreference = 'Continue'
-        } elseif ($leaf -in @('powershell', 'pwsh') -and $A -contains '-EncodedCommand') {
-            $rc = Invoke-FakeUserOp $A $outPath "$($script:LastOut).err"
+        } elseif ($leaf -in @('powershell', 'pwsh') -and $A -contains '-UserOp') {
+            $rc = Invoke-FakeUserOp $A $copy $outPath "$($script:LastOut).err"
             $errText = Get-FileText "$($script:LastOut).err"
             if ($outPath -eq $script:LastOut) { $errText = (Get-FileText $outPath) + $errText }
             [IO.File]::WriteAllText($script:LastOut, $errText)
@@ -386,7 +389,6 @@ Describe 'enterprise-setup.ps1' {
         $script:Downloads = New-Object System.Collections.Generic.List[string]
         $script:Dials = New-Object System.Collections.Generic.List[string]
         $script:UserEnvOps = New-Object System.Collections.Generic.List[object]
-        $script:UserOpCode = New-Object System.Collections.Generic.List[string]
         $script:Procs = @()
         $script:Stub = @{
             CliVersion = '1.30.0'; PythonFail = $false; FailTargets = @(); WipeServers = ''; HookWarn = ''; FailExit = 1
@@ -432,6 +434,7 @@ Describe 'enterprise-setup.ps1' {
         Mock Get-DhcpPacUrl { $script:Stub.DhcpPac }
         Mock Get-DnsSearchDomain { $script:Stub.DnsDomains }
         Mock Get-UserProcess { $script:Procs }
+        Mock Initialize-Native { }
         Mock Get-PathOwner { 'CORP\dev' }
         Mock Test-CredentialFileAccess { '' }
         Mock Test-GitBash { $true }
@@ -1689,10 +1692,58 @@ Describe 'enterprise-setup.ps1' {
             [IO.File]::ReadAllText((Join-Path $script:TestUser.Home '.armis/network.env')) | Should -Match 'HTTPS_PROXY=http://jdoe:Pr0xyPass@proxy.corp:8080'
             $r.Log | Should -Not -Match 'Pr0xyPass'
             @(Get-Backup).Count | Should -Be 1
-            $ops = @($script:Calls | Where-Object { $_.Args -contains '-EncodedCommand' })
+            $ops = @($script:Calls | Where-Object { $_.Args -contains '-UserOp' })
             $ops.Count | Should -BeGreaterThan 1
             @($ops | Where-Object { $_.User -ne 'dev' }).Count | Should -Be 0
             @($script:Calls | Where-Object { $_.User -ne 'dev' }).Count | Should -Be 0
+            @($script:Calls | Where-Object { ($_.Args -join ' ') -match 'Pr0xyPass' }).Count | Should -Be 0
+            @($ops | Where-Object { $_.Args[[array]::IndexOf($_.Args, '-File') + 1] -ne (Join-Path $script:Work 'enterprise-setup.ps1') }).Count | Should -Be 0
+        }
+
+        It 'a CA only in the developer''s certificate store passes for the hosts only their tools use' {
+            New-Client
+            $script:Stub.Probes['pypi.org'] = [pscustomobject]@{ Stage = 'tls-untrusted'; Code = 0; ConnectCode = 0; ContentType = ''; Issuer = 'Corp Inspection CA'; Error = 'RemoteCertificateChainErrors' }
+            Mock Invoke-UserOp -ParameterFilter { $Name -eq 'host-probe' } { [pscustomobject]@{ Ok = $true; Output = '{"Stage":"ok"}' } }
+            $r = Invoke-Setup
+            $r.Code | Should -Be 0
+            Get-Row 'network: Python packages' '-' | Should -BeNullOrEmpty
+            Should -Invoke Invoke-UserOp -ParameterFilter { $Name -eq 'host-probe' -and $User.Name -eq 'dev' -and $Arguments[0] -eq 'https://pypi.org/simple/' }
+        }
+
+        It 'a CA the developers trust but SYSTEM does not is still a problem for the downloads SYSTEM makes' {
+            New-Client
+            $script:Stub.Probes['release-assets.githubusercontent.com'] = [pscustomobject]@{ Stage = 'tls-untrusted'; Code = 0; ConnectCode = 0; ContentType = ''; Issuer = 'Corp Inspection CA'; Error = '' }
+            Mock Invoke-UserOp -ParameterFilter { $Name -eq 'host-probe' } { [pscustomobject]@{ Ok = $true; Output = '{"Stage":"ok"}' } }
+            (Invoke-Setup).Code | Should -Be 1
+            (Get-Row 'network: GitHub release downloads' '-').Action | Should -Match 'signed-in users trust but this PC \(SYSTEM\) does not.*Local Computer'
+        }
+
+        It 'a CA nobody trusts is reported as untrusted' {
+            New-Client
+            $script:Stub.Probes['pypi.org'] = [pscustomobject]@{ Stage = 'tls-untrusted'; Code = 0; ConnectCode = 0; ContentType = ''; Issuer = 'Corp Inspection CA'; Error = '' }
+            Mock Invoke-UserOp -ParameterFilter { $Name -eq 'host-probe' } { [pscustomobject]@{ Ok = $true; Output = '{"Stage":"tls-untrusted"}' } }
+            (Invoke-Setup).Code | Should -Be 1
+            (Get-Row 'network: Python packages' '-').Action | Should -Match '"Corp Inspection CA", which this PC does not trust'
+        }
+
+        It 'the TLS check runs as the developer through a real child PowerShell' {
+            New-Client
+            $script:Stub.Probes['pypi.org'] = [pscustomobject]@{ Stage = 'tls-untrusted'; Code = 0; ConnectCode = 0; ContentType = ''; Issuer = 'Corp Inspection CA'; Error = '' }
+            $env:ARMIS_PROXY = 'http://jdoe:Pr0xyPass@127.0.0.1:9'
+            $r = Invoke-Setup @{ Verbose = $true }
+            $r.Code | Should -Be 1
+            $r.Log | Should -Match '\[dev\] TLS check of https://pypi.org/simple/: refused'
+            (Get-Row 'network: Python packages' '-').Action | Should -Match 'Corp Inspection CA'
+            $probe = @($script:Calls | Where-Object { $_.Args -contains 'host-probe' })
+            $probe.Count | Should -Be 1
+            ($probe[0].Args -join ' ') | Should -Not -Match 'Pr0xyPass'
+        }
+
+        It 'a native helper that application control blocks stops the run with the reason' {
+            Mock Initialize-Native { throw 'Windows would not compile or load this script''s native helper (blocked); application control (WDAC) may block code compiled at run time' }
+            $r = Invoke-Setup
+            $r.Code | Should -Be 3
+            (Get-Row preflight '-').Action | Should -Match 'application control'
         }
 
         It 'a target user who is not signed in is reported' {
@@ -1752,18 +1803,55 @@ Describe 'helpers' {
         Start-ToolProcess -User $null -File (Join-Path $TestDrive 'nope.exe') -Cwd $TestDrive -Env @{} -OutPath $out -ErrPath $out -TimeoutSec 5 -Arguments @() | Should -Be 127
     }
 
-    It 'Invoke-AsUser logs a file operation without its encoded payload' {
-        Reset-State
-        $script:Work = $TestDrive
-        $script:VerboseMode = $true
-        Mock Start-ToolProcess { 0 }
-        $old = [Console]::Error
-        [Console]::SetError((New-Object IO.StringWriter))
-        try { Invoke-AsUser -User $null -File 'powershell.exe' -Arguments @('-NoProfile', '-EncodedCommand', 'UABhAHMAcwA=') }
-        finally { [Console]::SetError($old) }
-        $log = $script:LogLines -join "`n"
-        $log | Should -Match '-EncodedCommand <file operation>'
-        $log | Should -Not -Match 'UABhAHMAcwA='
+    It 'Invoke-UserOpEntry runs an operation with the arguments from the environment' {
+        $f = Join-Path $TestDrive "op dir/it's.txt"
+        foreach ($case in @(@($f, "a'b" + [char]0x2018 + "`n" + '"c"'), @($f))) {
+            $env:ARMIS_SETUP_OP_ARGS = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject ([string[]]$case) -Compress)))
+            $name = 'write-private'
+            if ($case.Count -eq 1) { $name = 'remove' }
+            $old = [Console]::Out
+            [Console]::SetOut((New-Object IO.StringWriter))
+            try { Invoke-UserOpEntry $name | Should -Be 0 } finally { [Console]::SetOut($old) }
+            $env:ARMIS_SETUP_OP_ARGS | Should -BeNullOrEmpty
+        }
+        Test-Path -LiteralPath $f | Should -BeFalse
+    }
+
+    It 'Invoke-UserOpEntry writes what an operation returns and fails an unknown one' {
+        $env:ARMIS_SETUP_OP_ARGS = $null
+        $out = New-Object IO.StringWriter
+        $err = New-Object IO.StringWriter
+        $oldOut = [Console]::Out
+        $oldErr = [Console]::Error
+        [Console]::SetOut($out)
+        [Console]::SetError($err)
+        try {
+            Invoke-UserOpEntry 'nope' | Should -Be 1
+            $script:UserOps['echo-test'] = { param($A, $B) "$A|$B" }
+            $env:ARMIS_SETUP_OP_ARGS = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('["x",""]'))
+            Invoke-UserOpEntry 'echo-test' | Should -Be 0
+        } finally {
+            [Console]::SetOut($oldOut)
+            [Console]::SetError($oldErr)
+            $script:UserOps.Remove('echo-test')
+        }
+        $err.ToString() | Should -Match "unknown file operation 'nope'"
+        $out.ToString() | Should -Be 'x|'
+    }
+
+    It 'Initialize-Native names application control when the helper cannot be compiled' {
+        if ('ArmisNative' -as [type]) { Set-ItResult -Skipped -Because 'the helper is already loaded'; return }
+        Mock Add-Type { throw 'Code integrity blocked it' }
+        { Initialize-Native } | Should -Throw '*Code integrity blocked it*application control*'
+    }
+
+    It 'the script stops in ConstrainedLanguage mode and says why' {
+        $ps = (Get-Process -Id $PID).Path
+        $script = (Resolve-Path "$PSScriptRoot/../../scripts/enterprise-setup.ps1").Path
+        $cmd = "`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; & '$script' -DryRun; exit `$LASTEXITCODE"
+        $out = & $ps -NoProfile -NonInteractive -Command $cmd 2>&1
+        $LASTEXITCODE | Should -Be 3
+        ($out -join "`n") | Should -Match 'ConstrainedLanguage mode.*Sign enterprise-setup.ps1'
     }
 
     It 'Protect-Text redacts secrets, bearer tokens and URL credentials' {
@@ -1820,11 +1908,6 @@ Describe 'helpers' {
         Test-NoProxyMatch 'corp.example' | Should -BeTrue
         Test-NoProxyMatch 'exact.example' | Should -BeTrue
         Test-NoProxyMatch 'notexact.example' | Should -BeFalse
-    }
-
-    It 'ConvertTo-PsLiteral survives straight and curly quotes' {
-        $v = "a'b" + [char]0x2018 + 'c' + [char]0x2019 + "d`ne"
-        (& ([scriptblock]::Create((ConvertTo-PsLiteral $v)))) | Should -Be $v
     }
 
     It 'Test-VersionLess compares releases' {
