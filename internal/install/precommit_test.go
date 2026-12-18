@@ -2,6 +2,7 @@ package install
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -288,4 +289,90 @@ func TestBuildPreCommitSectionIgnoresRelativePluginDir(t *testing.T) {
 	if !strings.Contains(section, "armis-cli scan repo") {
 		t.Errorf("hook should fall back to the direct scan:\n%s", section)
 	}
+}
+
+// runHook runs a pre-commit hook made of section followed by a line of the
+// user's own, with PATH set to path, and returns its exit code and output.
+func runHook(t *testing.T, section, path string, env ...string) (int, string) {
+	t.Helper()
+	hook := filepath.Join(t.TempDir(), "pre-commit")
+	body := "#!/bin/sh\n" + section + "echo user-hook-ran\n"
+	if err := os.WriteFile(hook, []byte(body), 0o755); err != nil { //nolint:gosec // executable hook for test
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", hook) //nolint:gosec // test runs the hook it wrote
+	cmd.Env = append([]string{"PATH=" + path}, env...)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return code, string(out)
+}
+
+// A hook left behind after its plugin or armis-cli was removed must not stop
+// every commit in the repository.
+func TestPreCommitSectionWithMissingScanner(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("runs the hook with /bin/sh")
+	}
+	sysPath := "/usr/bin:/bin"
+
+	t.Run("plugin present: its result decides the commit", func(t *testing.T) {
+		pluginDir := setupFakePluginDirWithPreCommit(t)
+		script := filepath.Join(pluginDir, "git-hooks", "pre-commit")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\necho plugin-ran\nexit 7\n"), 0o755); err != nil { //nolint:gosec // executable hook for test
+			t.Fatal(err)
+		}
+		code, out := runHook(t, buildPreCommitSection(pluginDir, PreCommitOpts{}), sysPath)
+		if code != 7 || !strings.Contains(out, "plugin-ran") || strings.Contains(out, "user-hook-ran") {
+			t.Errorf("code=%d out=%q, want the plugin's exit 7 and nothing after it", code, out)
+		}
+	})
+
+	t.Run("plugin removed: commit allowed with a warning", func(t *testing.T) {
+		pluginDir := setupFakePluginDirWithPreCommit(t)
+		section := buildPreCommitSection(pluginDir, PreCommitOpts{})
+		if err := os.RemoveAll(pluginDir); err != nil {
+			t.Fatal(err)
+		}
+		code, out := runHook(t, section, sysPath)
+		if code != 0 || !strings.Contains(out, "Armis AppSec plugin is not installed") || !strings.Contains(out, "hook init --remove") {
+			t.Errorf("code=%d out=%q, want exit 0 and the warning", code, out)
+		}
+		if !strings.Contains(out, "user-hook-ran") {
+			t.Errorf("the rest of the hook did not run: %q", out)
+		}
+	})
+
+	t.Run("plugin removed, strict: commit blocked", func(t *testing.T) {
+		pluginDir := setupFakePluginDirWithPreCommit(t)
+		section := buildPreCommitSection(pluginDir, PreCommitOpts{})
+		if err := os.RemoveAll(pluginDir); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := runHook(t, section, sysPath, "APPSEC_HOOK_STRICT=1"); code != 1 {
+			t.Errorf("code=%d out=%q, want exit 1", code, out)
+		}
+	})
+
+	t.Run("no plugin, armis-cli present: armis-cli decides the commit", func(t *testing.T) {
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "armis-cli"), []byte("#!/bin/sh\necho \"cli-ran $*\"\nexit 5\n"), 0o755); err != nil { //nolint:gosec // executable for test
+			t.Fatal(err)
+		}
+		code, out := runHook(t, buildPreCommitSection(t.TempDir(), PreCommitOpts{}), bin+":"+sysPath)
+		if code != 5 || !strings.Contains(out, "cli-ran scan repo . --changed=staged") {
+			t.Errorf("code=%d out=%q, want armis-cli's exit 5", code, out)
+		}
+	})
+
+	t.Run("no plugin, armis-cli removed: commit allowed with a warning", func(t *testing.T) {
+		code, out := runHook(t, buildPreCommitSection(t.TempDir(), PreCommitOpts{}), t.TempDir()+":"+sysPath)
+		if code != 0 || !strings.Contains(out, "armis-cli is not installed") || !strings.Contains(out, "user-hook-ran") {
+			t.Errorf("code=%d out=%q, want exit 0, the warning and the rest of the hook", code, out)
+		}
+	})
 }

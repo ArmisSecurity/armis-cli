@@ -207,6 +207,15 @@ func DetectGitRoot() string {
 	return strings.TrimSpace(string(out))
 }
 
+// writeMissingScanner writes the hook lines that run when the scanner the hook
+// calls is gone, as after an uninstall that did not remove this hook: the
+// commit goes ahead unless APPSEC_HOOK_STRICT=1, and the lines after this
+// section in the hook still run.
+func writeMissingScanner(sb *strings.Builder, why string) {
+	sb.WriteString(fmt.Sprintf("echo \"Armis: %s, so this commit was not scanned. Run 'armis-cli hook init --remove' to remove this hook.\" >&2\n", why))
+	sb.WriteString("if [ \"${APPSEC_HOOK_STRICT:-0}\" = 1 ]; then exit 1; fi\n")
+}
+
 func buildPreCommitSection(pluginDir string, opts PreCommitOpts) string {
 	var sb strings.Builder
 	sb.WriteString(preCommitMarkerStart)
@@ -227,7 +236,8 @@ func buildPreCommitSection(pluginDir string, opts PreCommitOpts) string {
 		} else {
 			sb.WriteString("# Armis AppSec: security scan verification\n")
 			// armis:ignore cwe:78 reason:pluginPreCommit is pluginDir+hardcoded segments; posixQuote escapes shell metacharacters
-			sb.WriteString(fmt.Sprintf("exec %s\n", posixQuote(pluginPreCommit)))
+			sb.WriteString(fmt.Sprintf("if [ -f %s ]; then\n  exec %s\nfi\n", posixQuote(pluginPreCommit), posixQuote(pluginPreCommit)))
+			writeMissingScanner(&sb, "the Armis AppSec plugin is not installed")
 		}
 	} else {
 		// Fallback: call armis-cli directly
@@ -240,7 +250,8 @@ func buildPreCommitSection(pluginDir string, opts PreCommitOpts) string {
 			sb.WriteString("fi\n")
 		} else {
 			sb.WriteString("# Armis AppSec: security scan\n")
-			sb.WriteString(fmt.Sprintf("exec %s\n", cmd))
+			sb.WriteString(fmt.Sprintf("if command -v armis-cli >/dev/null 2>&1; then\n  exec %s\nfi\n", cmd))
+			writeMissingScanner(&sb, "armis-cli is not installed")
 		}
 	}
 
