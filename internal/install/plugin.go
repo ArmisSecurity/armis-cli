@@ -659,12 +659,18 @@ const (
 
 // writeEnvFromEnvironment writes ARMIS_CLIENT_ID and ARMIS_CLIENT_SECRET to a .env
 // file if both are set in the current process environment. Returns nil if the file
-// was written or if there is nothing to do (file exists or env vars unset).
-// Returns an error if the file's existence cannot be determined or if the write fails.
+// was written or if there is nothing to do (file already holds credentials, or env
+// vars unset). A file without credentials, such as the empty one a VS Code entry
+// needs, gets them added with its other entries kept. Returns an error if the file
+// cannot be read or if the write fails.
 func writeEnvFromEnvironment(envPath string) error {
-	if _, err := os.Stat(envPath); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
+	existing, err := parseEnvFile(envPath)
+	switch {
+	case err == nil:
+		if existing[envClientID] != "" && existing[envClientSecret] != "" {
+			return nil
+		}
+	case !os.IsNotExist(err):
 		return fmt.Errorf("checking env file: %w", err)
 	}
 
@@ -672,6 +678,9 @@ func writeEnvFromEnvironment(envPath string) error {
 	clientSecret := os.Getenv(envClientSecret)
 	if clientID == "" || clientSecret == "" {
 		return nil
+	}
+	if err == nil {
+		return setEnvFileVars(envPath, [][2]string{{envClientID, clientID}, {envClientSecret, clientSecret}}, false)
 	}
 
 	// armis:ignore cwe:522 reason:CLI writes credentials to .env file with 0600 permissions for local auth config

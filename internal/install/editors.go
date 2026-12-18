@@ -177,10 +177,10 @@ func (ei *EditorInstaller) PluginDir() string { return ei.pluginDir }
 // EnvFilePath returns the path to the shared .env credentials file.
 func (ei *EditorInstaller) EnvFilePath() string { return filepath.Join(ei.pluginDir, ".env") }
 
-// HasExistingEnv checks whether credentials are already configured.
+// HasExistingEnv checks whether the .env holds both client credentials.
 func (ei *EditorInstaller) HasExistingEnv() bool {
-	_, err := os.Stat(ei.EnvFilePath())
-	return err == nil
+	env, err := parseEnvFile(ei.EnvFilePath())
+	return err == nil && env[envClientID] != "" && env[envClientSecret] != ""
 }
 
 // ErrAlreadyCurrent is returned when the installed version matches the latest release.
@@ -404,12 +404,34 @@ func registerVSCodeFormat(configFile string, entry mcpEntry) error {
 		jsonKeyArgs:    entry.args,
 	}
 	if entry.envFile != "" {
+		// VS Code does not start a server whose envFile is missing, and the
+		// file only exists once client credentials are written.
+		if err := ensureEnvFile(entry.envFile); err != nil {
+			return err
+		}
 		server["envFile"] = entry.envFile
 	}
 	servers[entry.name] = server
 	data["servers"] = servers
 
 	return writeJSON(configFile, data)
+}
+
+// ensureEnvFile creates an empty .env (mode 0600) at path unless one exists or
+// its plugin directory is missing.
+func ensureEnvFile(path string) error {
+	if _, err := os.Stat(filepath.Dir(path)); os.IsNotExist(err) {
+		return nil
+	}
+	// armis:ignore cwe:73 reason:path is the plugin dir + ".env" from scannerEntry/knowledge entries, not user input
+	f, err := os.OpenFile(filepath.Clean(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path from known plugin dir
+	if os.IsExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("creating %s: %w", path, err)
+	}
+	return f.Close()
 }
 
 // registerZedFormat handles {"context_servers": {"name": {command: {path, args}}}}.

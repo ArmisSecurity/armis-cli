@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- VS Code and VS Code Insiders start the MCP server for developers who sign in with SSO or have not added client credentials yet: install creates the empty `.env` the entry's `envFile` names, since VS Code refuses to start a server whose `envFile` is missing. Credentials given later are added to that file. (PPSC-2209)
 - Zed gets the MCP server: `install` wrote it to `~/Library/Application Support/Zed/settings.json` on macOS and `~/.config/Zed/settings.json` on Linux, which Zed does not read. It now writes `~/.config/zed/settings.json` (Linux: `$XDG_CONFIG_HOME/zed`), and on Windows, where Zed was skipped, `%APPDATA%\Zed\settings.json`. (PPSC-2209)
 
 ### Security
