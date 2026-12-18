@@ -110,7 +110,7 @@ variables above) in one step, run `scripts/enterprise-setup.sh` as root from
 your MDM (macOS) with `ARMIS_AUTH_MODE=sso`:
 
 ```bash
-ARMIS_AUTH_MODE="sso" ARMIS_TENANT_ID="acme" ARMIS_CLI_VERSION="1.27.0" \
+ARMIS_AUTH_MODE="sso" ARMIS_TENANT_ID="acme" ARMIS_CLI_VERSION="1.30.0" \
     ./scripts/enterprise-setup.sh --non-interactive
 ```
 

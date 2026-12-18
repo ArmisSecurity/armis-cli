@@ -43,7 +43,7 @@ fi
 # Every value can be set from the environment (MDM script parameters or a
 # wrapper). Values given here are the defaults.
 
-# armis-cli release to install, 1.27.0 or later. Required with --non-interactive
+# armis-cli release to install, 1.30.0 or later. Required with --non-interactive
 # unless ARMIS_ALLOW_LATEST=1. The installer script is fetched from the same tag.
 ARMIS_CLI_VERSION="${ARMIS_CLI_VERSION:-}"
 ARMIS_ALLOW_LATEST="${ARMIS_ALLOW_LATEST:-0}"
@@ -108,7 +108,7 @@ ARMIS_REMOVE_CLI="${ARMIS_REMOVE_CLI:-0}"
 # ---- CONFIG END ------------------------------------------------------------
 
 SCRIPT_VERSION="1.0.0"
-MIN_CLI_VERSION="1.27.0"
+MIN_CLI_VERSION="1.30.0"
 MARK_BEGIN="# >>> armis-cli (managed) >>>"
 MARK_END="# <<< armis-cli (managed) <<<"
 REPO="ArmisSecurity/armis-cli"

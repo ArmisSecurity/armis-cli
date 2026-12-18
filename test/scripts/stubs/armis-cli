@@ -97,7 +97,7 @@ do_install() {
 }
 
 case "${1:-}" in
-    --version) echo "armis-cli version ${STUB_CLI_VERSION:-1.27.0} (commit: none, built: unknown)" ;;
+    --version) echo "armis-cli version ${STUB_CLI_VERSION:-1.30.0} (commit: none, built: unknown)" ;;
     install) shift; do_install "$@"; exit $? ;;
     uninstall)
         shift

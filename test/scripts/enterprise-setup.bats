@@ -26,7 +26,7 @@ setup() {
     export ARMIS_LOGIN_SHELL="$STUBS/loginshell"
     export ARMIS_INSTALL_DIR="$INSTALL_DIR"
     export ARMIS_LOG_DIR="$LOG_DIR"
-    export ARMIS_CLI_VERSION="1.27.0"
+    export ARMIS_CLI_VERSION="1.30.0"
     export ARMIS_SAMPLE_SCAN=0
     export ARMIS_CLIENT_ID="test-id"
     export ARMIS_CLIENT_SECRET="$SECRET"
@@ -122,7 +122,7 @@ backups() {
     setup_run --only cursor
     [ "$status" -eq 0 ]
     [ -x "$INSTALL_DIR/armis-cli" ]
-    grep -q 'armis-cli/v1.27.0/scripts/install.sh' "$STUB_LOG/curl.urls"
+    grep -q 'armis-cli/v1.30.0/scripts/install.sh' "$STUB_LOG/curl.urls"
 }
 
 @test "a checksum failure in the installer exits 3" {
@@ -204,12 +204,12 @@ fake_cosign() {
 }
 
 @test "an installed CLI whose version only contains the pin is reinstalled" {
-    export STUB_CLI_VERSION=11.27.0
+    export STUB_CLI_VERSION=11.30.0
     make_clients
     setup_run --only cursor
-    grep -q 'armis-cli/v1.27.0/scripts/install.sh' "$STUB_LOG/curl.urls"
+    grep -q 'armis-cli/v1.30.0/scripts/install.sh' "$STUB_LOG/curl.urls"
     [ "$status" -eq 2 ]
-    [[ "$output" == *"does not report version 1.27.0"* ]]
+    [[ "$output" == *"does not report version 1.30.0"* ]]
 }
 
 @test "registers every detected client and exits 0" {
@@ -555,7 +555,7 @@ EOF
     export ARMIS_CLI_VERSION=1.26.0
     setup_run --only cursor
     [ "$status" -eq 3 ]
-    [[ "$output" == *"needs 1.27.0 or later"* ]]
+    [[ "$output" == *"needs 1.30.0 or later"* ]]
     [ ! -e "$STUB_LOG/curl.urls" ]
 }
 
@@ -784,13 +784,23 @@ EOF
 
 @test "an unpinned install uses the installer from the latest release tag" {
     unset ARMIS_CLI_VERSION
-    export ARMIS_ALLOW_LATEST=1 STUB_LATEST=1.28.0 STUB_CLI_VERSION=1.28.0
+    export ARMIS_ALLOW_LATEST=1 STUB_LATEST=1.31.0 STUB_CLI_VERSION=1.31.0
     rm -f "$INSTALL_DIR/armis-cli"
     setup_run --only cursor --report "$T/rep"
     [ "$status" -eq 0 ]
-    grep -q 'armis-cli/v1.28.0/scripts/install.sh' "$STUB_LOG/curl.urls"
+    grep -q 'armis-cli/v1.31.0/scripts/install.sh' "$STUB_LOG/curl.urls"
     ! grep -q '/main/' "$STUB_LOG/curl.urls"
-    grep -q '"cli_version": "1.28.0"' "$T/rep.json"
+    grep -q '"cli_version": "1.31.0"' "$T/rep.json"
+}
+
+@test "an unpinned install fails when the latest release is older than the minimum" {
+    unset ARMIS_CLI_VERSION
+    export ARMIS_ALLOW_LATEST=1 STUB_LATEST=1.29.0
+    rm -f "$INSTALL_DIR/armis-cli"
+    setup_run --only cursor
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"the latest release 1.29.0 is older than 1.30.0"* ]]
+    ! grep -q 'install.sh' "$STUB_LOG/curl.urls"
 }
 
 @test "an unpinned install fails when the latest release cannot be resolved" {
@@ -852,7 +862,7 @@ fake_brew_cli() {
     export STUB_CLI_VERSION=1.25.0
     setup_run --dry-run
     [ "$status" -eq 0 ]
-    [[ "$output" == *"would replace armis-cli 1.25.0 at $INSTALL_DIR/armis-cli with 1.27.0"* ]]
+    [[ "$output" == *"would replace armis-cli 1.25.0 at $INSTALL_DIR/armis-cli with 1.30.0"* ]]
     ! printf '%s\n' "$output" | grep -q 'armis-cli .*skip (not installed)'
 }
 
@@ -862,7 +872,7 @@ fake_brew_cli() {
     export STUB_USER_PATH="$T/brew:$INSTALL_DIR"
     setup_run --only cursor
     [ "$status" -eq 1 ]
-    [[ "$output" == *"$T/brew/armis-cli (1.25.0) comes before $INSTALL_DIR/armis-cli (1.27.0)"* ]]
+    [[ "$output" == *"$T/brew/armis-cli (1.25.0) comes before $INSTALL_DIR/armis-cli (1.30.0)"* ]]
     [[ "$output" == *"remove it or move"* ]]
 }
 
@@ -880,7 +890,7 @@ fake_brew_cli() {
 
 @test "the same armis-cli version earlier on PATH is not reported" {
     make_clients
-    fake_brew_cli 1.27.0
+    fake_brew_cli 1.30.0
     export STUB_USER_PATH="$T/brew:$INSTALL_DIR"
     setup_run --only cursor
     [ "$status" -eq 0 ]
