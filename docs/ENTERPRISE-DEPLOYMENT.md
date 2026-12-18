@@ -53,7 +53,11 @@ Find out how the machines reach the internet:
 - **A PAC file that sends these hosts through different proxies.** armis-cli and the MCP server take one proxy, so the script uses the one the PAC file gives for the Armis API, warns, and checks every host through it. Set `ARMIS_PROXY` if another proxy should carry them.
 - **Only a Web (HTTP) proxy in the macOS settings, with no Secure Web (HTTPS) proxy.** macOS then sends HTTPS directly, and so does the script. If that proxy also carries HTTPS, set `ARMIS_PROXY` to it; the script's warning names it.
 - **A proxy that asks for a user name and password (HTTP 407, Basic).** Put a service account in the URL: `ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port>`. It is masked in the log and the report, and saved in each developer's `network.env` (mode 0600). Or allow the hosts above without proxy authentication.
-- **A proxy that asks for a Windows-domain sign-in (HTTP 407, NTLM or Negotiate).** armis-cli and the MCP server cannot answer it. Allow the hosts above without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it.
+- **A proxy that asks for a Windows-domain sign-in (HTTP 407, NTLM or Negotiate).** armis-cli and the MCP server cannot answer it. Allow the hosts above without proxy authentication, or run a local proxy on the Mac that signs in for them, and set `ARMIS_PROXY` to it (for example `ARMIS_PROXY=http://127.0.0.1:3128`):
+  - **NTLM:** cntlm (`brew install cntlm`), with a domain account in its configuration. Store the account's password hash (`cntlm -H`), not the password, and keep the file readable only by its owner.
+  - **Kerberos (Negotiate) only:** Px (`pip install px-proxy`), which uses the Mac's Kerberos ticket. Its macOS build has no NTLM.
+
+  The script's message names the one that fits the schemes the proxy offers.
 
 ### TLS inspection
 
@@ -253,7 +257,7 @@ the TLS certificate for pypi.org is issued by "Corp Inspection CA", which this M
 | Report | Meaning |
 |---|---|
 | `the proxy asks for a user name and password (HTTP 407, Basic)` | Set `ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port>` with a service account, or allow the host without proxy authentication. |
-| `the proxy asks for a ... sign-in (HTTP 407)` | NTLM or Negotiate, which armis-cli and the MCP server cannot answer. Allow the host without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it. |
+| `the proxy asks for a sign-in (HTTP 407: ...)` | NTLM or Negotiate (Kerberos), which armis-cli and the MCP server cannot answer. Allow the host without proxy authentication, or run cntlm (NTLM) or Px (Kerberos) and set `ARMIS_PROXY` to it; see [Proxy](#proxy). |
 | `the proxy rejected the user name and password in the proxy URL` | The credentials in `ARMIS_PROXY` are wrong or expired. |
 | `macOS has a Web (HTTP) proxy, ..., but no Secure Web (HTTPS) proxy` | If that proxy carries HTTPS too, set `ARMIS_PROXY` to it. Otherwise ask IT how HTTPS leaves the network. |
 | `the TLS certificate for <host> is issued by "...", which this Mac does not trust` | Deploy that CA to the Keychain, or exempt the host from inspection. |
@@ -291,6 +295,8 @@ Set `ARMIS_REGION=eu1`. The script then tests `eu.moose.armis.com` instead of `m
 MCP server 1.4.2 sends scans to `moose.armis.com` whatever the tenant's region, so an `eu1` tenant's scans fail there with 401. After installing, the script adds `APPSEC_API_URL=https://eu.moose.armis.com/api/v1` to each scanner `.env` it manages (the shared plugin and the Claude Code plugin cache). A file that already sets `APPSEC_API_URL` is left alone. With `ARMIS_API_URL` set, that URL plus `/api/v1` is written instead, in any region.
 
 Armis Knowledge is not available in `eu1`. With `ARMIS_WITH_KNOWLEDGE=1`, it is not installed, and a `knowledge` row says `Armis Knowledge is not available in region eu1; not installed`. That row does not change the exit code.
+
+Elsewhere, Knowledge signs in with the same client ID and secret, which must be enabled for Knowledge. `mcp doctor` checks it, and its result goes on the user's `knowledge` row, not on the editors' rows: armis-appsec keeps working when Knowledge does not. A client that is not enabled shows `Armis Knowledge rejected the client ID and secret (invalid_client_credentials)`.
 
 ### Python
 
@@ -342,7 +348,7 @@ For each user (the home directory is that user's):
 | The client files in [Supported clients](#supported-clients) | One `armis-appsec` entry added. Other servers are kept. |
 | `~/.zshenv`, `~/.profile` or `~/.bash_profile`, `~/.bashrc` (if it exists) | The managed profile block (see below). |
 | `<project>/.jb-mcp.json`, `<repo>/.git/hooks/pre-commit` | Only for the projects and repositories you list. |
-| `ARMIS_LOG_DIR` | `enterprise-setup-<timestamp>.log` and `.json`, and `doctor-<user>-<timestamp>.zip` with `--bundle`. |
+| `ARMIS_LOG_DIR` | `enterprise-setup-<timestamp>.log` and `.json`, `doctor-<user>-<timestamp>.json` (the `mcp doctor` report), and `doctor-<user>-<timestamp>.zip` with `--bundle`. |
 
 The managed profile block sits between `# >>> armis-cli (managed) >>>` and `# <<< armis-cli (managed) <<<`:
 
@@ -384,9 +390,21 @@ Without a project list, the report says: `JetBrains AI Assistant is per project:
 
 - backs up an existing `pre-commit`;
 - installs the hook where Git resolves the hooks directory (`core.hooksPath` is honoured);
-- checks that the hook is executable.
+- checks that the hook is executable;
+- updates the Armis part of a hook that an earlier run, or an older armis-cli, installed, and keeps the rest of the hook.
 
-`ARMIS_HOOK_FAIL_OPEN=1` makes it warn instead of block.
+The hook runs the MCP server's own pre-commit script. A commit goes ahead when the staged changes were already scanned, for example by the AI assistant before it committed. Otherwise, with MCP server 1.4.3 or later, the hook scans the staged changes:
+
+| Result | Commit |
+|---|---|
+| HIGH or CRITICAL findings | Blocked, with the findings listed. Fix them, or mark accepted ones with `armis:ignore`, and commit again. |
+| No HIGH or CRITICAL findings | Allowed. |
+| The scan cannot run (no network, credentials missing or rejected) | Allowed, with a warning. With `APPSEC_HOOK_STRICT=1` in the developer's environment, blocked. |
+| The MCP server is no longer installed (for example after an uninstall that did not remove the hook) | Allowed, with a warning that names `armis-cli hook init --remove`. With `APPSEC_HOOK_STRICT=1`, blocked. |
+
+MCP server 1.4.2 and earlier only warn when the changes were not scanned. `ARMIS_HOOK_FAIL_OPEN=1` makes the hook warn about findings instead of blocking. `git commit --no-verify` skips the hook, as for any Git hook.
+
+When the MCP server is missing at `hook init` time, the hook runs `armis-cli scan repo . --changed=staged --fail-on HIGH` instead. That hook also blocks when the scan cannot run.
 
 ## Results and exit codes
 
@@ -394,7 +412,7 @@ The matrix has one row per endpoint, user and component, with these columns: End
 
 - Statuses are `ok`, `warn` (needs attention), `fail` and `skip`; `-` means not applicable.
 - Machine-wide rows have the user `(machine)`: `armis-cli`, `preflight`, `network: <host>`, `knowledge`, `commit-gate` and `users`.
-- Per-user rows: one per client, plus `mcp-server`, `network-env`, `python`, `profile`, `cli-path`, `jetbrains`, `hook` and `sample-scan`.
+- Per-user rows: one per client, plus `mcp-server`, `knowledge`, `network-env`, `python`, `profile`, `cli-path`, `jetbrains`, `hook` and `sample-scan`.
 - The last line is `ARMIS_STATUS=<ok|partial|failed> components=<n> failing=<n>`.
 
 | Exit code | Meaning |
@@ -437,7 +455,7 @@ Uninstall needs no version, region or credentials. It skips the network and disk
 - **With `--only`, `--skip`, or `ARMIS_CLIENTS` naming fewer than all clients.** Runs `armis-cli uninstall <clients>`. This removes only those registrations and leaves the shared plugin directory and `.env` in place. When the selection names no client (for example `--only hook`), armis-cli is not called.
 - **Profile blocks, `network.env` and Python.** A full uninstall, or one whose selection covers every client, removes the managed profile blocks and `~/.armis/network.env`. A full uninstall also removes the private Python in `~/.armis/python`, if the script installed it. A partial uninstall keeps them, because the remaining clients need `ARMIS_TENANT_ID`, `ARMIS_REGION` and the sign-in method.
 - **Also removed:**
-  - the hooks in `ARMIS_HOOK_REPOS` (`hook init --remove`, run before the plugin directory is deleted; `ARMIS_HOOK_ENABLE` is not needed);
+  - the hooks in `ARMIS_HOOK_REPOS` (`hook init --remove`, run before the plugin directory is deleted; `ARMIS_HOOK_ENABLE` is not needed). A hook in a repository not listed, such as one a developer added with `armis-cli hook init`, stays. It then lets commits through with a warning; remove it with `armis-cli hook init --remove` in that repository;
   - the `armis-appsec` entry in `.jb-mcp.json` of the listed JetBrains projects;
   - the `.env.bak` files;
   - with `ARMIS_REMOVE_CLI=1`, as root, on a full uninstall: `ARMIS_INSTALL_DIR/armis-cli`.
@@ -474,7 +492,9 @@ Find the row's Action text in this table. The log is at `ARMIS_LOG_DIR/enterpris
 | `commit-gate`: `nothing blocks a commit ...` | Expected with `ARMIS_AGENT_HOOKS=off`. Set `ARMIS_HOOK_ENABLE=1` and `ARMIS_HOOK_REPOS` to keep a gate. |
 | The editor does not show the Armis tools | Restart the editor (the matrix says `restart <editor>` when it was running). For VS Code, open "MCP: List Servers". |
 | VS Code: `chat.mcp.enabled`, `chat.mcp.access` or `chat.agent.enabled` in an `mcp doctor` failure | A VS Code setting or a GitHub organization policy turns MCP or Agent mode off. The script only reports this and never edits settings. |
-| `mcp doctor` failures | Run `armis-cli mcp doctor` as the user. Use `--bundle` here, or `armis-cli mcp doctor --bundle`, to produce a support bundle. In an editor, call the `debug_config` tool. |
+| `mcp doctor` failures | The full report is `ARMIS_LOG_DIR/doctor-<user>-<timestamp>.json`. Run `armis-cli mcp doctor` as the user. Use `--bundle` here, or `armis-cli mcp doctor --bundle`, to produce a support bundle. In an editor, call the `debug_config` tool. |
+| `knowledge`: `Armis Knowledge rejected the client ID and secret (invalid_client_credentials)` | The API client is not enabled for Knowledge. Ask Armis to enable it. armis-appsec does not depend on it. |
+| `appsec: commit blocked` | The hook found HIGH or CRITICAL findings in the staged changes. Fix them, or mark accepted ones with `armis:ignore`. |
 | The sample scan fails | Check `armis-cli auth whoami` and the network. Set `ARMIS_SAMPLE_SCAN=0` to skip it. |
 | `only the checksum was verified` | Install [cosign](https://docs.sigstore.dev/cosign/installation/) to also verify the release signature. This is advice and does not change the exit code, unless `ARMIS_REQUIRE_COSIGN=1`. |
 
@@ -568,6 +588,8 @@ The order is the one in [Proxy and TLS inspection](#proxy-and-tls-inspection), w
 - **Automatically detect settings (WPAD)**: the PAC file from DHCP (option 252), then `http://wpad.<domain>/wpad.dat` for the DNS search domains, the primary DNS suffix and each adapter's suffix, with the same limits as on macOS.
 
 `proxy_source` in the report is `Windows proxy settings` for a static proxy. The proxy is saved in `%USERPROFILE%\.armis\network.env`, readable only by the developer, SYSTEM and Administrators. armis-cli and the MCP server use it only while it can be reached, as on macOS.
+
+A proxy that asks for a Windows-domain sign-in (HTTP 407, NTLM or Negotiate) cannot be answered by armis-cli or the MCP server. Allow the hosts without proxy authentication, or run Px (`pip install px-proxy`) on the PC. Px signs in to the proxy with the developer's Windows login, for both NTLM and Kerberos. Then set `ARMIS_PROXY` to it, for example `ARMIS_PROXY=http://127.0.0.1:3128`.
 
 ### TLS inspection on Windows
 
