@@ -192,6 +192,7 @@ NO_MCP_USERS=""
 PROXY_URL=""
 PROXY_SOURCE="none"
 PROXY_NO_PROXY=""
+HTTP_ONLY_PROXY=""
 # Proxies found reachable or not this run, as host:port words.
 PROXY_UP=""
 PROXY_DOWN=""
@@ -918,9 +919,13 @@ pac_choice() {
 }
 
 # proxy_from_pac URL: set PROXY_URL and PROXY_NO_PROXY from the PAC file's
-# answer for each setup host. Stops the run when it cannot be turned into one proxy.
+# answer for each setup host. armis-cli and the MCP server take one proxy: when
+# the PAC file names several, the Armis API's is used for every host, and the
+# network check shows which hosts it cannot reach. Stops the run when the
+# answers cannot be turned into a proxy.
 proxy_from_pac() {
-    local host result proxies="" direct="" n
+    local host result proxies="" direct="" n chosen="" api_host
+    api_host=$(host_of "$(api_base)")
     PAC_ERR=""
     eval_pac "$1" || fatal 3 "$PAC_ERR; set ARMIS_PROXY to the proxy to use (or none)"
     while IFS=$'\t' read -r host result; do
@@ -929,7 +934,9 @@ proxy_from_pac() {
             || fatal 3 "the PAC file answers '$result' for $host, which armis-cli cannot use; set ARMIS_PROXY to an HTTP proxy (or none)"
         case $PAC_CHOICE in
             DIRECT) direct="${direct:+$direct,}$host" ;;
-            *) proxies="$proxies $PAC_CHOICE" ;;
+            *)
+                proxies="$proxies $PAC_CHOICE"
+                if [ "$host" = "$api_host" ] || [ -z "$chosen" ]; then chosen=$PAC_CHOICE; fi ;;
         esac
         vlog "PAC: $host -> $result (using $PAC_CHOICE)"
     done < "$WORK/pac.out"
@@ -937,7 +944,8 @@ proxy_from_pac() {
     proxies=$(printf '%s\n' $proxies | sort -u | sed '/^$/d')
     n=$(printf '%s' "$proxies" | grep -c .)
     if [ "$n" -gt 1 ]; then
-        fatal 3 "the PAC file sends the setup hosts through different proxies ($(printf '%s' "$proxies" | paste -sd, -)); set ARMIS_PROXY to the one to use"
+        warn "the PAC file sends the setup hosts through different proxies ($(printf '%s' "$proxies" | paste -sd, -)); armis-cli and the MCP server take one, so $chosen is used for all of them. Set ARMIS_PROXY to choose another"
+        proxies=$chosen
     fi
     PROXY_URL=$proxies
     [ -z "$PROXY_URL" ] || PROXY_NO_PROXY=$direct
@@ -1016,6 +1024,11 @@ resolve_proxy() {
             else
                 warn "macOS proxy auto-discovery (WPAD) is on, but no PAC file was found through DHCP or wpad.<domain>; set ARMIS_PROXY if the network needs a proxy"
             fi
+        elif [ "$(scutil_value HTTPEnable)" = 1 ] && [ -n "$(scutil_value HTTPProxy)" ]; then
+            # macOS sends HTTPS direct when only the Web (HTTP) proxy is set.
+            HTTP_ONLY_PROXY="http://$(scutil_value HTTPProxy):$(scutil_value HTTPPort)"
+            HTTP_ONLY_PROXY=${HTTP_ONLY_PROXY%:}
+            warn "macOS has a Web (HTTP) proxy, $HTTP_ONLY_PROXY, but no Secure Web (HTTPS) proxy, so HTTPS connects directly; if that proxy also carries HTTPS, set ARMIS_PROXY=$HTTP_ONLY_PROXY"
         fi
     fi
     if [ -z "$PROXY_URL" ]; then
@@ -1039,22 +1052,41 @@ cert_issuer() {
         awk -F'Issuer:' 'NF > 1 { print $2; exit }' | sed -E 's/.*CN ?= ?//; s/,.*//'
 }
 
+# proxy_signin_problem NAME HOST: what to do about a 407, by the sign-in
+# schemes the proxy offers (Proxy-Authenticate in $WORK/curl.headers).
+# armis-cli, pip and the MCP server can send Basic credentials from the proxy URL only.
+proxy_signin_problem() {
+    local name=$1 host=$2 schemes
+    schemes=$(awk 'tolower($1) == "proxy-authenticate:" { print $2 }' "$WORK/curl.headers" 2>/dev/null | tr -d '\r' | sort -u | paste -sd, -)
+    case $PROXY_URL in
+        *://*@*)
+            echo "the proxy rejected the user name and password in the proxy URL (HTTP 407) for $name; check them, or ask IT to allow $host without proxy sign-in"
+            return ;;
+    esac
+    case ",$(printf '%s' "$schemes" | tr '[:upper:]' '[:lower:]')," in
+        *,basic,*)
+            echo "the proxy asks for a user name and password (HTTP 407, Basic) for $name. Set ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port> (a service account: it is saved in each developer's ~/.armis/network.env, mode 0600), or ask IT to allow $host without proxy sign-in" ;;
+        *)
+            echo "the proxy asks for a ${schemes:-proxy} sign-in (HTTP 407) for $name, which armis-cli and the MCP server cannot answer. Ask IT to allow $host without proxy sign-in, or run a local signing-in proxy (Px, cntlm) and set ARMIS_PROXY to it" ;;
+    esac
+}
+
 # diagnose_host NAME URL: empty if URL answers through the proxy settings in use,
 # else a one-line explanation.
 diagnose_host() {
     local name=$1 url=$2 res rc code connect ctype issuer via=""
     [ -z "$PROXY_URL" ] || via=" through the proxy $(mask_url "$PROXY_URL")"
     if [ -n "${SSL_CERT_FILE:-}" ]; then
-        res=$(curl -sS -o /dev/null -w '%{http_code}|%{http_connect}|%{content_type}' --connect-timeout 10 --max-time 20 \
+        res=$(curl -sS -o /dev/null -D "$WORK/curl.headers" -w '%{http_code}|%{http_connect}|%{content_type}' --connect-timeout 10 --max-time 20 \
             --cacert "$SSL_CERT_FILE" "$url" 2> "$WORK/curl.err")
     else
-        res=$(curl -sS -o /dev/null -w '%{http_code}|%{http_connect}|%{content_type}' --connect-timeout 10 --max-time 20 \
+        res=$(curl -sS -o /dev/null -D "$WORK/curl.headers" -w '%{http_code}|%{http_connect}|%{content_type}' --connect-timeout 10 --max-time 20 \
             "$url" 2> "$WORK/curl.err")
     fi
     rc=$?
     IFS='|' read -r code connect ctype <<< "$res"
     if [ "$connect" = 407 ] || [ "$code" = 407 ]; then
-        echo "the proxy asks for a sign-in (HTTP 407) for $name; armis-cli and the MCP server cannot answer it. Ask IT to allow $(host_of "$url") without proxy sign-in, or run a local signing-in proxy (Px, cntlm) and set ARMIS_PROXY to it"
+        proxy_signin_problem "$name" "$(host_of "$url")"
         return
     fi
     case $rc in
@@ -1068,7 +1100,7 @@ diagnose_host() {
             echo "the TLS certificate for $(host_of "$url") is issued by \"${issuer:-unknown}\", which this Mac does not trust$via. If that is your TLS-inspecting proxy, ask IT to deploy its CA to the macOS Keychain" ;;
         5) echo "cannot resolve the proxy host in $(mask_url "$PROXY_URL"); check ARMIS_PROXY or the macOS proxy settings" ;;
         6) echo "cannot resolve $(host_of "$url") (DNS)$via" ;;
-        7) echo "cannot connect to $(host_of "$url")$via: refused or no route; a firewall may block it" ;;
+        7) echo "cannot connect to $(host_of "$url")$via: refused or no route; a firewall may block it${HTTP_ONLY_PROXY:+ (macOS has only a Web (HTTP) proxy, $HTTP_ONLY_PROXY: if it also carries HTTPS, set ARMIS_PROXY=$HTTP_ONLY_PROXY)}" ;;
         28)
             if grep -q 'SSL connection timeout' "$WORK/curl.err"; then
                 echo "the TLS handshake with $(host_of "$url") timed out$via; a TLS-inspecting proxy or firewall may be holding it. Ask IT to allow $(host_of "$url")"
@@ -1730,6 +1762,29 @@ stage_mcp() { # stage_mcp USER HOME
     else
         rec "$user" mcp-server installed ok
     fi
+    pin_mcp_api_url "$user" "$home"
+}
+
+# pin_mcp_api_url USER HOME: MCP server 1.4.2 sends scans to the US API
+# whatever the tenant's region, so an eu1 developer's scans fail with 401.
+# Name the regional API in every scanner .env, unless one is set already.
+pin_mcp_api_url() {
+    local user=$1 home=$2 url f
+    [ "$ARMIS_REGION" = eu1 ] || [ -n "${ARMIS_API_URL:-}" ] || return 0
+    url="$(api_base)/api/v1"
+    for f in "$home/.armis/plugins/armis-appsec-mcp/.env" "$home"/.claude/plugins/cache/armis-appsec-mcp/armis-appsec/*/.env; do
+        [ -d "$(dirname "$f")" ] || continue
+        if grep -q '^[[:space:]]*APPSEC_API_URL[[:space:]]*=' "$f" 2>/dev/null; then continue; fi
+        # shellcheck disable=SC2016 # expanded by the inner shell
+        if as_user "$user" "$home" 0 0 /bin/sh -c 'umask 077
+            if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then printf "\n" >> "$1" || exit 1; fi
+            printf "APPSEC_API_URL=%s\n" "$2" >> "$1"' sh "$f" "$url"; then
+            vlog "[$user] $f: APPSEC_API_URL=$url"
+        else
+            rec "$user" mcp-server installed warn
+            rec "$user" mcp-server action "could not add APPSEC_API_URL=$url to $f; MCP scans will go to the US API"
+        fi
+    done
 }
 
 restore_files() { # restore_files USER HOME CLIENT LIST

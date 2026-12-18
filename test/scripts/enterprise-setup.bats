@@ -955,6 +955,35 @@ fake_brew_cli() {
     grep -q '"component": "knowledge"' "$T/rep.json"
 }
 
+@test "eu1 points every scanner .env at the EU API" {
+    export ARMIS_REGION=eu1
+    make_clients
+    setup_run --only cursor,claude
+    [ "$status" -eq 0 ]
+    grep -qx 'APPSEC_API_URL=https://eu.moose.armis.com/api/v1' "$HOME/.armis/plugins/armis-appsec-mcp/.env"
+    grep -qx 'APPSEC_API_URL=https://eu.moose.armis.com/api/v1' "$HOME/.claude/plugins/cache/armis-appsec-mcp/armis-appsec/latest/.env"
+    setup_run --only cursor,claude
+    [ "$(grep -c APPSEC_API_URL "$HOME/.armis/plugins/armis-appsec-mcp/.env")" -eq 1 ]
+}
+
+@test "an APPSEC_API_URL the developer set is kept" {
+    export ARMIS_REGION=eu1
+    make_clients
+    mkdir -p "$HOME/.armis/plugins/armis-appsec-mcp"
+    printf 'ARMIS_CLIENT_ID=x\nAPPSEC_API_URL=https://moose.internal.example/api/v1' > "$HOME/.armis/plugins/armis-appsec-mcp/.env"
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    [ "$(grep -c APPSEC_API_URL "$HOME/.armis/plugins/armis-appsec-mcp/.env")" -eq 1 ]
+    grep -q 'moose.internal.example' "$HOME/.armis/plugins/armis-appsec-mcp/.env"
+}
+
+@test "us1 leaves APPSEC_API_URL unset" {
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    ! grep -q APPSEC_API_URL "$HOME/.armis/plugins/armis-appsec-mcp/.env"
+}
+
 @test "us1 installs Knowledge when asked" {
     export ARMIS_WITH_KNOWLEDGE=1
     make_clients
@@ -1100,6 +1129,16 @@ pac_file() { # pac_file BODY: a PAC file at a file:// URL, set as the system PAC
     grep -qx 'NO_PROXY=.local,intranet.corp,localhost,127.0.0.1' "$(NETENV)"
 }
 
+@test "a Web (HTTP) proxy without an HTTPS one is named when hosts cannot be reached" {
+    scutil_dict HTTPEnable=1 HTTPProxy=web.corp HTTPPort=8080
+    export STUB_CURL_FAIL=1
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"Web (HTTP) proxy, http://web.corp:8080, but no Secure Web (HTTPS) proxy"* ]]
+    [[ "$output" == *"set ARMIS_PROXY=http://web.corp:8080"* ]]
+    [ ! -e "$(NETENV)" ]
+}
+
 @test "a PAC file is evaluated for the setup hosts" {
     pac_file 'if (dnsDomainIs(host, "pypi.org") || dnsDomainIs(host, "pythonhosted.org")) return "DIRECT";
 if (isInNet(dnsResolve(host), "203.0.113.0", "255.255.255.0")) return "PROXY pac.corp:8080; DIRECT";
@@ -1121,11 +1160,12 @@ return "DIRECT";'
     [ ! -e "$(NETENV)" ]
 }
 
-@test "a PAC file that splits the hosts over two proxies exits 3" {
-    pac_file 'return shExpMatch(host, "*.armis.com") ? "PROXY a.corp:8080" : "PROXY b.corp:8080";'
+@test "a PAC file that splits the hosts over two proxies uses the Armis API's" {
+    pac_file 'return shExpMatch(host, "*.armis.com") ? "PROXY b.corp:8080" : "PROXY a.corp:8080";'
     setup_run
-    [ "$status" -eq 3 ]
-    [[ "$output" == *"through different proxies (http://a.corp:8080,http://b.corp:8080)"* ]]
+    [ "$status" -ne 3 ]
+    [[ "$output" == *"through different proxies (http://a.corp:8080,http://b.corp:8080)"*"so http://b.corp:8080 is used"* ]]
+    grep -qx 'HTTPS_PROXY=http://b.corp:8080' "$(NETENV)"
 }
 
 @test "a PAC file with a SOCKS proxy exits 3" {
@@ -1284,12 +1324,31 @@ wpad_on() { # wpad_on SEARCH_DOMAIN: auto-discovery on, with one DNS search doma
     [[ "$output" == *"cannot continue without Armis API"* ]]
 }
 
-@test "a proxy that wants a sign-in points to Px or cntlm" {
-    export ARMIS_PROXY=http://proxy.corp:8080 STUB_CURL_HOSTS="codeload.github.com=56:000:407:"
+@test "a proxy that wants an NTLM or Kerberos sign-in points to Px or cntlm" {
+    export ARMIS_PROXY=http://proxy.corp:8080 STUB_CURL_HOSTS="codeload.github.com=56:000:407:" STUB_PROXY_AUTH="Negotiate NTLM"
     make_clients
     setup_run --only cursor
     [ "$status" -eq 1 ]
-    [[ "$output" == *"asks for a sign-in (HTTP 407)"*"Px, cntlm"* ]]
+    [[ "$output" == *"asks for a Negotiate,NTLM sign-in (HTTP 407)"* ]]
+    [[ "$output" == *"Px, cntlm"* ]]
+}
+
+@test "a proxy that wants a Basic sign-in suggests credentials in ARMIS_PROXY" {
+    export ARMIS_PROXY=http://proxy.corp:8080 STUB_CURL_HOSTS="codeload.github.com=56:000:407:" STUB_PROXY_AUTH=Basic
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"(HTTP 407, Basic)"*"ARMIS_PROXY=http://USER:PASSWORD@"* ]]
+    [[ "$output" != *"Px, cntlm"* ]]
+}
+
+@test "a proxy that rejects the credentials in its URL says so without showing them" {
+    export ARMIS_PROXY=http://svc:Wr0ngPass@proxy.corp:8080 STUB_CURL_HOSTS="codeload.github.com=56:000:407:" STUB_PROXY_AUTH=Basic
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"rejected the user name and password in the proxy URL"* ]]
+    [[ "$output" != *"Wr0ngPass"* ]]
 }
 
 @test "a block page is reported as a blocked host" {
