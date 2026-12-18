@@ -924,6 +924,17 @@ $script:UserOps = @{
             Remove-Item -Path 'HKCU:\Software\Armis' -Force -ErrorAction SilentlyContinue
         }
     }
+    # Adds NAME=VALUE to an .env file unless NAME is set already.
+    'env-add-missing' = {
+        param($Path, $Name, $Value)
+        if (-not (Test-Path -LiteralPath (Split-Path -Parent $Path))) { return 'no-dir' }
+        $text = ''
+        if (Test-Path -LiteralPath $Path) { $text = [IO.File]::ReadAllText($Path) }
+        if ($text -match "(?m)^\s*$([regex]::Escape($Name))\s*=") { return 'kept' }
+        if ($text -and -not $text.EndsWith("`n")) { $text += "`n" }
+        [IO.File]::WriteAllText($Path, "$text$Name=$Value`n", (New-Object Text.UTF8Encoding $false))
+        return 'added'
+    }
     # Not a file operation: the TLS check as the developer, whose certificate
     # store can trust CAs that SYSTEM's does not.
     'host-probe'     = {
@@ -1718,7 +1729,10 @@ function Get-PacChoice {
 }
 
 # Resolve-PacProxy PACURL: set ProxyUrl and ProxyNoProxy from the PAC file's
-# answer for each setup host. Stops the run when it cannot be turned into one proxy.
+# answer for each setup host. armis-cli and the MCP server take one proxy: when
+# the PAC file names several, the Armis API's is used for every host, and the
+# network check shows which hosts it cannot reach. Stops the run when the
+# answers cannot be turned into a proxy.
 function Resolve-PacProxy {
     param([string]$PacUrl)
     $what = "the PAC file at $PacUrl"
@@ -1726,6 +1740,8 @@ function Resolve-PacProxy {
     try { $answers = Get-PacAnswer -PacUrl $PacUrl -Hosts $hosts } catch { Stop-Setup 3 $_.Exception.Message }
     $proxies = @()
     $direct = @()
+    $chosen = ''
+    $apiHost = Get-UrlHost (Get-ApiBase)
     foreach ($h in $hosts) {
         $result = [string]$answers[$h]
         if ($result -like 'error *') {
@@ -1739,12 +1755,17 @@ function Resolve-PacProxy {
         }
         $choice = Get-PacChoice $result
         if (-not $choice) { Stop-Setup 3 "$what answers '$result' for $h, which armis-cli cannot use; set ARMIS_PROXY to an HTTP proxy (or none)" }
-        if ($choice -eq 'DIRECT') { $direct += $h } else { $proxies += $choice }
+        if ($choice -eq 'DIRECT') { $direct += $h }
+        else {
+            $proxies += $choice
+            if ($h -eq $apiHost -or -not $chosen) { $chosen = $choice }
+        }
         Write-SetupVerbose "PAC: $h -> $result (using $(ConvertTo-MaskedUrl $choice))"
     }
     $proxies = @($proxies | Sort-Object -Unique)
     if ($proxies.Count -gt 1) {
-        Stop-Setup 3 "$what sends the setup hosts through different proxies ($($proxies -join ',')); set ARMIS_PROXY to the one to use"
+        Write-SetupWarning "$what sends the setup hosts through different proxies ($(@($proxies | ForEach-Object { ConvertTo-MaskedUrl $_ }) -join ',')); armis-cli and the MCP server take one, so $(ConvertTo-MaskedUrl $chosen) is used for all of them. Set ARMIS_PROXY to choose another"
+        $proxies = @($chosen)
     }
     if ($proxies.Count -eq 1) {
         $script:ProxyUrl = $proxies[0]
@@ -1953,10 +1974,14 @@ function Read-HttpHead {
     $text = [Text.Encoding]::ASCII.GetString($buf.ToArray())
     $lines = $text -split "`r`n"
     if ($lines[0] -notmatch '^HTTP/\d(\.\d)? (\d{3})') { return $null }
-    $head = [pscustomobject]@{ Code = [int]$Matches[2]; Headers = @{} }
+    $head = [pscustomobject]@{ Code = [int]$Matches[2]; Headers = @{}; AuthSchemes = @() }
     foreach ($l in ($lines | Select-Object -Skip 1)) {
         $i = $l.IndexOf(':')
-        if ($i -gt 0) { $head.Headers[$l.Substring(0, $i).Trim().ToLowerInvariant()] = $l.Substring($i + 1).Trim() }
+        if ($i -le 0) { continue }
+        $name = $l.Substring(0, $i).Trim().ToLowerInvariant()
+        $value = $l.Substring($i + 1).Trim()
+        $head.Headers[$name] = $value
+        if ($name -eq 'proxy-authenticate' -and $value) { $head.AuthSchemes += ($value -split '\s+')[0] }
     }
     return $head
 }
@@ -1984,7 +2009,7 @@ function Get-CommonName {
 # with ConnectCode), tls-timeout, tls-error, tls-untrusted or error.
 function Invoke-HostProbe {
     param([string]$Url)
-    $r = [pscustomobject]@{ Stage = ''; Code = 0; ConnectCode = 0; ContentType = ''; Issuer = ''; Error = '' }
+    $r = [pscustomobject]@{ Stage = ''; Code = 0; ConnectCode = 0; ProxyAuth = ''; ContentType = ''; Issuer = ''; Error = '' }
     $u = [Uri]$Url
     $target = $u.Host
     $port = $u.Port
@@ -2032,6 +2057,7 @@ function Invoke-HostProbe {
             $head = Read-HttpHead $io
             if ($null -eq $head) { $r.Stage = 'connect'; $r.Error = 'the proxy closed the connection'; return $r }
             $r.ConnectCode = $head.Code
+            $r.ProxyAuth = (@($head.AuthSchemes | Sort-Object -Unique) -join ',')
             if ($head.Code -ne 200) { $r.Stage = 'connect'; return $r }
         }
         $state = @{ Issuer = ''; Errors = 'None' }
@@ -2071,6 +2097,22 @@ function Invoke-HostProbe {
     return $r
 }
 
+# Get-ProxySigninProblem NAME HOST SCHEMES: what to do about a 407, by the
+# sign-in schemes the proxy offers. armis-cli, pip and the MCP server can send
+# Basic credentials from the proxy URL only.
+function Get-ProxySigninProblem {
+    param([string]$Name, [string]$HostName, [string]$Schemes)
+    if ($script:ProxyUrl -match '^[a-z]+://[^/]*@') {
+        return "the proxy rejected the user name and password in the proxy URL (HTTP 407) for $Name; check them, or ask IT to allow $HostName without proxy sign-in"
+    }
+    if (@($Schemes -split ',') -contains 'Basic') {
+        return "the proxy asks for a user name and password (HTTP 407, Basic) for $Name. Set ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port> (a service account: it is saved in each developer's %USERPROFILE%\.armis\network.env, readable only by them and administrators), or ask IT to allow $HostName without proxy sign-in"
+    }
+    $what = 'proxy'
+    if ($Schemes) { $what = $Schemes }
+    return "the proxy asks for a $what sign-in (HTTP 407) for $Name, which armis-cli and the MCP server cannot answer. Ask IT to allow $HostName without proxy sign-in, or run a local signing-in proxy (Px, cntlm) and set ARMIS_PROXY to it"
+}
+
 # Get-HostDiagnosis NAME URL PROBE: '' when PROBE reached URL, else a
 # one-line explanation.
 function Get-HostDiagnosis {
@@ -2080,9 +2122,7 @@ function Get-HostDiagnosis {
     $proxied = ($script:ProxyUrl -and -not (Test-NoProxyMatch $h))
     $masked = ConvertTo-MaskedUrl $script:ProxyUrl
     if ($proxied) { $via = " through the proxy $masked" }
-    if ($Probe.ConnectCode -eq 407 -or $Probe.Code -eq 407) {
-        return "the proxy asks for a sign-in (HTTP 407) for $Name; armis-cli and the MCP server cannot answer it. Ask IT to allow $h without proxy sign-in, or run a local signing-in proxy (Px, cntlm) and set ARMIS_PROXY to it"
-    }
+    if ($Probe.ConnectCode -eq 407 -or $Probe.Code -eq 407) { return (Get-ProxySigninProblem $Name $h $Probe.ProxyAuth) }
     switch ($Probe.Stage) {
         'ok' {
             if ($Probe.Code -eq 403 -and $Probe.ContentType -like 'text/html*') {
@@ -2834,6 +2874,30 @@ function Invoke-McpStage {
         Add-Result $n mcp-server action $msg
     } else {
         Add-Result $n mcp-server installed ok
+    }
+    Set-McpApiUrl $User
+}
+
+# Set-McpApiUrl USER: MCP server 1.4.2 sends scans to the US API whatever the
+# tenant's region, so an eu1 developer's scans fail with 401. Name the regional
+# API in every scanner .env, unless one is set already.
+function Set-McpApiUrl {
+    param($User)
+    if ($script:Cfg.ARMIS_REGION -ne 'eu1' -and -not $script:Cfg.ARMIS_API_URL) { return }
+    $url = "$(Get-ApiBase)/api/v1"
+    $files = @(Join-PathPart @($User.Home, '.armis', 'plugins', 'armis-appsec-mcp', '.env'))
+    $cache = Join-PathPart @($User.Home, '.claude', 'plugins', 'cache', 'armis-appsec-mcp', 'armis-appsec')
+    if (Test-Path -LiteralPath $cache) {
+        $files += @(Get-ChildItem -LiteralPath $cache -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName '.env' })
+    }
+    foreach ($f in $files) {
+        $r = Invoke-UserOp $User 'env-add-missing' @($f, 'APPSEC_API_URL', $url)
+        if (-not $r.Ok) {
+            Add-Result $User.Name mcp-server installed warn
+            Add-Result $User.Name mcp-server action "could not add APPSEC_API_URL=$url to $f; MCP scans will go to the US API"
+        } elseif ($r.Output -eq 'added') {
+            Write-SetupVerbose "[$($User.Name)] ${f}: APPSEC_API_URL=$url"
+        }
     }
 }
 

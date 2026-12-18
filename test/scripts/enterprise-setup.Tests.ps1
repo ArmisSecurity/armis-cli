@@ -183,7 +183,9 @@ BeforeAll {
         if ($rotate) {
             foreach ($f in $envFiles) {
                 if (-not (Test-Path -LiteralPath $f)) { continue }
-                [IO.File]::WriteAllText($f, "ARMIS_CLIENT_ID=$($script:CredId)`nARMIS_CLIENT_SECRET=$($script:CredSecret)`n")
+                # Like armis-cli: the credentials are replaced, every other entry is kept.
+                $other = @([IO.File]::ReadAllLines($f) | Where-Object { $_ -notmatch '^ARMIS_CLIENT_(ID|SECRET)=' })
+                [IO.File]::WriteAllText($f, ((@("ARMIS_CLIENT_ID=$($script:CredId)", "ARMIS_CLIENT_SECRET=$($script:CredSecret)") + $other) -join "`n") + "`n")
                 Remove-Item -LiteralPath "$f.bak" -Force -ErrorAction SilentlyContinue
                 $credStatus = 'rotated'
             }
@@ -1013,6 +1015,36 @@ Describe 'enterprise-setup.ps1' {
             Should -Invoke Invoke-HostProbe -ParameterFilter { $Url -eq 'https://eu.moose.armis.com' }
         }
 
+        It 'eu1 points every scanner .env at the EU API, once' {
+            New-Client
+            $env:ARMIS_REGION = 'eu1'
+            Invoke-Setup | Out-Null
+            Invoke-Setup | Out-Null
+            foreach ($f in @('.armis/plugins/armis-appsec-mcp/.env', '.claude/plugins/cache/armis-appsec-mcp/armis-appsec/latest/.env')) {
+                $text = [IO.File]::ReadAllText((Join-Path $script:TestUser.Home $f))
+                $text | Should -Match '(?m)^APPSEC_API_URL=https://eu.moose.armis.com/api/v1$'
+                ([regex]::Matches($text, 'APPSEC_API_URL')).Count | Should -Be 1
+                $text | Should -Match '(?m)^ARMIS_CLIENT_ID='
+            }
+        }
+
+        It 'an APPSEC_API_URL the developer set is kept' {
+            New-Client
+            $env:ARMIS_REGION = 'eu1'
+            $f = Join-Path $script:TestUser.Home '.armis/plugins/armis-appsec-mcp/.env'
+            Write-TestFile $f "ARMIS_CLIENT_ID=x`nAPPSEC_API_URL=https://moose.internal.example/api/v1"
+            Invoke-Setup | Out-Null
+            $text = [IO.File]::ReadAllText($f)
+            ([regex]::Matches($text, 'APPSEC_API_URL')).Count | Should -Be 1
+            $text | Should -Match 'moose.internal.example'
+        }
+
+        It 'us1 leaves APPSEC_API_URL unset' {
+            New-Client
+            Invoke-Setup | Out-Null
+            [IO.File]::ReadAllText((Join-Path $script:TestUser.Home '.armis/plugins/armis-appsec-mcp/.env')) | Should -Not -Match 'APPSEC_API_URL'
+        }
+
         It 'us1 installs Knowledge when asked' {
             New-Client
             $env:ARMIS_WITH_KNOWLEDGE = '1'
@@ -1439,12 +1471,13 @@ Describe 'enterprise-setup.ps1' {
             Test-Path -LiteralPath (Join-Path $script:TestUser.Home '.armis/network.env') | Should -BeFalse
         }
 
-        It 'a PAC file that splits the hosts over two proxies exits 3' {
+        It 'a PAC file that splits the hosts over two proxies uses the Armis API''s' {
             $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 0; ProxyServer = ''; ProxyOverride = ''; AutoConfigURL = 'http://wpad.corp/proxy.pac'; AutoDetect = $false }
-            $script:Stub.Pac = { param($h) if ($h -like '*github*') { 'PROXY a:1' } else { 'PROXY b:2' } }
+            $script:Stub.Pac = { param($h) if ($h -like '*armis.com') { 'PROXY b.corp:2' } else { 'PROXY a.corp:1' } }
             $r = Invoke-Setup
-            $r.Code | Should -Be 3
-            $r.Err | Should -Match 'different proxies'
+            $r.Code | Should -Not -Be 3
+            $r.All | Should -Match 'different proxies \(http://a.corp:1,http://b.corp:2\).*so http://b.corp:2 is used'
+            [IO.File]::ReadAllText((Join-Path $script:TestUser.Home '.armis/network.env')) | Should -Match 'HTTPS_PROXY=http://b.corp:2'
         }
 
         It 'a PAC file with a SOCKS proxy exits 3' {
@@ -1594,12 +1627,37 @@ Describe 'enterprise-setup.ps1' {
             (Invoke-Setup).Code | Should -Be 3
         }
 
-        It 'a proxy that wants a sign-in points to Px or cntlm' {
+        It 'a proxy that wants an NTLM or Kerberos sign-in points to Px or cntlm' {
             $script:ProxyUrl = 'http://proxy.corp:8080'
             $script:ProxyNoProxy = ''
-            $d = Get-HostDiagnosis 'Armis API' 'https://moose.armis.com' ([pscustomobject]@{ Stage = 'connect'; Code = 0; ConnectCode = 407; ContentType = ''; Issuer = ''; Error = '' })
-            $d | Should -Match 'HTTP 407'
+            $d = Get-HostDiagnosis 'Armis API' 'https://moose.armis.com' ([pscustomobject]@{ Stage = 'connect'; Code = 0; ConnectCode = 407; ProxyAuth = 'NTLM,Negotiate'; ContentType = ''; Issuer = ''; Error = '' })
+            $d | Should -Match 'NTLM,Negotiate sign-in \(HTTP 407\)'
             $d | Should -Match 'Px, cntlm'
+        }
+
+        It 'a proxy that wants a Basic sign-in suggests credentials in ARMIS_PROXY' {
+            $script:ProxyUrl = 'http://proxy.corp:8080'
+            $script:ProxyNoProxy = ''
+            $d = Get-HostDiagnosis 'Armis API' 'https://moose.armis.com' ([pscustomobject]@{ Stage = 'connect'; Code = 0; ConnectCode = 407; ProxyAuth = 'Basic'; ContentType = ''; Issuer = ''; Error = '' })
+            $d | Should -Match '\(HTTP 407, Basic\)'
+            $d | Should -Match 'ARMIS_PROXY=http://USER:PASSWORD@'
+            $d | Should -Not -Match 'cntlm'
+        }
+
+        It 'a proxy that rejects the credentials in its URL says so' {
+            $script:ProxyUrl = 'http://svc:Wr0ng@proxy.corp:8080'
+            $script:ProxyNoProxy = ''
+            $d = Get-HostDiagnosis 'Armis API' 'https://moose.armis.com' ([pscustomobject]@{ Stage = 'connect'; Code = 0; ConnectCode = 407; ProxyAuth = 'Basic'; ContentType = ''; Issuer = ''; Error = '' })
+            $d | Should -Match 'rejected the user name and password in the proxy URL'
+            $d | Should -Not -Match 'Wr0ng'
+        }
+
+        It 'Read-HttpHead collects every Proxy-Authenticate scheme' {
+            $raw = "HTTP/1.1 407 Proxy Authentication Required`r`nProxy-Authenticate: Negotiate`r`nProxy-Authenticate: NTLM`r`nProxy-Authenticate: Basic realm=`"corp`"`r`n`r`n"
+            $ms = New-Object IO.MemoryStream (, [Text.Encoding]::ASCII.GetBytes($raw))
+            $h = Read-HttpHead $ms
+            $h.Code | Should -Be 407
+            $h.AuthSchemes | Should -Be @('Negotiate', 'NTLM', 'Basic')
         }
 
         It 'a block page is reported as a blocked host' {
