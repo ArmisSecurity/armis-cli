@@ -49,8 +49,11 @@ Two hosts are used but not tested:
 Find out how the machines reach the internet:
 
 - **No proxy, a PAC file, a static proxy, or proxy auto-discovery (WPAD) in the macOS network settings.** No setting is needed. The script reads the macOS settings, evaluates a PAC file, and finds a WPAD PAC file through DHCP or `wpad.<domain>`.
-- **A PAC file that sends these hosts through different proxies, or only through SOCKS.** Set `ARMIS_PROXY=http://<proxy>:<port>`.
-- **A proxy that asks for a sign-in (HTTP 407).** armis-cli and the MCP server cannot answer it. Either allow the hosts above without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it.
+- **A PAC file that answers only `SOCKS` for these hosts.** Set `ARMIS_PROXY=http://<proxy>:<port>`.
+- **A PAC file that sends these hosts through different proxies.** armis-cli and the MCP server take one proxy, so the script uses the one the PAC file gives for the Armis API, warns, and checks every host through it. Set `ARMIS_PROXY` if another proxy should carry them.
+- **Only a Web (HTTP) proxy in the macOS settings, with no Secure Web (HTTPS) proxy.** macOS then sends HTTPS directly, and so does the script. If that proxy also carries HTTPS, set `ARMIS_PROXY` to it; the script's warning names it.
+- **A proxy that asks for a user name and password (HTTP 407, Basic).** Put a service account in the URL: `ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port>`. It is masked in the log and the report, and saved in each developer's `network.env` (mode 0600). Or allow the hosts above without proxy authentication.
+- **A proxy that asks for a Windows-domain sign-in (HTTP 407, NTLM or Negotiate).** armis-cli and the MCP server cannot answer it. Allow the hosts above without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it.
 
 ### TLS inspection
 
@@ -222,10 +225,11 @@ The script picks one proxy, in this order:
 3. The macOS proxy settings (`scutil --proxy`):
    - **A PAC file** is downloaded directly, not through a proxy. It must be an `http://`, `https://` or `file://` URL. It is run for each host in [Network](#network). From each answer, such as `PROXY a:8080; PROXY b:8080; DIRECT`, the script takes the first entry that is `DIRECT` or a proxy that accepts a connection within 3 seconds. `SOCKS` entries are skipped. If no listed proxy answers, the first one is kept, so the network check names the problem.
      - Hosts it sends `DIRECT` go into `NO_PROXY`.
-     - If the hosts end up on more than one proxy, or an answer lists only `SOCKS` entries, the script stops (exit 3) and asks for `ARMIS_PROXY`.
+     - If the hosts end up on more than one proxy, the script uses the Armis API's for all of them and warns. The host checks show any host that proxy cannot reach.
+     - If an answer lists only `SOCKS` entries, the script stops (exit 3) and asks for `ARMIS_PROXY`.
 
      The PAC file runs in macOS's JavaScript engine (`jsc`) with its file functions removed, under a 15-second limit, and as `nobody` when the script runs as root. `dnsResolve` answers only for those hosts, and `myIpAddress` is the address of the default interface.
-   - **A static HTTPS proxy** is used as it is. Its bypass list becomes `NO_PROXY`. Entries such as `*.corp` become `.corp`, and partial IP ranges are left out.
+   - **A static HTTPS proxy** is used as it is. Its bypass list becomes `NO_PROXY`. Entries such as `*.corp` become `.corp`, and partial IP ranges are left out. A Web (HTTP) proxy alone is not used, because macOS sends HTTPS directly then; the script warns and names it.
    - **Auto-discovery (WPAD)**: the script looks for the PAC file as macOS does. It tries the URL from DHCP (option 252) first, then `http://wpad.<domain>/wpad.dat` for each DNS search domain and its parent domains. It never tries a top-level domain, or a country's shared level such as `ac.il` or `co.uk`. The first PAC file found is used as above, and the report shows it as `WPAD <url>`. If none is found, the script warns and connects directly.
 
 The proxy must be an `http(s)://host:port` URL. Credentials in it are masked in the log and the report. `localhost,127.0.0.1` and `ARMIS_NO_PROXY` are added to `NO_PROXY`.
@@ -248,7 +252,10 @@ the TLS certificate for pypi.org is issued by "Corp Inspection CA", which this M
 
 | Report | Meaning |
 |---|---|
-| `the proxy asks for a sign-in (HTTP 407)` | The proxy needs authentication, which armis-cli and the MCP server cannot provide. Allow the host without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it. |
+| `the proxy asks for a user name and password (HTTP 407, Basic)` | Set `ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port>` with a service account, or allow the host without proxy authentication. |
+| `the proxy asks for a ... sign-in (HTTP 407)` | NTLM or Negotiate, which armis-cli and the MCP server cannot answer. Allow the host without proxy authentication, or run a local signing-in proxy (Px, cntlm) and set `ARMIS_PROXY` to it. |
+| `the proxy rejected the user name and password in the proxy URL` | The credentials in `ARMIS_PROXY` are wrong or expired. |
+| `macOS has a Web (HTTP) proxy, ..., but no Secure Web (HTTPS) proxy` | If that proxy carries HTTPS too, set `ARMIS_PROXY` to it. Otherwise ask IT how HTTPS leaves the network. |
 | `the TLS certificate for <host> is issued by "...", which this Mac does not trust` | Deploy that CA to the Keychain, or exempt the host from inspection. |
 | `the TLS handshake with <host> timed out` | A TLS-inspecting proxy or firewall is holding the connection. Allow the host. |
 | `answered HTTP 403 with a web page` | A block page: a proxy or firewall blocks the host. |
@@ -280,6 +287,8 @@ With agent hooks off and no [commit gate](#commit-gate), nothing blocks an unsca
 ### Region eu1
 
 Set `ARMIS_REGION=eu1`. The script then tests `eu.moose.armis.com` instead of `moose.armis.com`, and writes `ARMIS_REGION` to the managed profile block.
+
+MCP server 1.4.2 sends scans to `moose.armis.com` whatever the tenant's region, so an `eu1` tenant's scans fail there with 401. After installing, the script adds `APPSEC_API_URL=https://eu.moose.armis.com/api/v1` to each scanner `.env` it manages (the shared plugin and the Claude Code plugin cache). A file that already sets `APPSEC_API_URL` is left alone. With `ARMIS_API_URL` set, that URL plus `/api/v1` is written instead, in any region.
 
 Armis Knowledge is not available in `eu1`. With `ARMIS_WITH_KNOWLEDGE=1`, it is not installed, and a `knowledge` row says `Armis Knowledge is not available in region eu1; not installed`. That row does not change the exit code.
 
@@ -449,7 +458,8 @@ Find the row's Action text in this table. The log is at `ARMIS_LOG_DIR/enterpris
 | Exits 3 at once with `ERROR: ... Run with --help for usage.` | A setting is missing or invalid. Typical causes: `ARMIS_REGION is required: us1, eu1 or au1`; `ARMIS_MCP_VERSION is required with --non-interactive`; `ARMIS_CLI_VERSION ... is too old`; a credentials file with the wrong owner or mode. |
 | A `network: <host>` row | See [what the host checks report](#proxy-and-tls-inspection). Run `armis-cli mcp doctor --network` as the user for a step-by-step report (proxy, DNS, TLS, certificate issuer). |
 | `cannot continue without GitHub raw files ...` | Allow `raw.githubusercontent.com`, or set `ARMIS_INSTALLER_URL` (and `ARMIS_INSTALLER_SHA256`) to an internal copy of the installer. |
-| `the PAC file answers '...'`, `sends the setup hosts through different proxies`, `could not be evaluated`, `could not download` or `unsupported PAC URL` | Set `ARMIS_PROXY` to the HTTP proxy to use, or `none`. |
+| `the PAC file answers '...'`, `could not be evaluated`, `could not download` or `unsupported PAC URL` | Set `ARMIS_PROXY` to the HTTP proxy to use, or `none`. |
+| `the PAC file sends the setup hosts through different proxies` (warning) | The Armis API's proxy is used for every host. Set `ARMIS_PROXY` if another one should be used. |
 | `macOS proxy auto-discovery (WPAD) is on, but no PAC file was found` | Neither DHCP nor `wpad.<domain>` served a PAC file, so the script connected directly. Set `ARMIS_PROXY` if the network needs a proxy. |
 | `network check reported problems` on the `armis-cli` row | Run `armis-cli mcp doctor --network` as the user. |
 | `could not write .../network.env` | armis-cli and the MCP server will not use the proxy. Check that the user owns `~/.armis`. |
