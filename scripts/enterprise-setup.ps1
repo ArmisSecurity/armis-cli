@@ -35,9 +35,9 @@
 # from arguments. They are not written to logs or reports.
 #
 # Requirements: Windows 10 1809 or later (x64), Windows PowerShell 5.1 or
-# PowerShell 7. Git for Windows for Claude Code. Python 3.11+ on each
-# developer's PATH, or the script installs a private Python 3.12
-# (ARMIS_INSTALL_PYTHON).
+# PowerShell 7. Git for Windows, or the script installs it
+# (ARMIS_INSTALL_GIT). Python 3.11+ on each developer's PATH, or the script
+# installs a private Python 3.12 (ARMIS_INSTALL_PYTHON).
 param(
     [switch]$DryRun,
     [switch]$Uninstall,
@@ -140,6 +140,14 @@ function Read-Config {
     # release from GitHub, checked against the checksums below.
     $c.ARMIS_PYTHON_URL = Get-Setting 'ARMIS_PYTHON_URL' ''
     $c.ARMIS_PYTHON_SHA256 = Get-Setting 'ARMIS_PYTHON_SHA256' ''
+    # Git for Windows, whose bash.exe runs the agent hooks and Claude Code's MCP
+    # server. auto: install it when missing, for the whole PC as SYSTEM and
+    # otherwise for this account only (no admin rights needed); 0: report it instead.
+    $c.ARMIS_INSTALL_GIT = Get-Setting 'ARMIS_INSTALL_GIT' 'auto'
+    # An internal copy of the Git for Windows installer (Git-*-64-bit.exe) and
+    # its SHA-256, both required together. Default: the pinned release from GitHub.
+    $c.ARMIS_GIT_URL = Get-Setting 'ARMIS_GIT_URL' ''
+    $c.ARMIS_GIT_SHA256 = Get-Setting 'ARMIS_GIT_SHA256' ''
 
     # Logs and reports. Default: %ProgramData%\Armis\Logs as SYSTEM,
     # %LOCALAPPDATA%\Armis\Logs otherwise.
@@ -183,6 +191,10 @@ $script:PythonReleaseUrl = 'https://github.com/astral-sh/python-build-standalone
 $script:PythonSha256X64 = '5039be67784d9dbe0f4b91bca9a7031d1b0ad3b79cf36ce5798553fbdc3b41bb'
 $script:PythonSha256Arm64 = '11508ee8375b8b8381a1fe148b4ee5d07d747c41ea0de78df561ef0cdc502ed0'
 $script:PythonMark = '.installed-by-armis-enterprise-setup'
+$script:GitBuild = '2.56.1.2'
+$script:GitReleaseUrl = 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2'
+$script:GitSha256X64 = '4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f'
+$script:GitSha256Arm64 = '5ff5bb442ad5cfead030b4a3e490dc7e7d74b83f3a6b1ed85c8e66529c36cbff'
 # armis-cli looks for Python under these names, taking the first match on PATH for each.
 $script:PythonCandidates = @('python3.14', 'python3.13', 'python3.12', 'python3.11', 'python3', 'python')
 $script:AllClients = @('cursor', 'vscode', 'vscode-insiders', 'copilot', 'codex', 'claude', 'antigravity',
@@ -221,6 +233,8 @@ function Reset-State {
     $script:CliDir = ''
     $script:CliBin = ''
     $script:CliCosign = 'unknown'
+    $script:GitErr = ''
+    $script:GitMachineTried = $false
     $script:ForcedExit = 0
     $script:FinalCode = 0
     $script:SkipReport = $false
@@ -2653,6 +2667,75 @@ function Remove-PrivatePython {
     $null = Invoke-UserOp $User 'remove' @($dir)
 }
 
+# Get-GitInstaller: download the Git for Windows installer to Work once per run
+# and check its SHA-256; '' on failure, with GitErr saying why.
+function Get-GitInstaller {
+    $exe = Join-Path $script:Work 'git-setup.exe'
+    if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    $url = $script:Cfg.ARMIS_GIT_URL
+    $sum = $script:Cfg.ARMIS_GIT_SHA256
+    if (-not $url) {
+        if ($script:OS.Arch -eq 'ARM64') {
+            $url = "$($script:GitReleaseUrl)/Git-$($script:GitBuild)-arm64.exe"
+            $sum = $script:GitSha256Arm64
+        } else {
+            $url = "$($script:GitReleaseUrl)/Git-$($script:GitBuild)-64-bit.exe"
+            $sum = $script:GitSha256X64
+        }
+    }
+    $part = "$exe.part"
+    $err = Invoke-Download $url $part 600
+    if ($err) {
+        Write-SetupWarning $err
+        $script:GitErr = "could not download Git for Windows from $url"
+        return ''
+    }
+    $got = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($got -ne $sum) {
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        $script:GitErr = "the Git for Windows download from $url has SHA-256 $got, not the expected $sum; it was not installed"
+        return ''
+    }
+    Move-Item -LiteralPath $part -Destination $exe -Force
+    return $exe
+}
+
+# Install-GitForWindows USER: run the Git for Windows installer silently. As
+# SYSTEM it installs once for the whole PC; otherwise only for this account,
+# which needs no admin rights.
+function Install-GitForWindows {
+    param($User)
+    $n = $User.Name
+    if ($script:IsSystem) { $scope = '/ALLUSERS' } else { $scope = '/CURRENTUSER' }
+    if ($script:DryRunMode) {
+        Write-SetupLog "[dry-run] would install Git for Windows $($script:GitBuild) ($scope)"
+        Add-Result $n git-bash detected no
+        Add-Result $n git-bash installed skip
+        return
+    }
+    if ($script:IsSystem -and $script:GitMachineTried) { return }
+    $script:GitMachineTried = $true
+    Write-SetupLog "[$n] no Git for Windows; installing Git for Windows $($script:GitBuild) ($scope)"
+    $script:GitErr = ''
+    $exe = Get-GitInstaller
+    if (-not $exe) {
+        Add-Result $n git-bash detected no
+        Add-Result $n git-bash installed fail
+        Add-Result $n git-bash action $script:GitErr
+        return
+    }
+    $log = Join-Path $script:Work 'git-setup.log'
+    Invoke-AsUser -User $null -File $exe -TimeoutSec 900 -Arguments @(
+        '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-', '/SUPPRESSMSGBOXES', $scope, "/LOG=$log")
+    Add-Result $n git-bash detected no
+    if ($script:LastRc -ne 0 -or -not (Test-GitBash $User)) {
+        Add-Result $n git-bash installed fail
+        Add-Result $n git-bash action "the Git for Windows installer exited with $($script:LastRc) (log: $log); install Git for Windows for $n, then re-run"
+        return
+    }
+    Add-Result $n git-bash installed ok
+}
+
 # Test-GitBash USER: Git for Windows' bash.exe, found the way the MCP server's
 # Windows launcher looks for it.
 function Test-GitBash {
@@ -2771,10 +2854,14 @@ function Invoke-McpStage {
         return
     }
 
-    if ($targets -contains 'claude' -and -not (Test-GitBash $User)) {
-        Add-Result $n git-bash detected no
-        Add-Result $n git-bash installed warn
-        Add-Result $n git-bash action "Git for Windows was not found for ${n}: Claude Code starts the MCP server and runs the agent hooks with its bash.exe. Install Git for Windows"
+    if (-not (Test-GitBash $User)) {
+        if ($script:Cfg.ARMIS_INSTALL_GIT -eq 'auto') {
+            Install-GitForWindows $User
+        } elseif ($targets -contains 'claude') {
+            Add-Result $n git-bash detected no
+            Add-Result $n git-bash installed warn
+            Add-Result $n git-bash action "Git for Windows was not found for ${n}: Claude Code starts the MCP server and runs the agent hooks with its bash.exe. Install Git for Windows, or set ARMIS_INSTALL_GIT=auto"
+        }
     }
 
     $py = Find-UserPython $User
@@ -3590,13 +3677,17 @@ function Initialize-Run {
     if ($cfg.ARMIS_SSO_LOGIN -notin @('auto', 'now', 'skip')) { Stop-Usage 'ARMIS_SSO_LOGIN must be auto, now or skip' }
     if ($cfg.ARMIS_AGENT_HOOKS -notin @('', 'on', 'off')) { Stop-Usage 'ARMIS_AGENT_HOOKS must be on or off' }
     if ($cfg.ARMIS_INSTALL_PYTHON -notin @('auto', '0')) { Stop-Usage 'ARMIS_INSTALL_PYTHON must be auto or 0' }
-    if ($cfg.ARMIS_PYTHON_URL -or $cfg.ARMIS_PYTHON_SHA256) {
-        if (-not $cfg.ARMIS_PYTHON_URL -or -not $cfg.ARMIS_PYTHON_SHA256) { Stop-Usage 'set ARMIS_PYTHON_URL and ARMIS_PYTHON_SHA256 together' }
-        if ($cfg.ARMIS_PYTHON_URL -notmatch '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/%+-]*$') {
-            Stop-Usage 'ARMIS_PYTHON_URL must be an https:// URL with no query or credentials'
+    if ($cfg.ARMIS_INSTALL_GIT -notin @('auto', '0')) { Stop-Usage 'ARMIS_INSTALL_GIT must be auto or 0' }
+    foreach ($mirror in @('PYTHON', 'GIT')) {
+        $uk = "ARMIS_${mirror}_URL"
+        $sk = "ARMIS_${mirror}_SHA256"
+        if (-not $cfg[$uk] -and -not $cfg[$sk]) { continue }
+        if (-not $cfg[$uk] -or -not $cfg[$sk]) { Stop-Usage "set $uk and $sk together" }
+        if ($cfg[$uk] -notmatch '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/%+-]*$') {
+            Stop-Usage "$uk must be an https:// URL with no query or credentials"
         }
-        $cfg.ARMIS_PYTHON_SHA256 = $cfg.ARMIS_PYTHON_SHA256.ToLowerInvariant()
-        if ($cfg.ARMIS_PYTHON_SHA256 -notmatch '^[0-9a-f]{64}$') { Stop-Usage 'ARMIS_PYTHON_SHA256 must be 64 hex characters' }
+        $cfg[$sk] = $cfg[$sk].ToLowerInvariant()
+        if ($cfg[$sk] -notmatch '^[0-9a-f]{64}$') { Stop-Usage "$sk must be 64 hex characters" }
     }
     foreach ($v in @('ARMIS_ALLOW_LATEST', 'ARMIS_HOOK_ENABLE', 'ARMIS_HOOK_FAIL_OPEN', 'ARMIS_WITH_KNOWLEDGE', 'ARMIS_SAMPLE_SCAN',
             'ARMIS_KEEP_CREDENTIALS', 'ARMIS_REMOVE_CLI', 'ARMIS_REQUIRE_COSIGN')) {

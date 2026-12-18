@@ -296,7 +296,7 @@ BeforeAll {
         $copy = @{}
         if ($Env) { foreach ($k in $Env.Keys) { $copy[$k] = $Env[$k] } }
         $script:Calls.Add([pscustomobject]@{
-                User = $u.Name; File = $File; Args = $A; Creds = [bool]$Creds; Env = $copy; Cwd = $Cwd
+                User = $u.Name; AsSelf = (-not $User); File = $File; Args = $A; Creds = [bool]$Creds; Env = $copy; Cwd = $Cwd
                 NoUpdateCheck = $env:ARMIS_NO_UPDATE_CHECK; AgentHooks = $env:ARMIS_AGENT_HOOKS; ApiUrl = $env:ARMIS_API_URL
                 Proxy = $env:HTTPS_PROXY; SecretInEnv = [bool]$env:ARMIS_CLIENT_SECRET
             })
@@ -323,6 +323,10 @@ BeforeAll {
             return
         } elseif ($leaf -in @('powershell', 'pwsh') -and $A -contains '-File') {
             $rc = Invoke-FakeInstaller $A $so
+        } elseif ($leaf -eq 'git-setup') {
+            $script:Stub.GitRuns += , $A
+            $rc = $script:Stub.GitRc
+            if ($rc -eq 0) { $script:Stub.GitOk = $true }
         } elseif ($leaf -eq 'git') {
             if (Test-Path -LiteralPath (Join-Path $A[1] '.git')) { [void]$so.AppendLine('.git/hooks'); $rc = 0 }
             else { [void]$se.AppendLine('fatal: not a git repository'); $rc = 128 }
@@ -354,6 +358,7 @@ BeforeAll {
         if ($script:Stub.Wpad.ContainsKey($Url)) { [IO.File]::WriteAllText($OutFile, $script:Stub.Wpad[$Url]); return '' }
         if ($Url -match 'wpad|\.pac$') { return 'The remote server returned an error: (404) Not Found.' }
         if ($Url -like '*.tar.gz') { [IO.File]::WriteAllBytes($OutFile, $script:Stub.PythonBytes); return '' }
+        if ($Url -like '*.exe') { [IO.File]::WriteAllBytes($OutFile, $script:Stub.GitBytes); return '' }
         [IO.File]::WriteAllText($OutFile, $script:Stub.InstallerText)
         return ''
     }
@@ -399,6 +404,7 @@ Describe 'enterprise-setup.ps1' {
             DoctorExit = 0; ScanFail = $false; InstallerRuns = 0; InstallerRc = 0
             InstallerOutput = "Verifying signature with cosign...`nSignature verified`narmis-cli installed"
             InstallerText = '# install.ps1'; DownloadFail = $false; PythonBytes = [byte[]]@(1, 2, 3)
+            GitBytes = [byte[]]@(4, 5, 6); GitRc = 0; GitRuns = @(); GitOk = $false
             Probes = @{}; Pac = $null; NoPython = $false; Cosign = $false; Latest = ''
             TcpDown = @(); DhcpPac = ''; DnsDomains = @(); Wpad = @{}
             Inet = [pscustomobject]@{ ProxyEnable = 0; ProxyServer = ''; ProxyOverride = ''; AutoConfigURL = ''; AutoDetect = $false }
@@ -971,12 +977,14 @@ Describe 'enterprise-setup.ps1' {
             (Get-Row vscode).Action | Should -Not -Match 'restart'
         }
 
-        It 'Claude Code without Git for Windows is a warning' {
+        It 'with ARMIS_INSTALL_GIT=0, Claude Code without Git for Windows is a warning' {
             New-Client
             Mock Test-GitBash { $false }
+            $env:ARMIS_INSTALL_GIT = '0'
             (Invoke-Setup).Code | Should -Be 1
             (Get-Row git-bash).Installed | Should -Be 'warn'
-            (Get-Row git-bash).Action | Should -Match 'Install Git for Windows'
+            (Get-Row git-bash).Action | Should -Match 'Install Git for Windows, or set ARMIS_INSTALL_GIT=auto'
+            $script:Stub.GitRuns.Count | Should -Be 0
         }
 
         It '-Only and -Skip choose the clients' {
@@ -1727,6 +1735,100 @@ Describe 'enterprise-setup.ps1' {
         }
     }
 
+    Context 'Git for Windows' {
+        BeforeEach {
+            Mock Test-GitBash { $script:Stub.GitOk }
+            $env:ARMIS_GIT_URL = 'https://mirror.example/Git-64-bit.exe'
+            $env:ARMIS_GIT_SHA256 = Get-Sha256 $script:Stub.GitBytes
+        }
+
+        It 'a developer without Git for Windows gets it for their account only, silently' {
+            New-Client
+            (Invoke-Setup).Code | Should -Be 0
+            (Get-Row git-bash).Installed | Should -Be 'ok'
+            $script:Stub.GitRuns.Count | Should -Be 1
+            $a = $script:Stub.GitRuns[0]
+            $a | Should -Contain '/CURRENTUSER'
+            $a | Should -Not -Contain '/ALLUSERS'
+            $a | Should -Contain '/VERYSILENT'
+            $a | Should -Contain '/NORESTART'
+            @($script:Calls | Where-Object { [IO.Path]::GetFileName($_.File) -eq 'git-setup.exe' -and $_.AsSelf }).Count | Should -Be 1
+        }
+
+        It 'Git for Windows is installed before armis-cli registers the MCP server' {
+            New-Client
+            Invoke-Setup | Out-Null
+            $git = -1
+            $install = -1
+            for ($i = 0; $i -lt $script:Calls.Count; $i++) {
+                $c = $script:Calls[$i]
+                if ($git -lt 0 -and [IO.Path]::GetFileName($c.File) -eq 'git-setup.exe') { $git = $i }
+                if ($install -lt 0 -and [IO.Path]::GetFileNameWithoutExtension($c.File) -eq 'armis-cli' -and $c.Args -contains 'install') { $install = $i }
+            }
+            $git | Should -BeGreaterThan -1
+            $git | Should -BeLessThan $install
+        }
+
+        It 'Git for Windows that is already there is left alone' {
+            New-Client
+            $script:Stub.GitOk = $true
+            (Invoke-Setup).Code | Should -Be 0
+            $script:Stub.GitRuns.Count | Should -Be 0
+            Get-Row git-bash | Should -BeNullOrEmpty
+            $script:Downloads | Should -Not -Contain $env:ARMIS_GIT_URL
+        }
+
+        It 'a user with no editor gets no Git for Windows' {
+            (Invoke-Setup).Code | Should -Be 0
+            $script:Stub.GitRuns.Count | Should -Be 0
+        }
+
+        It 'a Git for Windows download with the wrong checksum is not run' {
+            New-Client
+            $env:ARMIS_GIT_SHA256 = 'b' * 64
+            (Invoke-Setup).Code | Should -Be 1
+            (Get-Row git-bash).Installed | Should -Be 'fail'
+            (Get-Row git-bash).Action | Should -Match 'was not installed'
+            $script:Stub.GitRuns.Count | Should -Be 0
+        }
+
+        It 'the pinned Git for Windows release and checksum are used without a mirror' {
+            New-Client
+            $env:ARMIS_GIT_URL = $null
+            $env:ARMIS_GIT_SHA256 = $null
+            Invoke-Setup | Out-Null
+            $script:Downloads | Should -Contain "$($script:GitReleaseUrl)/Git-$($script:GitBuild)-64-bit.exe"
+            (Get-Row git-bash).Action | Should -Match $script:GitSha256X64
+        }
+
+        It 'a failing Git for Windows installer is reported with its log' {
+            New-Client
+            $script:Stub.GitRc = 1
+            (Invoke-Setup).Code | Should -Be 1
+            (Get-Row git-bash).Installed | Should -Be 'fail'
+            (Get-Row git-bash).Action | Should -Match 'exited with 1 \(log: .*git-setup\.log\)'
+        }
+
+        It 'a dry run downloads and installs nothing' {
+            New-Client
+            Invoke-Setup @{ DryRun = $true } | Out-Null
+            $script:Stub.GitRuns.Count | Should -Be 0
+            $script:Downloads | Should -Not -Contain $env:ARMIS_GIT_URL
+        }
+
+        It 'ARMIS_GIT_URL without its checksum exits 3' {
+            $env:ARMIS_GIT_SHA256 = $null
+            $r = Invoke-Setup
+            $r.Code | Should -Be 3
+            $r.Err | Should -Match 'set ARMIS_GIT_URL and ARMIS_GIT_SHA256 together'
+        }
+
+        It 'an invalid ARMIS_INSTALL_GIT exits 3' {
+            $env:ARMIS_INSTALL_GIT = 'yes'
+            (Invoke-Setup).Code | Should -Be 3
+        }
+    }
+
     Context 'as SYSTEM' {
         BeforeEach {
             $script:SavedSystemRoot = $env:SystemRoot
@@ -1808,6 +1910,19 @@ Describe 'enterprise-setup.ps1' {
             $env:ARMIS_TARGET_USERS = 'dev,alice'
             (Invoke-Setup).Code | Should -Be 1
             (Get-Row mcp-server 'alice').Action | Should -Match 'alice is not signed in'
+        }
+
+        It 'as SYSTEM, Git for Windows is installed once for the whole PC' {
+            New-Client
+            Mock Test-GitBash { $script:Stub.GitOk }
+            $script:Stub.GitBytes = [byte[]]@(7, 8, 9)
+            $env:ARMIS_GIT_URL = 'https://mirror.example/Git-64-bit.exe'
+            $env:ARMIS_GIT_SHA256 = Get-Sha256 $script:Stub.GitBytes
+            (Invoke-Setup).Code | Should -Be 0
+            $script:Stub.GitRuns.Count | Should -Be 1
+            $script:Stub.GitRuns[0] | Should -Contain '/ALLUSERS'
+            @($script:Calls | Where-Object { [IO.Path]::GetFileName($_.File) -eq 'git-setup.exe' -and $_.AsSelf }).Count | Should -Be 1
+            (Get-Row git-bash).Installed | Should -Be 'ok'
         }
 
         It 'nobody signed in is a warning' {
