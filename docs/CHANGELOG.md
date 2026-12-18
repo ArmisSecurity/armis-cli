@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A symlinked editor or agent config (for example one kept in a dotfiles repository) stays a symlink when install, hooks or uninstall rewrite it; the change goes to the file it points at. (PPSC-2209)
+
 ### Security
 
 ---
