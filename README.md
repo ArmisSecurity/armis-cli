@@ -133,7 +133,7 @@ go install github.com/ArmisSecurity/armis-cli/cmd/armis-cli@latest
 
 ### Fleet / MDM deployment (macOS)
 
-To roll out armis-cli and the Armis AppSec MCP server to many Macs, run `scripts/enterprise-setup.sh` by hand or from Jamf, Kandji or another MDM. It installs a pinned armis-cli, registers the MCP server in Cursor, VS Code with Copilot, Copilot CLI, Codex, Claude Code, Antigravity and Junie (and JetBrains projects you list), checks the result, and writes a JSON report per machine, user and component.
+To roll out armis-cli and the Armis AppSec MCP server to many Macs, run `scripts/enterprise-setup.sh` by hand or from Jamf, Kandji or another MDM. It installs a pinned armis-cli and MCP server, registers the server in every editor and code agent armis-cli supports that it finds (and JetBrains projects you list), works out the proxy (including a PAC file) and tests every host through it, installs a private Python when a developer has none, checks the result, and writes a JSON report per machine, user and component.
 
 ```bash
 ARMIS_CLI_VERSION=1.27.0 ./scripts/enterprise-setup.sh --dry-run          # preview
@@ -496,7 +496,7 @@ Invoke-WebRequest -Uri "https://github.com/ArmisSecurity/armis-cli/releases/late
 ```text
 --client-id string      Client ID for JWT authentication (env: ARMIS_CLIENT_ID) [recommended]
 --client-secret string  Client secret for JWT authentication (env: ARMIS_CLIENT_SECRET) [recommended]
---region string         Armis cloud region (env: ARMIS_REGION)
+--region string         Armis cloud region: us1, eu1 or au1 (env: ARMIS_REGION)
 --token string          API token for Basic authentication (env: ARMIS_API_TOKEN) [legacy]
 --tenant-id string      Tenant identifier for Basic auth (env: ARMIS_TENANT_ID) [legacy]
 ```
@@ -1201,6 +1201,19 @@ armis-cli mcp update     # update the server and re-register editors
 armis-cli mcp doctor     # diagnose why an editor doesn't see or can't use the server
 ```
 
+#### Agent hooks
+
+In Claude Code, Cursor, Codex CLI, Copilot CLI and Cline, `install` also adds agent hooks: the agent is stopped before `git commit`, `git push` or `gh pr create` until it has scanned the change. To install without them, or to remove them from an earlier install:
+
+```bash
+armis-cli install --agent-hooks off   # or ARMIS_AGENT_HOOKS=off
+armis-cli install --agent-hooks on    # turn them back on
+```
+
+The choice is saved, and `mcp update` and `mcp doctor --fix` keep it. Only Armis entries are removed: your own hooks and other plugins' hooks stay. Restart Claude Code after changing it.
+
+With agent hooks off, nothing stops an agent from committing, pushing or opening a pull request without a scan. The git pre-commit hook (`armis-cli hook init`) is separate and still checks every commit in the repositories where it is installed, whoever makes it.
+
 #### Scripted installs and credential rotation
 
 For CI and device-management rollouts, `install` and `uninstall` can report their result as one JSON document on stdout. Spinners and human text stay on stderr, `--format json` implies `--non-interactive`, and the exit code is the same as without it.
@@ -1233,9 +1246,17 @@ Install output:
 }
 ```
 
-`clients[].client` is a stable lowercase id (`cursor`, `vscode`, `copilot`, `codex`, `claude`, `antigravity`, `junie`, `jetbrains`, and so on). `status` is `ok`, `fail`, `warn` (manual setup needed, as for JetBrains) or `skip`. `hook` appears for clients with a native hook and is `ok` or `warn`. `plugin.version` is the installed release (the pinned one when `--plugin-version` or `ARMIS_MCP_VERSION` is set, and `pinned` is then `true`). A failed client or a hook warning makes the command exit non-zero and is named in `error`; in a full install, Claude Code is `skip` when `~/.claude` does not exist. `uninstall` does the same for clients, hooks, the pre-commit hook and plugin files it could not remove. `knowledge` is `null` unless `--with-knowledge` was given. `credentials.status` is `written`, `kept`, `rotated`, `none` or `failed`. A fatal error adds an `error` field and still exits non-zero.
+`clients[].client` is a stable lowercase id (`cursor`, `vscode`, `copilot`, `codex`, `claude`, `antigravity`, `junie`, `jetbrains`, and so on). `status` is `ok`, `fail`, `warn` (manual setup needed, as for JetBrains) or `skip`. `hook` appears for clients with an agent hook (Claude Code, Cursor, Codex CLI, Copilot CLI, Cline) and is `ok`, `warn`, or `skip` when agent hooks are off. `plugin.version` is the installed release (the pinned one when `--plugin-version` or `ARMIS_MCP_VERSION` is set, and `pinned` is then `true`). A failed client or a hook warning makes the command exit non-zero and is named in `error`; in a full install, Claude Code is `skip` when `~/.claude` does not exist. `uninstall` does the same for clients, hooks, the pre-commit hook and plugin files it could not remove. `knowledge` is `null` unless `--with-knowledge` was given. `credentials.status` is `written`, `kept`, `rotated`, `none` or `failed`. A fatal error adds an `error` field and still exits non-zero.
 
-`install` keeps an existing `.env` as it is. To replace the client ID and secret, set `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` and pass `--rotate-credentials`:
+`install` also tells the MCP server where your tenant lives. In every `.env` it manages (the shared plugin, the Claude Code plugin cache copy and Armis Knowledge) it sets:
+
+- `ARMIS_REGION`, from `--region`/`ARMIS_REGION`, else from the region of the client credentials it was given (it asks the Armis auth service), else from `ARMIS_API_URL` when that is the EU host. An SSO install has no credentials to ask with, so set `ARMIS_REGION` for it.
+- `APPSEC_API_URL`, the API the server calls: `<ARMIS_API_URL>/api/v1` when `ARMIS_API_URL` is set, else the region's host, for example `https://eu.moose.armis.com/api/v1`. It is left out for the default host, unless the file points somewhere else.
+- `SSL_CERT_FILE`, `SSL_CERT_DIR` and `REQUESTS_CA_BUNDLE`, when they are set in the shell that runs `install`. Proxy variables are not copied: a proxy written into `.env` would stay in use on every network the machine moves to.
+
+These are merged into an existing `.env`: other lines, comments and the client ID and secret stay as they are, and the file keeps its mode (never more open than `0600`). A value from this run replaces a different one already in the file, and `install` prints each setting it changed with the old value. Re-running `install` with nothing new leaves the files untouched. `--region`/`ARMIS_REGION` must be `us1`, `eu1` or `au1`; any other value stops every command with an error.
+
+`install` keeps the client ID and secret already in a `.env`; it adds `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` from its environment only to a file that has none. To replace them, set `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` and pass `--rotate-credentials`:
 
 ```bash
 ARMIS_CLIENT_ID=... ARMIS_CLIENT_SECRET=... armis-cli install --rotate-credentials
@@ -1250,7 +1271,10 @@ This overwrites the two values in every `.env` the run manages: the shared plugi
 - the plugin version against the latest release, plugin files, the Python venv (including a base Python that was uninstalled or upgraded), and credentials
 - every editor config: the entry still exists, its command and envFile exist, and the server starts **exactly as that editor launches it** and answers `initialize`, `tools/list`, and a diagnostic tool call, each timed separately, so a server that starts fine but hangs in a tool call isn't reported as a slow start
 - the scanner's `server.log`: tool calls from real editor sessions that never finished or were unusually slow
-- that the credentials are accepted, and that the server's own Python runtime can reach the Armis API (proxy and TLS-inspection problems often affect it and not the CLI)
+- which API the server calls (`APPSEC_API_URL`, else `APPSEC_ENV=dev`, else `ARMIS_REGION` on releases after 1.4.2, else the default host) and which setting chose it. On releases after 1.4.2 an `ARMIS_REGION` that is not `us1`, `eu1` or `au1` fails here, because the server then fails every scan
+- that the credentials are accepted, and that the server's own Python runtime and the CLI can reach the API the server calls (proxy and TLS-inspection problems often affect it and not the CLI)
+- that your tenant's region (from the token, or from the `armis-cli auth login` session) is served by that API. An EU tenant whose server is pinned to `https://moose.armis.com`, or runs plugin 1.4.2 or older, fails here with the fix: set `APPSEC_API_URL=https://eu.moose.armis.com/api/v1` in the server's `.env`. On releases after 1.4.2 with nothing pinning the host, the server follows the token's region, so this passes and the network checks use that region's host
+- without client credentials in `.env`, that `~/.armis/.sessions` has a login for the host the server calls; a login for another host fails. On releases after 1.4.2 with nothing pinning the host, a login for `https://moose.armis.com` or `https://eu.moose.armis.com` will do, chosen as the server chooses it
 - VS Code / Copilot: VS Code Insiders and VSCodium, per-profile and workspace configs, duplicate or stale entries, settings and Windows Group Policy that disable MCP or Agent mode, and the last error in VS Code's own MCP log for the server
 
 ```bash
@@ -1266,11 +1290,15 @@ armis-cli mcp doctor --bundle-path C:\Users\me\Desktop\armis-doctor.zip
 
 # Structural checks only (don't start servers or make network calls)
 armis-cli mcp doctor --no-handshake
+
+# Only the connection check: the CLI's API, and the MCP server's API when it
+# is a different one
+armis-cli mcp doctor --network
 ```
 
 Run it from your project folder to include that workspace's `.vscode/mcp.json` and `.vscode/settings.json`. If every check passes but Copilot still doesn't call the tools, the report ends with the remaining manual checks: Agent mode, the tools picker, **MCP: List Servers → Start Server**, and your GitHub organization's "MCP servers in Copilot" policy.
 
-The server reads extra environment variables from `~/.armis/plugins/armis-appsec-mcp/.env`. Behind a corporate proxy or TLS inspection, `HTTPS_PROXY` and `SSL_CERT_FILE` there apply to the server only; restart the editor after changing them.
+The server reads extra environment variables from `~/.armis/plugins/armis-appsec-mcp/.env`. Behind a corporate proxy or TLS inspection, `HTTPS_PROXY` and `SSL_CERT_FILE` there apply to the server only; restart the editor after changing them. `install` copies `SSL_CERT_FILE` there from its own environment (see above), but not `HTTPS_PROXY`.
 
 ### Other Commands
 
@@ -1279,8 +1307,10 @@ The server reads extra environment variables from `~/.armis/plugins/armis-appsec
 # the Armis AppSec MCP is enabled. Run with sudo to scan all user profiles.
 armis-cli agent-detection
 
-# Install a git pre-commit hook that blocks commits unless scanning passed.
-# Use --fail-open to warn instead of block, or --remove to uninstall.
+# Install a git pre-commit hook that blocks commits with HIGH/CRITICAL findings.
+# A commit the scan can't check (offline, no credentials) goes through with a
+# warning; APPSEC_HOOK_STRICT=1 blocks it. Use --fail-open to warn about
+# findings instead of blocking, or --remove to uninstall.
 armis-cli hook init
 
 # Generate a shell completion script (bash, zsh, fish, PowerShell).
@@ -1716,7 +1746,7 @@ Pick the authentication method that matches the environment:
 |----------|-------------|
 | `ARMIS_CLIENT_ID` | Client ID for JWT authentication (from VIPR external API screen) |
 | `ARMIS_CLIENT_SECRET` | Client secret for JWT authentication |
-| `ARMIS_REGION` | Armis cloud region (equivalent to `--region` flag) |
+| `ARMIS_REGION` | Armis cloud region: `us1`, `eu1` or `au1` (equivalent to `--region` flag). `install` writes it into the MCP server's `.env` |
 
 When using client credentials, the tenant ID is automatically extracted from the token.
 

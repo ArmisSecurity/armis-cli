@@ -592,7 +592,7 @@ JWT authentication is recommended. Obtain JWT credentials from the VIPR external
 | `ARMIS_API_TOKEN` | API token for Basic authentication (legacy) |
 | `ARMIS_TENANT_ID` | Tenant identifier (legacy, not needed with JWT) |
 | `ARMIS_API_URL` | Override base URL for Armis API and authentication (advanced) |
-| `ARMIS_REGION` | Authentication region override (advanced; corresponds to `--region` flag) |
+| `ARMIS_REGION` | Region override: `us1`, `eu1` or `au1`; other values are rejected (corresponds to `--region` flag) |
 
 **General:**
 

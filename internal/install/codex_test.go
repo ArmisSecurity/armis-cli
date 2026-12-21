@@ -429,3 +429,36 @@ func setupFakeVenv(t *testing.T, pluginDir string) {
 		t.Fatal(err)
 	}
 }
+
+func TestDeregisterCodexMCP_KeepsSymlink(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("symlinks need extra privileges on Windows")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dotfiles", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	content := "model = \"o3\"\n\n[mcp_servers.armis_scanner]\ncommand = \"/bin/python\"\n"
+	if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "config.toml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := removeCodexSection(link, "armis_scanner"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("link was replaced by a regular file (err %v)", err)
+	}
+	b, err := os.ReadFile(filepath.Clean(target)) //nolint:gosec // test temp dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "armis_scanner") || !strings.Contains(string(b), "model") {
+		t.Errorf("target = %q, want the section removed and the rest kept", b)
+	}
+}

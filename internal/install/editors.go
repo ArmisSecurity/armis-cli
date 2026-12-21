@@ -172,18 +172,19 @@ func (ei *EditorInstaller) PluginDir() string { return ei.pluginDir }
 // EnvFilePath returns the path to the shared .env credentials file.
 func (ei *EditorInstaller) EnvFilePath() string { return filepath.Join(ei.pluginDir, ".env") }
 
-// HasExistingEnv checks whether credentials are already configured.
-func (ei *EditorInstaller) HasExistingEnv() bool {
-	_, err := os.Stat(ei.EnvFilePath())
-	return err == nil
+// HasCredentials reports whether the plugin's .env holds both client
+// credentials.
+func (ei *EditorInstaller) HasCredentials() bool {
+	return EnvFileHasCredentials(ei.EnvFilePath())
 }
 
 // ErrAlreadyCurrent is returned when the installed version matches the latest release.
 var ErrAlreadyCurrent = errors.New("already up to date")
 
-// FetchPlugin downloads and sets up the plugin (venv + deps), writes credentials
-// from the environment, and records the installed version.
-// If force is false and the installed version matches the latest, returns ErrAlreadyCurrent.
+// FetchPlugin downloads and sets up the plugin (venv + deps), brings its .env up
+// to date (writeEnvFromEnvironment), and records the installed version.
+// If force is false and the installed version matches the latest, it only
+// updates the .env and returns ErrAlreadyCurrent.
 func (ei *EditorInstaller) FetchPlugin(force bool) error {
 	if !force {
 		current := ei.GetInstalledVersion()
@@ -191,6 +192,10 @@ func (ei *EditorInstaller) FetchPlugin(force bool) error {
 			latest, err := ei.plugin.LatestVersion()
 			if err == nil && current == latest {
 				ei.plugin.installedVersion = current
+				// armis:ignore cwe:522 reason:delegates to writeEnvFromEnvironment which writes with 0600 permissions
+				if err := writeEnvFromEnvironment(ei.EnvFilePath()); err != nil {
+					return fmt.Errorf("failed to write credentials: %w", err)
+				}
 				return ErrAlreadyCurrent
 			}
 		}

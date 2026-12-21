@@ -732,33 +732,45 @@ const (
 	envClientSecret = "ARMIS_CLIENT_SECRET" //nolint:gosec // variable name, not a credential
 )
 
-// writeEnvFromEnvironment writes ARMIS_CLIENT_ID and ARMIS_CLIENT_SECRET to a .env
-// file if both are set in the current process environment. Returns nil if the file
-// was written or if there is nothing to do (file exists or env vars unset).
-// Returns an error if the file's existence cannot be determined or if the write fails.
+// writeEnvFromEnvironment brings the .env at envPath up to date: it fills in
+// missing credentials (missingCredentialVars) and merges in the region, API URL
+// and CA settings (connectionEnvVars), keeping every other line, and prints the
+// changed settings. A file with nothing to change is not rewritten.
 func writeEnvFromEnvironment(envPath string) error {
-	if _, err := os.Stat(envPath); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("checking env file: %w", err)
+	existing, err := parseEnvFile(envPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("reading env file: %w", err)
 	}
 
+	vars := missingCredentialVars(existing)
+	vars = append(vars, connectionEnvVars(existing)...)
+
+	// armis:ignore cwe:73 reason:envPath constructed from pluginDir (known cache dir) + hardcoded ".env" filename
+	changes, err := mergeEnvFile(envPath, existing, vars)
+	if err != nil {
+		return fmt.Errorf("writing env file: %w", err)
+	}
+	reportEnvChanges(envPath, changes)
+	return nil
+}
+
+// missingCredentialVars returns the ARMIS_CLIENT_ID and ARMIS_CLIENT_SECRET
+// from the process environment that the .env contents existing lack. Both must
+// be set in the environment. Credentials already in the file are never
+// replaced, and a secret is added next to a client ID only when the IDs match.
+func missingCredentialVars(existing map[string]string) [][2]string {
 	clientID := os.Getenv(envClientID)
 	clientSecret := os.Getenv(envClientSecret)
-	if clientID == "" || clientSecret == "" {
+	if clientID == "" || clientSecret == "" || existing[envClientSecret] != "" {
 		return nil
 	}
-
 	// armis:ignore cwe:522 reason:CLI writes credentials to .env file with 0600 permissions for local auth config
-	content := fmt.Sprintf("ARMIS_CLIENT_ID=%s\nARMIS_CLIENT_SECRET=%s\n", clientID, clientSecret)
-	// armis:ignore cwe:73 reason:envPath constructed from pluginDir (known cache dir) + hardcoded ".env" filename
-	if err := os.MkdirAll(filepath.Dir(envPath), 0o750); err != nil {
-		return fmt.Errorf("creating env directory: %w", err)
-	}
-	// armis:ignore cwe:73 reason:envPath constructed from pluginDir (known cache dir) + hardcoded ".env" filename
-	// armis:ignore cwe:522 reason:credentials written to 0600 file in user-local plugin dir; required for MCP server auth
-	if err := os.WriteFile(filepath.Clean(envPath), []byte(content), 0o600); err != nil { // #nosec G703 - envPath is constructed from pluginDir + ".env"
-		return fmt.Errorf("writing env file: %w", err)
+	secret := [2]string{envClientSecret, clientSecret}
+	switch existing[envClientID] {
+	case "":
+		return [][2]string{{envClientID, clientID}, secret}
+	case clientID:
+		return [][2]string{secret}
 	}
 	return nil
 }
@@ -780,7 +792,8 @@ func WriteEnvFromValues(envPath, clientID, clientSecret string) error {
 // Full-line comments, blank lines, and other variables are preserved; a
 // UTF-8 BOM is dropped. An inline comment on a replaced assignment's line is
 // not preserved, since the new value replaces the whole line. An existing
-// file is backed up to .env.bak, and the write is atomic.
+// file is backed up to .env.bak, and the write is atomic. A new file gets mode
+// 0600; an existing one keeps its mode, narrowed to 0600 at most.
 // armis:ignore cwe:73 reason:envPath derived from known plugin dir + ".env"; callers are internal install/doctor functions
 func SetEnvFileVars(envPath string, vars [][2]string) error {
 	return setEnvFileVars(envPath, vars, true)
@@ -797,8 +810,13 @@ func setEnvFileVars(envPath string, vars [][2]string, backup bool) error {
 	cleanPath := filepath.Clean(envPath)
 
 	var lines []string
+	mode := os.FileMode(0o600)
 	// Back up existing file via copy (not rename) so the original remains if a later step fails
-	if _, err := os.Stat(cleanPath); err == nil {
+	if info, err := os.Stat(cleanPath); err == nil {
+		// Keep a stricter mode the user chose, but never more open than 0600.
+		if perm := info.Mode().Perm() & 0o600; perm&0o400 != 0 {
+			mode = perm
+		}
 		if backup {
 			bakPath := cleanPath + ".bak"
 			// armis:ignore cwe:73 reason:bakPath derived from cleanPath which is constructed from known plugin dir + ".env"
@@ -864,7 +882,7 @@ func setEnvFileVars(envPath string, vars [][2]string, backup bool) error {
 		_ = os.Remove(tmpPath) //nolint:gosec // G703: tmpPath from os.CreateTemp in known plugin dir
 		return fmt.Errorf("writing temp env file: %w", err)
 	}
-	if err := tmpFile.Chmod(0o600); err != nil {
+	if err := tmpFile.Chmod(mode); err != nil {
 		_ = os.Remove(tmpPath) //nolint:gosec // G703: tmpPath from os.CreateTemp in known plugin dir
 		return fmt.Errorf("setting env file permissions: %w", err)
 	}

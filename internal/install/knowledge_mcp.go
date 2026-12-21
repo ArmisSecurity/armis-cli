@@ -208,7 +208,8 @@ func (ki *KnowledgeMCPInstaller) LatestSHA() (string, error) {
 // venv, and writes credentials from the environment.
 //
 // Returns ErrAlreadyCurrent when the recorded SHA matches the branch head and
-// force is false, so callers can report "up to date" without re-downloading.
+// force is false, so callers can report "up to date" without re-downloading;
+// the .env is still brought up to date.
 func (ki *KnowledgeMCPInstaller) Fetch(force bool) error {
 	latest, err := ki.LatestSHA()
 	if err != nil {
@@ -217,6 +218,10 @@ func (ki *KnowledgeMCPInstaller) Fetch(force bool) error {
 
 	if !force && ki.InstalledSHA() == latest {
 		ki.installedSHA = latest
+		// armis:ignore cwe:522 reason:delegates to writeEnvFromEnvironment which writes with 0600 permissions
+		if err := writeEnvFromEnvironment(ki.EnvFilePath()); err != nil {
+			return fmt.Errorf("writing knowledge credentials: %w", err)
+		}
 		return ErrAlreadyCurrent
 	}
 
@@ -259,8 +264,7 @@ func (ki *KnowledgeMCPInstaller) Fetch(force bool) error {
 // HasCredentials reports whether the knowledge .env holds both client
 // credentials.
 func (ki *KnowledgeMCPInstaller) HasCredentials() bool {
-	env, err := parseEnvFile(ki.EnvFilePath())
-	return err == nil && env["ARMIS_CLIENT_ID"] != "" && env["ARMIS_CLIENT_SECRET"] != ""
+	return EnvFileHasCredentials(ki.EnvFilePath())
 }
 
 // SeedCredentialsFrom copies ARMIS_CLIENT_ID/ARMIS_CLIENT_SECRET from the

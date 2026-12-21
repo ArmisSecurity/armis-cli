@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake route: the default route is on en0.
+printf '   route to: default\n  interface: en0\n'

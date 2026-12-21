@@ -148,9 +148,16 @@ var rootCmd = &cobra.Command{
 		credFlagsExplicit = cmd.Flags().Changed("client-id") ||
 			cmd.Flags().Changed("client-secret") ||
 			cmd.Flags().Changed("token")
+		regionSource := "--region"
 		if !cmd.Flags().Changed("region") {
 			region = os.Getenv("ARMIS_REGION")
+			regionSource = "ARMIS_REGION"
 		}
+		normalized, err := auth.NormalizeRegion(region)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %w", regionSource, err)
+		}
+		region = normalized
 
 		// Warn if the removed ARMIS_AUTH_ENDPOINT env var is set
 		if os.Getenv("ARMIS_AUTH_ENDPOINT") != "" {

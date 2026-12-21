@@ -265,6 +265,7 @@ func TestValidateGitHubURL(t *testing.T) {
 }
 
 func TestWriteEnvFromEnvironment(t *testing.T) {
+	clearConnectionEnv(t)
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
 
@@ -296,7 +297,7 @@ func TestWriteEnvFromEnvironment(t *testing.T) {
 		}
 	})
 
-	t.Run("skips when file exists", func(t *testing.T) {
+	t.Run("keeps the credentials of an existing file", func(t *testing.T) {
 		t.Setenv("ARMIS_CLIENT_ID", "new-id")
 		t.Setenv("ARMIS_CLIENT_SECRET", "new-secret")
 

@@ -149,6 +149,9 @@ func runInteractiveInstall(force bool) error {
 			fmt.Fprintf(os.Stderr, "  %s Claude Code: %v\n", failMark, err)
 		} else {
 			fmt.Fprintf(os.Stderr, "  %s Claude Code installed\n", successMark)
+			if _, err := ci.Hooks(); err != nil {
+				fmt.Fprintf(os.Stderr, "  %s Claude Code (hooks): %v\n", warnMark, err)
+			}
 
 			pluginDir := ei.PluginDir()
 			manifest := install.ReadManifest(pluginDir)
@@ -244,6 +247,9 @@ func runInteractiveInstall(force bool) error {
 		}
 		if len(hookOK) > 0 {
 			fmt.Fprintf(os.Stderr, "  %s Native hooks configured (%s)\n", successMark, strings.Join(hookOK, ", "))
+			if err := keepAgentHooksOn(ei.PluginDir()); err != nil {
+				fmt.Fprintf(os.Stderr, "  %s Could not save the agent hooks setting: %v\n", warnMark, err)
+			}
 		}
 		for _, f := range hookFail {
 			fmt.Fprintf(os.Stderr, "  %s %s\n", warnMark, f)
@@ -320,7 +326,7 @@ func collectCredentials(theme *huh.Theme, accessible bool) (clientID, clientSecr
 	}
 
 	// Check if .env already exists
-	if ei.HasExistingEnv() {
+	if ei.HasCredentials() {
 		keepExisting := true
 		form := huh.NewForm(
 			huh.NewGroup(
@@ -335,6 +341,7 @@ func collectCredentials(theme *huh.Theme, accessible bool) (clientID, clientSecr
 			return "", "", false, errors.Is(err, huh.ErrUserAborted)
 		}
 		if keepExisting {
+			lookupInstallRegion(storedInstallCredentials())
 			return "", "", true, false
 		}
 	}
@@ -419,7 +426,8 @@ func collectCredentials(theme *huh.Theme, accessible bool) (clientID, clientSecr
 
 func validateAndReport(clientID, clientSecret string, accessible bool) error {
 	fmt.Fprint(os.Stderr, "  Verifying credentials... ")
-	if err := install.ValidateCredentials(clientID, clientSecret); err != nil {
+	found, err := install.ValidateCredentials(clientID, clientSecret)
+	if err != nil {
 		if accessible {
 			fmt.Fprintln(os.Stderr, "[FAIL]")
 		} else {
@@ -437,6 +445,7 @@ func validateAndReport(clientID, clientSecret string, accessible bool) error {
 		fmt.Fprintln(os.Stderr, lipgloss.NewStyle().Foreground(cmdutil.BrandSuccess).Render("✓"))
 	}
 	fmt.Fprintln(os.Stderr, "")
+	recordDiscoveredRegion(found)
 	return nil
 }
 
@@ -612,4 +621,23 @@ func offerHookSetup(theme *huh.Theme, accessible bool, hasClaude bool) ([]instal
 	}
 
 	return result, installPreCommit
+}
+
+// keepAgentHooksOn clears an "off" saved by an earlier install once the wizard
+// has installed hooks, so `mcp update` keeps them, and turns the Claude Code
+// plugin's hooks back on with them.
+func keepAgentHooksOn(pluginDir string) error {
+	m := install.ReadManifest(pluginDir)
+	if m == nil || m.AgentHooks != install.AgentHooksOff {
+		return nil
+	}
+	m.AgentHooks = ""
+	if err := install.WriteManifest(m); err != nil {
+		return err
+	}
+	ci, err := install.NewClaudeInstaller()
+	if err != nil {
+		return err
+	}
+	return install.SetClaudePluginHooks(ci.PluginCacheDir(), true)
 }

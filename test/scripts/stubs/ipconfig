@@ -1,0 +1,7 @@
+#!/bin/bash
+# Fake ipconfig: en0 has 192.0.2.10; DHCP option 252 (WPAD) is STUB_WPAD_DHCP.
+case "$1 ${3:-}" in
+    "getifaddr "*) echo 192.0.2.10 ;;
+    "getoption 252") [ -n "${STUB_WPAD_DHCP:-}" ] || exit 1; echo "$STUB_WPAD_DHCP" ;;
+    *) exit 1 ;;
+esac
