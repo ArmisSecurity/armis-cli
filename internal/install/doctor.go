@@ -442,6 +442,9 @@ func RunDoctor(opts DoctorOptions) *DoctorReport {
 	}
 
 	_, hasVSCode := manifest.Editors[EditorVSCode]
+	if _, ok := manifest.Editors[EditorVSCodeInsiders]; ok {
+		hasVSCode = true
+	}
 	checkVSCode(d, ei.PluginDir(), hasVSCode)
 
 	report.dedupeRemediations()

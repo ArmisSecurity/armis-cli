@@ -249,6 +249,7 @@ func readFileOrEmpty(path string) (string, error) {
 }
 
 func writeFileAtomic(path, content string) error {
+	path = symlinkTarget(path)
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {

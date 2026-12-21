@@ -28,7 +28,7 @@ var vscodeVariants = func() []vscodeVariant {
 	var out []vscodeVariant
 	for _, v := range []struct{ dir, name string }{
 		{"Code", editorNameVSCode},
-		{"Code - Insiders", "VS Code Insiders"},
+		{"Code - Insiders", editorNameVSCodeInsiders},
 		{"VSCodium", "VSCodium"},
 	} {
 		if root := appSupportPath(v.dir); root != "" {
@@ -156,8 +156,8 @@ func checkVSCodeVariant(d *doctorRun, v vscodeVariant, workspace, pluginDir, sni
 	switch {
 	case len(found) == 0:
 		c := report.add(componentVSCode, v.Name, StatusWarn, "installed, but armis-appsec isn't registered in any of its MCP configs")
-		if v.Name == editorNameVSCode {
-			c.hint("Run: armis-cli install (and select VS Code)")
+		if v.Name == editorNameVSCode || v.Name == editorNameVSCodeInsiders {
+			c.hint("Run: armis-cli install (and select " + v.Name + ")")
 		} else {
 			c.hint("If you use " + v.Name + ", add this to the \"servers\" object in " + userMCP + ":\n" + snippet)
 		}

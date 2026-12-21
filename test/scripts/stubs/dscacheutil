@@ -1,0 +1,4 @@
+#!/bin/bash
+# Fake dscacheutil: every host resolves to 203.0.113.10.
+echo "name: ${5:-host}"
+echo "ip_address: 203.0.113.10"

@@ -24,6 +24,9 @@ type ClaudeInstaller struct {
 	// alreadyCurrent is set by Install when the pinned release was already
 	// in place and nothing was downloaded.
 	alreadyCurrent bool
+	// hooksOn and hooksErr record how the last Install left the plugin's hooks.
+	hooksOn  bool
+	hooksErr error
 }
 
 // NewClaudeInstaller creates an installer with the default Claude directory.
@@ -49,6 +52,43 @@ func (ci *ClaudeInstaller) AlreadyCurrent() bool { return ci.alreadyCurrent }
 
 // SetForce makes Install reinstall even when the pinned version is already in place.
 func (ci *ClaudeInstaller) SetForce(force bool) { ci.force = force }
+
+// Hooks reports whether the last Install left the plugin's Claude Code hooks
+// on, and the error from switching them, if any. A failed switch does not
+// fail Install: the MCP server works either way.
+func (ci *ClaudeInstaller) Hooks() (on bool, err error) { return ci.hooksOn, ci.hooksErr }
+
+// applyAgentHooks brings the plugin's hooks in line with the agent hooks setting.
+func (ci *ClaudeInstaller) applyAgentHooks() {
+	ci.hooksOn = AgentHooksEnabled(ReadManifest(defaultPluginDir()))
+	ci.hooksErr = SetClaudePluginHooks(ci.pluginCacheDir(), ci.hooksOn)
+}
+
+// SetClaudePluginHooks turns the hooks of the Claude Code plugin in pluginDir
+// on or off. Claude Code loads a plugin's hooks from hooks/hooks.json, so off
+// parks that file as hooks/hooks.json.off; the user's own hooks and other
+// plugins are left alone.
+func SetClaudePluginHooks(pluginDir string, on bool) error {
+	active := filepath.Join(pluginDir, "hooks", "hooks.json")
+	parked := active + ".off"
+	if !on {
+		if err := os.Rename(active, parked); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("turning off the Claude Code plugin hooks: %w", err)
+		}
+		return nil
+	}
+	// A fresh download brings hooks.json back, which leaves a stale parked copy.
+	if _, err := os.Stat(active); err == nil {
+		if err := os.Remove(parked); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing %s: %w", parked, err)
+		}
+		return nil
+	}
+	if err := os.Rename(parked, active); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("turning on the Claude Code plugin hooks: %w", err)
+	}
+	return nil
+}
 
 // alreadyAtPin reports whether the pinned release is installed and usable, so
 // Install can skip the download, the venv rebuild and the registry rewrites.
@@ -76,6 +116,7 @@ func (ci *ClaudeInstaller) Install() error {
 		if err := writeEnvFromEnvironment(ci.EnvFilePath()); err != nil {
 			return fmt.Errorf("failed to write credentials: %w", err)
 		}
+		ci.applyAgentHooks()
 		return nil
 	}
 
@@ -100,6 +141,7 @@ func (ci *ClaudeInstaller) Install() error {
 		return fmt.Errorf("failed to write credentials: %w", err)
 	}
 
+	ci.applyAgentHooks()
 	return nil
 }
 

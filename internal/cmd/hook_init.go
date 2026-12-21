@@ -17,8 +17,12 @@ The hook verifies that code was scanned before allowing commits. When the
 Armis plugin's pre-commit script is available, it checks the .scan-pass file.
 Otherwise, it runs armis-cli scan directly on the repository.
 
+Commits with HIGH or CRITICAL findings are blocked. When the scan cannot run
+(no credentials, no network), the commit goes through with a warning; set
+APPSEC_HOOK_STRICT=1 to block it instead.
+
 If a pre-commit hook already exists, the Armis section is appended.`,
-	Example: `  # Install pre-commit hook (fail-closed: blocks commit on findings)
+	Example: `  # Install pre-commit hook (blocks commits with findings)
   armis-cli hook init
 
   # Install in fail-open mode (warns but allows commit)
@@ -84,16 +88,18 @@ func runHookInit(cmd *cobra.Command, _ []string) error {
 	}
 
 	if install.IsPreCommitInstalled(repoRoot) {
-		mode := "fail-closed"
+		mode := "blocks commits with findings"
 		if failOpen {
-			mode = "fail-open"
+			mode = "fail-open: warns about findings"
 		}
 		hookPath, err := install.PreCommitHookPath(repoRoot)
 		if err != nil || hookPath == "" {
 			hookPath = repoRoot + "/.git/hooks/pre-commit"
 		}
 		fmt.Fprintf(os.Stderr, "Pre-commit hook installed (%s): %s\n", mode, hookPath)
-		fmt.Fprintln(os.Stderr, "Commits will be verified for security findings before proceeding.")
+		if !failOpen {
+			fmt.Fprintln(os.Stderr, "If the scan cannot run (no credentials, no network), the commit goes through with a warning; APPSEC_HOOK_STRICT=1 blocks it.")
+		}
 	}
 	return nil
 }

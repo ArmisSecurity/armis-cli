@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// fallbackFindingsExit is the exit code the direct-scan fallback asks armis-cli
+// to use for findings, since armis-cli also exits 1 on errors.
+const fallbackFindingsExit = 10
+
 const (
 	preCommitMarkerStart = "# --- armis-appsec pre-commit hook (start) ---"
 	preCommitMarkerEnd   = "# --- armis-appsec pre-commit hook (end) ---"
@@ -63,10 +67,16 @@ func InstallPreCommit(repoRoot, pluginDir string, opts PreCommitOpts) error {
 		content = "#!/bin/sh\n" + armisSection
 	} else {
 		existingStr := string(existing)
-		if strings.Contains(existingStr, preCommitMarkerStart) {
-			return nil // already installed
+		if start, end, ok := preCommitSectionBounds(existingStr); ok {
+			// Replace the section, so a hook written by an older armis-cli
+			// or with other options is brought up to date.
+			content = existingStr[:start] + armisSection + existingStr[end:]
+			if content == existingStr {
+				return nil
+			}
+		} else {
+			content = existingStr + "\n" + armisSection
 		}
-		content = existingStr + "\n" + armisSection
 	}
 
 	// armis:ignore cwe:73 cwe:22 cwe:23 reason:hookPath = git hooks dir (from git rev-parse) + hardcoded "pre-commit"; repoRoot validated absolute above
@@ -74,6 +84,24 @@ func InstallPreCommit(repoRoot, pluginDir string, opts PreCommitOpts) error {
 		return fmt.Errorf("writing pre-commit hook: %w", err)
 	}
 	return nil
+}
+
+// preCommitSectionBounds returns where the Armis section starts in content and
+// where it ends, past its end marker and that line's newline.
+func preCommitSectionBounds(content string) (int, int, bool) {
+	start := strings.Index(content, preCommitMarkerStart)
+	if start == -1 {
+		return 0, 0, false
+	}
+	n := strings.Index(content[start:], preCommitMarkerEnd)
+	if n == -1 {
+		return 0, 0, false
+	}
+	end := start + n + len(preCommitMarkerEnd)
+	if end < len(content) && content[end] == '\n' {
+		end++
+	}
+	return start, end, true
 }
 
 // RemovePreCommit removes the Armis section from the git pre-commit hook.
@@ -98,20 +126,9 @@ func RemovePreCommit(repoRoot string) error {
 	}
 
 	content := string(data)
-	startIdx := strings.Index(content, preCommitMarkerStart)
-	if startIdx == -1 {
+	startIdx, endIdx, ok := preCommitSectionBounds(content)
+	if !ok {
 		return nil // no armis section found
-	}
-	endIdx := strings.Index(content[startIdx:], preCommitMarkerEnd)
-	if endIdx == -1 {
-		return nil // no armis section found
-	}
-	endIdx += startIdx
-
-	// Remove the armis section including trailing newline
-	endIdx += len(preCommitMarkerEnd)
-	if endIdx < len(content) && content[endIdx] == '\n' {
-		endIdx++
 	}
 	// Remove leading newline before start marker if present
 	if startIdx > 0 && content[startIdx-1] == '\n' {
@@ -207,6 +224,19 @@ func DetectGitRoot() string {
 	return strings.TrimSpace(string(out))
 }
 
+// writeMissingScanner writes the hook lines that run when the scanner the hook
+// calls is gone, as after an uninstall that did not remove this hook: the
+// commit goes ahead unless APPSEC_HOOK_STRICT=1, and the lines after this
+// section in the hook still run.
+func writeMissingScanner(sb *strings.Builder, why string) {
+	writeUnscanned(sb, why, "Run 'armis-cli hook init --remove' to remove this hook.")
+}
+
+func writeUnscanned(sb *strings.Builder, why, hint string) {
+	sb.WriteString(fmt.Sprintf("echo \"Armis: %s, so this commit was not scanned. %s\" >&2\n", why, hint))
+	sb.WriteString("if [ \"${APPSEC_HOOK_STRICT:-0}\" = 1 ]; then exit 1; fi\n")
+}
+
 func buildPreCommitSection(pluginDir string, opts PreCommitOpts) string {
 	var sb strings.Builder
 	sb.WriteString(preCommitMarkerStart)
@@ -227,7 +257,8 @@ func buildPreCommitSection(pluginDir string, opts PreCommitOpts) string {
 		} else {
 			sb.WriteString("# Armis AppSec: security scan verification\n")
 			// armis:ignore cwe:78 reason:pluginPreCommit is pluginDir+hardcoded segments; posixQuote escapes shell metacharacters
-			sb.WriteString(fmt.Sprintf("exec %s\n", posixQuote(pluginPreCommit)))
+			sb.WriteString(fmt.Sprintf("if [ -f %s ]; then\n  exec %s\nfi\n", posixQuote(pluginPreCommit), posixQuote(pluginPreCommit)))
+			writeMissingScanner(&sb, "the Armis AppSec plugin is not installed")
 		}
 	} else {
 		// Fallback: call armis-cli directly
@@ -239,8 +270,22 @@ func buildPreCommitSection(pluginDir string, opts PreCommitOpts) string {
 			sb.WriteString("  echo \"⚠️  Armis: security findings detected (continuing in fail-open mode)\" >&2\n")
 			sb.WriteString("fi\n")
 		} else {
+			// The scan's own exit code tells findings apart from a scan that
+			// could not run (no credentials, no network), which, like a
+			// missing armis-cli, lets the commit through unless strict.
 			sb.WriteString("# Armis AppSec: security scan\n")
-			sb.WriteString(fmt.Sprintf("exec %s\n", cmd))
+			sb.WriteString("if command -v armis-cli >/dev/null 2>&1; then\n")
+			sb.WriteString(fmt.Sprintf("  %s --exit-code %d\n", cmd, fallbackFindingsExit))
+			sb.WriteString("  _armis_rc=$?\n")
+			sb.WriteString("  case $_armis_rc in\n")
+			sb.WriteString("    0) exit 0 ;;\n")
+			sb.WriteString(fmt.Sprintf("    %d) echo \"Armis: commit blocked by the findings above. Fix them, or mark accepted ones with armis:ignore, then commit again.\" >&2; exit 1 ;;\n", fallbackFindingsExit))
+			sb.WriteString("    130) exit 1 ;;\n")
+			sb.WriteString("  esac\n")
+			writeUnscanned(&sb, "the scan could not run (armis-cli exit $_armis_rc)", "Set APPSEC_HOOK_STRICT=1 to block commits that cannot be scanned.")
+			sb.WriteString("else\n")
+			writeMissingScanner(&sb, "armis-cli is not installed")
+			sb.WriteString("fi\n")
 		}
 	}
 
