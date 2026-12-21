@@ -68,7 +68,7 @@ If the proxy inspects TLS, its root CA must be trusted on the Mac. Either IT dep
 Pin both releases:
 
 - `ARMIS_CLI_VERSION`: armis-cli 1.30.0 or later.
-- `ARMIS_MCP_VERSION`: the MCP server, for example `1.4.3`.
+- `ARMIS_MCP_VERSION`: the MCP server, for example `1.5.0`.
 
 `--non-interactive` (and any run without a terminal, as from an MDM) requires both, unless `ARMIS_ALLOW_LATEST=1`. See [Pinned versions](#pinned-versions) for why.
 
@@ -83,11 +83,11 @@ Pin both releases:
 
 ```bash
 # See what would change; writes nothing
-ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.4.3 ARMIS_REGION=eu1 \
+ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.5.0 ARMIS_REGION=eu1 \
     ./scripts/enterprise-setup.sh --dry-run
 
 # Install, as the developer
-ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.4.3 ARMIS_REGION=eu1 \
+ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.5.0 ARMIS_REGION=eu1 \
     ARMIS_CLIENT_ID=... ARMIS_CLIENT_SECRET=... ./scripts/enterprise-setup.sh
 ```
 
@@ -114,7 +114,7 @@ The script reads its settings from the environment, which an MDM does not set. U
 The command line itself is:
 
 ```bash
-ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.4.3 ARMIS_REGION=eu1 \
+ARMIS_CLI_VERSION=1.30.0 ARMIS_MCP_VERSION=1.5.0 ARMIS_REGION=eu1 \
     ARMIS_CREDENTIALS_FILE=/var/db/armis/credentials \
     ./scripts/enterprise-setup.sh --non-interactive
 ```
@@ -147,7 +147,7 @@ Every value can come from the environment, or from the defaults in the script's 
 |---|---|---|
 | `ARMIS_CLI_VERSION` | none | armis-cli release to install, `1.30.0` or later. The installer is fetched from the same tag. Unset in an interactive run, or `latest`, means the latest release. |
 | `ARMIS_ALLOW_LATEST` | `0` | `1` allows unpinned armis-cli and MCP server installs with `--non-interactive`. The script resolves the latest release tag and downloads the installer from that tag, never from `main`. |
-| `ARMIS_MCP_VERSION` | none | MCP server release to pin, for example `1.4.3`. Required with `--non-interactive` unless `ARMIS_ALLOW_LATEST=1`. See [Pinned versions](#pinned-versions). |
+| `ARMIS_MCP_VERSION` | none | MCP server release to pin, for example `1.5.0`. Required with `--non-interactive` unless `ARMIS_ALLOW_LATEST=1`. See [Pinned versions](#pinned-versions). |
 | `ARMIS_REGION` | none | Required for installs: `us1`, `eu1` or `au1`. armis-cli install writes it, with the matching `APPSEC_API_URL`, into every MCP `.env`. |
 | `ARMIS_TENANT_ID` | none | Tenant. Required for `sso`. |
 | `ARMIS_AUTH_MODE` | `client-credentials` | `client-credentials` or `sso`. |
@@ -309,7 +309,7 @@ The Armis agent hooks block an agent's `git commit`, `git push` and `gh pr creat
 - Only Armis entries are removed. The user's other hooks, the MCP server and its tools stay.
 - The choice is kept by `armis-cli mcp update` and `mcp doctor --fix`.
 
-A commit goes ahead when the agent scanned the staged changes first. Otherwise, with MCP server 1.4.3 or later, the hook scans them itself, so the rules are the same as for the [commit gate](#commit-gate): HIGH or CRITICAL findings block the commit, and the agent sees them; a clean scan lets it through. When the scan cannot run (no network, credentials missing or rejected, the MCP server does not start), the commit goes through with a warning. With `APPSEC_HOOK_STRICT=1` in the environment the editor starts with, it is blocked. A push or pull request still needs an earlier scan. With MCP server 1.4.2 and earlier, an unscanned commit is always blocked until the agent scans.
+A commit goes ahead when the agent scanned the staged changes first. Otherwise, with MCP server 1.5.0 or later, the hook scans them itself, so the rules are the same as for the [commit gate](#commit-gate): HIGH or CRITICAL findings block the commit, and the agent sees them; a clean scan lets it through. When the scan cannot run (no network, credentials missing or rejected, the MCP server does not start), the commit goes through with a warning. With `APPSEC_HOOK_STRICT=1` in the environment the editor starts with, it is blocked. A push or pull request still needs an earlier scan. With MCP server 1.4.2 and earlier, an unscanned commit is always blocked until the agent scans.
 
 With agent hooks off and no [commit gate](#commit-gate), nothing blocks an unscanned commit. The script then reports a `commit-gate` warning (exit 1): `ARMIS_AGENT_HOOKS=off and ARMIS_HOOK_ENABLE=0: nothing blocks a commit, push or pull request that was not scanned`. Set `ARMIS_HOOK_ENABLE=1` with `ARMIS_HOOK_REPOS` to keep a gate in Git itself.
 
@@ -424,7 +424,7 @@ Without a project list, the report says: `JetBrains AI Assistant is per project:
 - checks that the hook is executable;
 - updates the Armis part of a hook that an earlier run, or an older armis-cli, installed, and keeps the rest of the hook.
 
-The hook runs the MCP server's own pre-commit script. A commit goes ahead when the staged changes were already scanned, for example by the AI assistant before it committed. Otherwise, with MCP server 1.4.3 or later, the hook scans the staged changes:
+The hook runs the MCP server's own pre-commit script. A commit goes ahead when the staged changes were already scanned, for example by the AI assistant before it committed. Otherwise, with MCP server 1.5.0 or later, the hook scans the staged changes:
 
 | Result | Commit |
 |---|---|
@@ -589,7 +589,7 @@ By hand, as the developer, from PowerShell:
 
 ```powershell
 # See what would change; writes nothing
-$env:ARMIS_CLI_VERSION = '1.30.0'; $env:ARMIS_MCP_VERSION = '1.4.3'; $env:ARMIS_REGION = 'eu1'
+$env:ARMIS_CLI_VERSION = '1.30.0'; $env:ARMIS_MCP_VERSION = '1.5.0'; $env:ARMIS_REGION = 'eu1'
 powershell -NoProfile -ExecutionPolicy Bypass -File .\enterprise-setup.ps1 -DryRun
 
 # Install

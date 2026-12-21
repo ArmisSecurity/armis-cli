@@ -50,7 +50,7 @@ fi
 # unless ARMIS_ALLOW_LATEST=1. The installer script is fetched from the same tag.
 ARMIS_CLI_VERSION="${ARMIS_CLI_VERSION:-}"
 ARMIS_ALLOW_LATEST="${ARMIS_ALLOW_LATEST:-0}"
-# MCP server release to pin, e.g. 1.4.3. Required with --non-interactive unless
+# MCP server release to pin, e.g. 1.5.0. Required with --non-interactive unless
 # ARMIS_ALLOW_LATEST=1: a pinned release downloads without the GitHub API, whose
 # limit of 60 requests an hour is shared by every machine behind one address.
 ARMIS_MCP_VERSION="${ARMIS_MCP_VERSION:-}"
@@ -2758,7 +2758,7 @@ fi
 if [ -n "$ARMIS_MCP_VERSION" ]; then
     ARMIS_MCP_VERSION=${ARMIS_MCP_VERSION#v}
     matches "$ARMIS_MCP_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
-        || die_usage "ARMIS_MCP_VERSION must look like 1.4.3"
+        || die_usage "ARMIS_MCP_VERSION must look like 1.5.0"
 fi
 
 if [ "$DO_UNINSTALL" -eq 0 ]; then

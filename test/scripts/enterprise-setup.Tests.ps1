@@ -95,7 +95,7 @@ BeforeAll {
             [Console]::SetOut($oldOut)
             [Console]::SetError($oldErr)
         }
-        $script:Rows = @(Build-ResultTable)
+        $script:Rows = @(New-ResultTable)
         $logText = ''
         foreach ($f in @(Get-ChildItem -LiteralPath $script:LogDirT -Filter '*.log' -ErrorAction SilentlyContinue)) { $logText += [IO.File]::ReadAllText($f.FullName) }
         $r = [pscustomobject]@{ Code = $script:FinalCode; Out = $sw.ToString(); Err = $ew.ToString(); Log = $logText }
@@ -564,12 +564,12 @@ Describe 'enterprise-setup.ps1' {
             $r.Err | Should -Match 'together'
         }
 
-        It 'the usage errors give 1.30.0 and 1.4.3 as version examples' {
+        It 'the usage errors give 1.30.0 and 1.5.0 as version examples' {
             $env:ARMIS_CLI_VERSION = 'one'
             (Invoke-Setup).Err | Should -Match 'ARMIS_CLI_VERSION must look like 1\.30\.0'
             $env:ARMIS_CLI_VERSION = '1.30.0'
             $env:ARMIS_MCP_VERSION = 'two'
-            (Invoke-Setup).Err | Should -Match 'ARMIS_MCP_VERSION must look like 1\.4\.3'
+            (Invoke-Setup).Err | Should -Match 'ARMIS_MCP_VERSION must look like 1\.5\.0'
         }
 
         It 'ARMIS_INSTALLER_SHA256 rejects a malformed value' {
@@ -808,7 +808,7 @@ Describe 'enterprise-setup.ps1' {
             $install[0].Args | Should -Contain '--rotate-credentials'
             $install[0].Creds | Should -BeTrue
             Get-JsonKey (Join-Path $script:TestUser.Home '.cursor/mcp.json') mcpServers | Should -Contain 'armis-appsec'
-            $r.Out | Should -Match '(?m)^ARMIS_STATUS=ok components=\d+ failing=0$'
+            $r.Out | Should -Match '(?m)^ARMIS_STATUS=ok components=\d+ failing=0\r?$'
             $r.Out | Should -Match 'Endpoint\s+User\s+Component\s+Detected\s+Installed\s+Auth\s+Verified\s+Action needed'
         }
 
@@ -1449,7 +1449,7 @@ Describe 'enterprise-setup.ps1' {
             New-Client
             $env:ARMIS_KEEP_CREDENTIALS = '1'
             Invoke-Setup @{ Uninstall = $true } | Out-Null
-            $keep = @(@($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env-remove' })[0].Arguments[0] | ConvertFrom-Json)
+            $keep = @(@($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env-remove' })[0].Arguments[0] | ConvertFrom-Json | ForEach-Object { $_ })
             $keep | Should -Contain 'ARMIS_CLIENT_SECRET'
             (Get-Report).mode | Should -Be 'uninstall'
         }
@@ -2246,6 +2246,26 @@ Describe 'helpers' {
         }
         $err.ToString() | Should -Match "unknown file operation 'nope'"
         $out.ToString() | Should -Be 'x|'
+    }
+
+    It 'user-env-remove keeps the variables it is given' {
+        if ($env:OS -ne 'Windows_NT') { Set-ItResult -Skipped -Because 'it uses the Windows registry'; return }
+        if (Test-Path 'HKCU:\Software\Armis') { Set-ItResult -Skipped -Because 'this machine has a real Armis setup'; return }
+        $mk = 'HKCU:\Software\Armis\EnterpriseSetup'
+        New-Item -Path $mk -Force | Out-Null
+        Set-ItemProperty -Path $mk -Name ManagedVars -Value ([string[]]@('ARMIS_TEST_KEEP', 'ARMIS_TEST_DROP')) -Type MultiString
+        [Environment]::SetEnvironmentVariable('ARMIS_TEST_KEEP', 'k', 'User')
+        [Environment]::SetEnvironmentVariable('ARMIS_TEST_DROP', 'd', 'User')
+        try {
+            & $script:UserOps['user-env-remove'] '["ARMIS_TEST_KEEP"]'
+            [Environment]::GetEnvironmentVariable('ARMIS_TEST_KEEP', 'User') | Should -Be 'k'
+            [Environment]::GetEnvironmentVariable('ARMIS_TEST_DROP', 'User') | Should -BeNullOrEmpty
+            Test-Path $mk | Should -BeFalse
+        } finally {
+            [Environment]::SetEnvironmentVariable('ARMIS_TEST_KEEP', $null, 'User')
+            [Environment]::SetEnvironmentVariable('ARMIS_TEST_DROP', $null, 'User')
+            Remove-Item -Path 'HKCU:\Software\Armis' -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     It 'Initialize-Native names application control when the helper cannot be compiled' {
