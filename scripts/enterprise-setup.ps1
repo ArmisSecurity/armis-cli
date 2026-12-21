@@ -498,6 +498,22 @@ public static class ArmisNative
     [StructLayout(LayoutKind.Sequential)]
     struct WINHTTP_PROXY_INFO { public uint dwAccessType; public IntPtr lpszProxy; public IntPtr lpszProxyBypass; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct WINHTTP_AUTOPROXY_OPTIONS_NATIVE
+    {
+        public uint dwFlags; public uint dwAutoDetectFlags; public IntPtr lpszAutoConfigUrl;
+        public IntPtr lpvReserved; public uint dwReserved; public int fAutoLogonIfChallenged;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WINHTTP_PROXY_RESULT { public uint cEntries; public IntPtr pEntries; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WINHTTP_PROXY_RESULT_ENTRY { public int fProxy; public int fBypass; public int ProxyScheme; public IntPtr pwszProxy; public ushort ProxyPort; }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate void WinHttpStatusCallback(IntPtr handle, IntPtr context, uint status, IntPtr info, uint length);
+
     [DllImport("wtsapi32.dll", SetLastError = true)]
     static extern bool WTSQueryUserToken(uint sessionId, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -541,6 +557,16 @@ public static class ArmisNative
     static extern bool WinHttpCloseHandle(IntPtr handle);
     [DllImport("winhttp.dll", SetLastError = true)]
     static extern bool WinHttpDetectAutoProxyConfigUrl(uint flags, out IntPtr url);
+    [DllImport("winhttp.dll")]
+    static extern uint WinHttpCreateProxyResolver(IntPtr session, out IntPtr resolver);
+    [DllImport("winhttp.dll")]
+    static extern uint WinHttpGetProxyForUrlEx(IntPtr resolver, IntPtr url, IntPtr options, IntPtr context);
+    [DllImport("winhttp.dll")]
+    static extern uint WinHttpGetProxyResult(IntPtr resolver, ref WINHTTP_PROXY_RESULT result);
+    [DllImport("winhttp.dll")]
+    static extern void WinHttpFreeProxyResult(ref WINHTTP_PROXY_RESULT result);
+    [DllImport("winhttp.dll", SetLastError = true)]
+    static extern IntPtr WinHttpSetStatusCallback(IntPtr handle, WinHttpStatusCallback callback, uint flags, IntPtr reserved);
     [DllImport("kernel32.dll")]
     static extern IntPtr GlobalFree(IntPtr memory);
 
@@ -663,6 +689,95 @@ public static class ArmisNative
     // "DIRECT", the proxy list, or "error <code>". The PAC file itself is
     // fetched without a proxy.
     public static string ProxyForUrl(string pacUrl, string url)
+    {
+        try { return ProxyForUrlEx(pacUrl, url); }
+        catch (EntryPointNotFoundException) { return ProxyForUrlLegacy(pacUrl, url); }
+    }
+
+    class ProxyCall { public readonly System.Threading.ManualResetEvent Done = new System.Threading.ManualResetEvent(false); public uint Error; }
+    static readonly Dictionary<long, ProxyCall> ProxyCalls = new Dictionary<long, ProxyCall>();
+    static long lastProxyCall;
+    // Static so the garbage collector never frees it while WinHTTP holds it.
+    static readonly WinHttpStatusCallback ProxyCallback = OnProxyStatus;
+
+    static void OnProxyStatus(IntPtr handle, IntPtr context, uint status, IntPtr info, uint length)
+    {
+        ProxyCall call;
+        lock (ProxyCalls) { if (!ProxyCalls.TryGetValue(context.ToInt64(), out call)) return; }
+        // WINHTTP_CALLBACK_STATUS_REQUEST_ERROR: WINHTTP_ASYNC_RESULT { DWORD_PTR dwResult; DWORD dwError; }
+        if (status == 0x00200000) call.Error = (uint)Marshal.ReadInt32(info, IntPtr.Size);
+        call.Done.Set();
+    }
+
+    // WinHttpGetProxyForUrl drops DIRECT from a list such as "PROXY a; DIRECT"
+    // and answers just "a"; the Ex API (Windows 8+) keeps every entry.
+    static string ProxyForUrlEx(string pacUrl, string url)
+    {
+        IntPtr session = WinHttpOpen("armis-enterprise-setup", 1, null, null, 0x10000000); // WINHTTP_FLAG_ASYNC
+        if (session == IntPtr.Zero) return "error " + Marshal.GetLastWin32Error();
+        IntPtr resolver = IntPtr.Zero;
+        IntPtr pac = Marshal.StringToHGlobalUni(pacUrl);
+        IntPtr target = Marshal.StringToHGlobalUni(url);
+        IntPtr options = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINHTTP_AUTOPROXY_OPTIONS_NATIVE)));
+        long id = System.Threading.Interlocked.Increment(ref lastProxyCall);
+        ProxyCall call = new ProxyCall();
+        lock (ProxyCalls) { ProxyCalls[id] = call; }
+        bool pending = false;
+        try
+        {
+            WinHttpSetTimeouts(session, 10000, 10000, 10000, 20000);
+            uint rc = WinHttpCreateProxyResolver(session, out resolver);
+            if (rc != 0) return "error " + rc;
+            // WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
+            if (WinHttpSetStatusCallback(resolver, ProxyCallback, 0x01200000, IntPtr.Zero) == Invalid) return "error " + Marshal.GetLastWin32Error();
+            WINHTTP_AUTOPROXY_OPTIONS_NATIVE o = new WINHTTP_AUTOPROXY_OPTIONS_NATIVE();
+            o.dwFlags = 2; // WINHTTP_AUTOPROXY_CONFIG_URL
+            o.lpszAutoConfigUrl = pac;
+            o.fAutoLogonIfChallenged = 1;
+            Marshal.StructureToPtr(o, options, false);
+            rc = WinHttpGetProxyForUrlEx(resolver, target, options, new IntPtr(id));
+            if (rc != 997) return "error " + rc; // ERROR_IO_PENDING
+            pending = true;
+            if (!call.Done.WaitOne(60000)) return "error 12002"; // ERROR_WINHTTP_TIMEOUT
+            pending = false;
+            if (call.Error != 0) return "error " + call.Error;
+            WINHTTP_PROXY_RESULT result = new WINHTTP_PROXY_RESULT();
+            rc = WinHttpGetProxyResult(resolver, ref result);
+            if (rc != 0) return "error " + rc;
+            try { return FormatProxyResult(result); }
+            finally { WinHttpFreeProxyResult(ref result); }
+        }
+        finally
+        {
+            if (resolver != IntPtr.Zero) WinHttpCloseHandle(resolver);
+            WinHttpCloseHandle(session);
+            lock (ProxyCalls) { ProxyCalls.Remove(id); }
+            // A lookup that timed out may still read these.
+            if (!pending) { Marshal.FreeHGlobal(options); Marshal.FreeHGlobal(target); Marshal.FreeHGlobal(pac); }
+        }
+    }
+
+    // The entries in the legacy API's format: host:port, https://host:port,
+    // socks=host:port, or DIRECT, separated by ';'.
+    static string FormatProxyResult(WINHTTP_PROXY_RESULT result)
+    {
+        int size = Marshal.SizeOf(typeof(WINHTTP_PROXY_RESULT_ENTRY));
+        List<string> parts = new List<string>();
+        for (int i = 0; i < result.cEntries; i++)
+        {
+            WINHTTP_PROXY_RESULT_ENTRY e = (WINHTTP_PROXY_RESULT_ENTRY)Marshal.PtrToStructure(new IntPtr(result.pEntries.ToInt64() + (long)i * size), typeof(WINHTTP_PROXY_RESULT_ENTRY));
+            if (e.fProxy == 0 || e.pwszProxy == IntPtr.Zero) { parts.Add("DIRECT"); continue; }
+            string hp = Marshal.PtrToStringUni(e.pwszProxy);
+            if (e.ProxyPort != 0 && !hp.EndsWith(":" + e.ProxyPort)) hp += ":" + e.ProxyPort;
+            if (e.ProxyScheme == 2) hp = "https://" + hp;      // WINHTTP_INTERNET_SCHEME_HTTPS
+            else if (e.ProxyScheme == 4) hp = "socks=" + hp;   // WINHTTP_INTERNET_SCHEME_SOCKS
+            parts.Add(hp);
+        }
+        if (parts.Count == 0 || parts.TrueForAll(delegate(string x) { return x == "DIRECT"; })) return "DIRECT";
+        return string.Join(";", parts.ToArray());
+    }
+
+    static string ProxyForUrlLegacy(string pacUrl, string url)
     {
         IntPtr session = WinHttpOpen("armis-enterprise-setup", 1, null, null, 0);
         if (session == IntPtr.Zero) return "error " + Marshal.GetLastWin32Error();

@@ -2075,6 +2075,15 @@ Describe 'helpers' {
         ConvertFrom-WinHttpProxy 'https=p:443' | Should -Be 'PROXY p:443'
         ConvertFrom-WinHttpProxy 'socks=s:1080' | Should -Match '^SOCKS'
         ConvertFrom-WinHttpProxy 'error 12180' | Should -Be 'error 12180'
+        ConvertFrom-WinHttpProxy 'p:9;DIRECT' | Should -Be 'PROXY p:9; DIRECT'
+        ConvertFrom-WinHttpProxy 'https://p:443;socks=s:1080' | Should -Match '^HTTPS p:443; SOCKS'
+    }
+
+    It 'falls back to DIRECT when the only proxy a PAC answer lists ahead of DIRECT is down' {
+        $script:ProxyReach = @{}
+        $script:VerboseMode = $false
+        Mock Test-TcpPort { $false }
+        Get-PacChoice (ConvertFrom-WinHttpProxy 'dead.corp:9;DIRECT') | Should -Be 'DIRECT'
     }
 
     It 'ConvertFrom-ProxyServer and ConvertFrom-ProxyOverride read the Windows formats' {
