@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ArmisSecurity/armis-cli/internal/auth"
 )
 
 // mcpHandshake runs runHandshake and returns the pieces the tests assert on.
@@ -29,9 +31,21 @@ func TestMain(m *testing.M) {
 		runMCPHelperProcess(mode)
 		return
 	}
+	// A region or CA setting in the developer's shell would end up in every
+	// .env an install test writes; tests that need one set it with t.Setenv.
+	for _, k := range append([]string{envRegion, envArmisAPI}, caEnvKeys...) {
+		_ = os.Unsetenv(k)
+	}
+	envNotices = io.Discard
 	// Keep the suite off the network; tests of the version check stub this.
 	latestPluginVersion = func() (string, error) { return "", errors.New("offline") }
 	abortDumpWait = 20 * time.Millisecond
+	// An API, region or armis-cli login of the developer's own must not change
+	// which host the scanner checks resolve.
+	for _, k := range []string{envRegion, envAppsecAPI, envAppsecEnv} {
+		_ = os.Unsetenv(k)
+	}
+	usableSessions = func() map[string]*auth.StoredToken { return nil }
 	// Keep the suite from writing the real user cache.
 	dir, err := os.MkdirTemp("", "armis-doctor-test-")
 	if err != nil {

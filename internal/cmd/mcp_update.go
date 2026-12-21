@@ -57,6 +57,7 @@ func runMCPUpdate(cmd *cobra.Command, _ []string) error {
 // and re-registers every editor recorded in the install manifest. Shared by
 // `mcp update` and `mcp doctor --fix`.
 func performMCPUpdate(force, withKnowledgeFlag bool) error {
+	install.SetRegion(region)
 	ei := install.NewEditorInstaller()
 	manifest := install.ReadManifest(ei.PluginDir())
 	if manifest == nil {

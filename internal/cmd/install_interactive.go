@@ -326,7 +326,7 @@ func collectCredentials(theme *huh.Theme, accessible bool) (clientID, clientSecr
 	}
 
 	// Check if .env already exists
-	if ei.HasExistingEnv() {
+	if ei.HasCredentials() {
 		keepExisting := true
 		form := huh.NewForm(
 			huh.NewGroup(
@@ -341,6 +341,7 @@ func collectCredentials(theme *huh.Theme, accessible bool) (clientID, clientSecr
 			return "", "", false, errors.Is(err, huh.ErrUserAborted)
 		}
 		if keepExisting {
+			lookupInstallRegion(storedInstallCredentials())
 			return "", "", true, false
 		}
 	}
@@ -425,7 +426,8 @@ func collectCredentials(theme *huh.Theme, accessible bool) (clientID, clientSecr
 
 func validateAndReport(clientID, clientSecret string, accessible bool) error {
 	fmt.Fprint(os.Stderr, "  Verifying credentials... ")
-	if err := install.ValidateCredentials(clientID, clientSecret); err != nil {
+	found, err := install.ValidateCredentials(clientID, clientSecret)
+	if err != nil {
 		if accessible {
 			fmt.Fprintln(os.Stderr, "[FAIL]")
 		} else {
@@ -443,6 +445,7 @@ func validateAndReport(clientID, clientSecret string, accessible bool) error {
 		fmt.Fprintln(os.Stderr, lipgloss.NewStyle().Foreground(cmdutil.BrandSuccess).Render("✓"))
 	}
 	fmt.Fprintln(os.Stderr, "")
+	recordDiscoveredRegion(found)
 	return nil
 }
 

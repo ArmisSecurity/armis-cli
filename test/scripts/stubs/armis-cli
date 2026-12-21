@@ -5,6 +5,7 @@ LOG="${STUB_LOG:?STUB_LOG is required}"
 printf '%s\n' "$*" >> "$LOG/armis-cli.argv"
 [ -z "${ARMIS_CLIENT_SECRET:-}" ] || echo "secret-in-env: $1" >> "$LOG/env.flags"
 touch "$LOG/env.probe"
+echo "${1:-} agent_hooks=${ARMIS_AGENT_HOOKS:-} no_update_check=${ARMIS_NO_UPDATE_CHECK:-}" >> "$LOG/env.settings"
 [ -z "${ARMIS_DEFAULT_AUTH_METHOD:-}" ] || echo "${2:-$1} ARMIS_DEFAULT_AUTH_METHOD=$ARMIS_DEFAULT_AUTH_METHOD" >> "$LOG/env.probe"
 
 # target -> "file|topkey"
@@ -15,6 +16,13 @@ target_cfg() {
         copilot) echo "$HOME/.copilot/mcp-config.json|mcpServers" ;;
         antigravity) echo "$HOME/.gemini/config/mcp_config.json|mcpServers" ;;
         junie) echo "$HOME/.junie/mcp/mcp.json|mcpServers" ;;
+        vscode-insiders) echo "$HOME/Library/Application Support/Code - Insiders/User/mcp.json|servers" ;;
+        windsurf) echo "$HOME/.codeium/windsurf/mcp_config.json|mcpServers" ;;
+        zed) echo "$HOME/.config/zed/settings.json|context_servers" ;;
+        cline) echo "$HOME/.cline/data/settings/cline_mcp_settings.json|mcpServers" ;;
+        amazonq) echo "$HOME/.aws/amazonq/mcp.json|mcpServers" ;;
+        roocode) echo "$HOME/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json|mcpServers" ;;
+        claude-desktop) echo "$HOME/Library/Application Support/Claude/claude_desktop_config.json|mcpServers" ;;
     esac
 }
 
@@ -70,6 +78,8 @@ do_install() {
                 continue ;;
         esac
         case $t in
+            continue)
+                grep -q armis-appsec "$HOME/.continue/config.yaml" 2>/dev/null || printf 'mcpServers:\n  - name: armis-appsec\n' >> "$HOME/.continue/config.yaml" ;;
             claude)
                 write_env "$HOME/.claude/plugins/cache/armis-appsec-mcp/armis-appsec/latest/.env"
                 mkdir -p "$HOME/.claude/plugins"
@@ -97,7 +107,7 @@ do_install() {
 }
 
 case "${1:-}" in
-    --version) echo "armis-cli version ${STUB_CLI_VERSION:-1.27.0} (commit: none, built: unknown)" ;;
+    --version) echo "armis-cli version ${STUB_CLI_VERSION:-1.30.0} (commit: none, built: unknown)" ;;
     install) shift; do_install "$@"; exit $? ;;
     uninstall)
         shift
@@ -108,7 +118,7 @@ case "${1:-}" in
             case $prev:$a in --format:*) ;; *:--*) ;; *) targets="$targets $a" ;; esac
             prev=$a
         done
-        [ -n "$targets" ] || targets="cursor vscode copilot antigravity junie"
+        [ -n "$targets" ] || targets="cursor vscode vscode-insiders copilot antigravity junie windsurf zed cline amazonq roocode claude-desktop"
         clients=""
         for t in $targets; do
             IFS='|' read -r file top <<< "$(target_cfg "$t")"

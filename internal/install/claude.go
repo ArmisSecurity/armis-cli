@@ -191,10 +191,10 @@ func (ci *ClaudeInstaller) GetInstalledVersion() string {
 	return v
 }
 
-// HasExistingEnv checks whether credentials are already configured.
-func (ci *ClaudeInstaller) HasExistingEnv() bool {
-	_, err := os.Stat(ci.EnvFilePath())
-	return err == nil
+// HasCredentials reports whether the plugin's .env holds both client
+// credentials.
+func (ci *ClaudeInstaller) HasCredentials() bool {
+	return EnvFileHasCredentials(ci.EnvFilePath())
 }
 
 func (ci *ClaudeInstaller) registerMarketplace(pluginDir string) error {
