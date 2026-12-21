@@ -22,6 +22,8 @@ type Manifest struct {
 	Claude        *ManifestClaude            `json:"claude,omitempty"`
 	Codex         *ManifestCodex             `json:"codex,omitempty"`
 	Knowledge     *ManifestKnowledge         `json:"knowledge,omitempty"`
+	// AgentHooks is "off" when native agent hooks are turned off; empty means on.
+	AgentHooks string `json:"agentHooks,omitempty"`
 }
 
 // ManifestEntry records where an editor was registered.
@@ -92,6 +94,7 @@ func ReadManifest(pluginDir string) *Manifest {
 // WriteManifest persists the manifest to the plugin directory atomically.
 func WriteManifest(m *Manifest) error {
 	m.applyRequestedPin()
+	m.applyRequestedAgentHooks()
 	path := ManifestPath(m.PluginDir)
 	if path == "" {
 		return fmt.Errorf("invalid plugin directory path")
@@ -171,7 +174,7 @@ func (k *ManifestKnowledge) SetCodex(configFile string) {
 // ConfigFormat returns the JSON format identifier for a given editor.
 func ConfigFormat(id EditorID) string {
 	switch id {
-	case EditorVSCode:
+	case EditorVSCode, EditorVSCodeInsiders:
 		return configFormatVSCode
 	case EditorZed:
 		return configFormatZed

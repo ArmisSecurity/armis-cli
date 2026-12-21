@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -459,9 +460,15 @@ func TestMain(m *testing.M) {
 		"ARMIS_TENANT_ID",
 		"ARMIS_REGION",
 		"ARMIS_API_URL",
+		"APPSEC_API_URL",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
 	} {
 		_ = os.Unsetenv(k)
 	}
+
+	// install looks up the tenant's region with the credentials it is given;
+	// keep that exchange off the network.
+	installRegionLookup = func(string, string) (string, error) { return "", errors.New("region lookup disabled in tests") }
 
 	// Also isolate HOME for the whole binary: storedAuthProvider() reads
 	// ~/.armis directly (not through an env var above), so a developer who has

@@ -189,7 +189,7 @@ func (u *Uninstaller) editorConfigPath(id EditorID, e Editor) string {
 
 func deregisterEditor(id EditorID, configFile string) error {
 	switch id {
-	case EditorVSCode:
+	case EditorVSCode, EditorVSCodeInsiders:
 		return deregisterVSCodeFormat(configFile)
 	case EditorZed:
 		return deregisterZedFormat(configFile)
@@ -363,7 +363,7 @@ func hasArmisEntry(id EditorID, configFile string) (bool, error) {
 		return false, err
 	}
 	switch id {
-	case EditorVSCode:
+	case EditorVSCode, EditorVSCodeInsiders:
 		servers, ok := data["servers"].(map[string]interface{})
 		return ok && servers[mcpServerName] != nil, nil
 	case EditorZed:
@@ -406,6 +406,19 @@ func readAndParseJSON(path string) (map[string]interface{}, error) {
 	return data, nil
 }
 
+// symlinkTarget returns the file a symlinked config points at, so an atomic
+// rename replaces that file instead of the link (configs kept in a dotfiles
+// repository). Any other path, or a link that cannot be resolved, is returned as is.
+func symlinkTarget(path string) string {
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return path
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
 func writeJSONAtomic(path string, data interface{}) error {
 	b, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
@@ -413,6 +426,7 @@ func writeJSONAtomic(path string, data interface{}) error {
 	}
 	b = append(b, '\n')
 
+	path = symlinkTarget(path)
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {

@@ -465,18 +465,96 @@ func TestNewEditorInstaller(t *testing.T) {
 	}
 }
 
-func TestEditorInstallerHasExistingEnv(t *testing.T) {
+func TestEditorInstallerHasCredentials(t *testing.T) {
 	dir := t.TempDir()
 	ei := &EditorInstaller{pluginDir: dir, plugin: newPluginInstaller()}
 
-	if ei.HasExistingEnv() {
-		t.Error("HasExistingEnv() should return false when .env doesn't exist")
+	if ei.HasCredentials() {
+		t.Error("HasCredentials() should return false when .env doesn't exist")
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("test"), 0o600); err != nil {
+	mustWrite(t, filepath.Join(dir, ".env"), "ARMIS_REGION=eu1\nAPPSEC_API_URL=https://eu.moose.armis.com/api/v1\n")
+	if ei.HasCredentials() {
+		t.Error("HasCredentials() should return false for a .env with only the region")
+	}
+
+	mustWrite(t, filepath.Join(dir, ".env"), "ARMIS_CLIENT_ID=id\nARMIS_CLIENT_SECRET=s\n")
+	if !ei.HasCredentials() {
+		t.Error("HasCredentials() should return true when both credentials are set")
+	}
+}
+
+func TestRegisterVSCodeCreatesMissingEnvFile(t *testing.T) {
+	pluginDir := t.TempDir()
+	configFile := filepath.Join(t.TempDir(), "mcp.json")
+	envFile := filepath.Join(pluginDir, ".env")
+
+	if err := registerVSCodeFormat(configFile, scannerEntry(pluginDir)); err != nil {
 		t.Fatal(err)
 	}
-	if !ei.HasExistingEnv() {
-		t.Error("HasExistingEnv() should return true when .env exists")
+	info, err := os.Stat(envFile)
+	if err != nil {
+		t.Fatalf("envFile was not created: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Errorf("created envFile has %d bytes, want 0", info.Size())
+	}
+	if runtime.GOOS != osWindows && info.Mode().Perm() != 0o600 {
+		t.Errorf("envFile mode = %v, want 0600", info.Mode().Perm())
+	}
+
+	if err := os.WriteFile(envFile, []byte("ARMIS_CLIENT_ID=id\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := registerVSCodeFormat(configFile, scannerEntry(pluginDir)); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Clean(envFile)); string(b) != "ARMIS_CLIENT_ID=id\n" { //nolint:gosec // test temp dir
+		t.Errorf("existing envFile was changed to %q", b)
+	}
+}
+
+func TestWriteEnvFromEnvironmentFillsFileWithoutCredentials(t *testing.T) {
+	envFile := filepath.Join(t.TempDir(), ".env")
+	t.Setenv(envClientID, "id")
+	t.Setenv(envClientSecret, "secret")
+
+	if err := os.WriteFile(envFile, []byte("HTTPS_PROXY=http://p:8080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEnvFromEnvironment(envFile); err != nil {
+		t.Fatal(err)
+	}
+	env, err := parseEnvFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env[envClientID] != "id" || env[envClientSecret] != "secret" || env["HTTPS_PROXY"] != "http://p:8080" {
+		t.Errorf("env = %v, want both credentials added and HTTPS_PROXY kept", env)
+	}
+
+	t.Setenv(envClientSecret, "other")
+	if err := writeEnvFromEnvironment(envFile); err != nil {
+		t.Fatal(err)
+	}
+	if env, _ := parseEnvFile(envFile); env[envClientSecret] != "secret" {
+		t.Errorf("credentials already in the file were replaced: %v", env)
+	}
+}
+
+func TestZedConfigPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("XDG_CONFIG_HOME", "")
+	want := map[string]string{
+		osDarwin:  filepath.Join(home, ".config", "zed", "settings.json"),
+		osLinux:   filepath.Join(home, ".config", "zed", "settings.json"),
+		osWindows: filepath.Join(home, "AppData", "Roaming", "Zed", "settings.json"),
+	}[runtime.GOOS]
+	e, _ := EditorByID(EditorZed)
+	if got := e.ConfigPath(); want != "" && got != want {
+		t.Errorf("Zed ConfigPath() = %q, want %q (the file Zed reads its settings from)", got, want)
 	}
 }

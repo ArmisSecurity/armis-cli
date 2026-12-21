@@ -57,6 +57,7 @@ func runMCPUpdate(cmd *cobra.Command, _ []string) error {
 // and re-registers every editor recorded in the install manifest. Shared by
 // `mcp update` and `mcp doctor --fix`.
 func performMCPUpdate(force, withKnowledgeFlag bool) error {
+	install.SetRegion(region)
 	ei := install.NewEditorInstaller()
 	manifest := install.ReadManifest(ei.PluginDir())
 	if manifest == nil {
@@ -79,6 +80,7 @@ func performMCPUpdate(force, withKnowledgeFlag bool) error {
 		fmt.Fprintf(os.Stderr, "MCP server updated to v%s.\n\n", ei.InstalledVersion())
 	}
 	manifest.PluginVersion = ei.InstalledVersion()
+	hooksOn := install.AgentHooksEnabled(manifest)
 
 	var registered []string
 	var failed []string
@@ -113,9 +115,7 @@ func performMCPUpdate(force, withKnowledgeFlag bool) error {
 		}
 
 		if hc, ok := install.HookClientByID(install.HookClientID(id)); ok {
-			if err := install.InstallNativeHook(hc, ei.PluginDir()); err != nil {
-				fmt.Fprintf(os.Stderr, "  ⚠ %s (hooks): %v\n", e.Name, err)
-			}
+			syncNativeHook(hc, ei.PluginDir(), hooksOn)
 		}
 	}
 
@@ -134,6 +134,7 @@ func performMCPUpdate(force, withKnowledgeFlag bool) error {
 			registerErrors++
 		} else {
 			fmt.Fprintf(os.Stderr, "  ✓ Claude Code v%s\n", ci.InstalledVersion())
+			claudeHookReport(ci)
 			registered = append(registered, "Claude Code")
 			manifest.SetClaude(ci.PluginCacheDir())
 			kt.claude = true
@@ -152,11 +153,7 @@ func performMCPUpdate(force, withKnowledgeFlag bool) error {
 			kt.codex = true
 		}
 		if hc, ok := install.HookClientByID(install.HookClientCodex); ok {
-			if err := install.InstallNativeHook(hc, ei.PluginDir()); err != nil {
-				fmt.Fprintf(os.Stderr, "  ⚠ Codex CLI (hooks): %v\n", err)
-			} else {
-				fmt.Fprintf(os.Stderr, "  ✓ Codex CLI (hooks)\n")
-			}
+			syncNativeHook(hc, ei.PluginDir(), hooksOn)
 		}
 	}
 
