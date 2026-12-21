@@ -38,7 +38,7 @@ A client that is not installed is reported as `skip (not installed)` and is not 
 - Network access to the endpoints below, directly or through your proxy:
   - `moose.armis.com` (`eu.moose.armis.com` for region `eu1`)
   - `github.com` and `raw.githubusercontent.com`. Set `ARMIS_INSTALLER_URL` to an internal mirror of `scripts/install.sh` if you cannot reach `raw.githubusercontent.com`.
-- A proxy or TLS inspection is supported through `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` (upper or lower case) and `SSL_CERT_FILE` (a PEM file with your root CA); `SSL_CERT_DIR` and `REQUESTS_CA_BUNDLE` are also accepted for the MCP server. The script passes them, and `ARMIS_API_URL` when set (it must be an `https://` URL), to every armis-cli command, which writes them into the MCP server's `.env`; `curl` uses the proxy variables and `SSL_CERT_FILE`.
+- A proxy or TLS inspection is supported through `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (upper or lower case) and `SSL_CERT_FILE` (a PEM file with your root CA). The script passes them, and `ARMIS_API_URL` when set (it must be an `https://` URL), to `curl` and to every armis-cli command.
 - armis-cli 1.27.0 or later. The script reads the `install --format json` report and uses `--rotate-credentials`, and it exits 3 when `ARMIS_CLI_VERSION` is older.
 
 ## Quick start
@@ -83,7 +83,7 @@ Every value can come from the environment, so an MDM can set them as script para
 | `ARMIS_ALLOW_LATEST` | `0` | `1` allows an unpinned install with `--non-interactive`. The script resolves the latest release tag and downloads the installer from that tag, never from `main`. |
 | `ARMIS_MCP_VERSION` | latest | MCP server release to pin. A pin is saved and kept by `armis-cli mcp update` and `armis-cli mcp doctor --fix`. |
 | `ARMIS_TENANT_ID` | none | Tenant. Required for `sso`. |
-| `ARMIS_REGION` | default region | `us1`, `eu1` or `au1`; any other value exits 3. Needed outside the default region, for example `eu1`. The preflight checks that region's API host, and `armis-cli install --region` writes it, with the matching `APPSEC_API_URL`, into every MCP `.env`. |
+| `ARMIS_REGION` | default region | For example `eu1`. armis-cli install writes it, with the matching `APPSEC_API_URL`, into every MCP `.env`. |
 | `ARMIS_AUTH_MODE` | `client-credentials` | `client-credentials` or `sso`. |
 | `ARMIS_CLIENT_ID`, `ARMIS_CLIENT_SECRET` | none | Client credentials. |
 | `ARMIS_CREDENTIALS_FILE` | none | A file with `ARMIS_CLIENT_ID=` and `ARMIS_CLIENT_SECRET=` lines. Used when the variables are not set. |
@@ -112,7 +112,7 @@ Do not pass credentials as MDM policy parameters, because Jamf and Kandji show p
 
 The script never puts credentials in command-line arguments, so they do not appear in `ps`. They reach armis-cli only through the process environment. They are not written to the log or the report; a masking filter also hides the secret value if a command echoes it.
 
-Each editor starts the MCP server without your shell environment, so credentials, the region and any proxy or CA settings must also be in the `.env` files that armis-cli writes. armis-cli merges the region (`ARMIS_REGION`, `APPSEC_API_URL`) and the proxy and CA variables into those files on every run, keeping their other lines. It does not replace the credentials in an existing `.env` on its own, so the script runs `armis-cli install --rotate-credentials`. That rewrites every `.env` armis-cli manages (the shared plugin, the Claude Code plugin cache and Knowledge) at mode `0600`, keeps other keys such as `HTTPS_PROXY`, and deletes the `.env.bak` copies that hold the old secret. Rotating a credential is therefore a re-run with the new value.
+Each editor starts the MCP server without your shell environment, so credentials and the region must also be in the `.env` files that armis-cli writes. armis-cli merges the region (`ARMIS_REGION`, `APPSEC_API_URL`) and the CA variables into those files on every run, keeping their other lines. It does not replace the credentials in an existing `.env` on its own, so the script runs `armis-cli install --rotate-credentials`. That rewrites every `.env` armis-cli manages (the shared plugin, the Claude Code plugin cache and Knowledge) at mode `0600`, keeps other keys such as `HTTPS_PROXY`, and deletes the `.env.bak` copies that hold the old secret. Rotating a credential is therefore a re-run with the new value.
 
 With `ARMIS_AUTH_MODE=sso`, developers sign in through the identity provider you registered (see [SSO-SETUP.md](SSO-SETUP.md)). Under `--non-interactive` the script does not open a browser unless `ARMIS_SSO_LOGIN=now`. A user who has not signed in is reported as `sign-in pending: run 'armis-cli auth login'`. When run as root, a browser sign-in only works for the user logged in at the console. In `sso` mode and during `--uninstall`, `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` in the environment are removed before any armis-cli command runs, so they cannot take precedence over the SSO session.
 

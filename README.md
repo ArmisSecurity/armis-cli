@@ -1239,11 +1239,11 @@ Install output:
 
 - `ARMIS_REGION`, from `--region`/`ARMIS_REGION`, else from the region of the client credentials it was given (it asks the Armis auth service), else from `ARMIS_API_URL` when that is the EU host. An SSO install has no credentials to ask with, so set `ARMIS_REGION` for it.
 - `APPSEC_API_URL`, the API the server calls: `<ARMIS_API_URL>/api/v1` when `ARMIS_API_URL` is set, else the region's host, for example `https://eu.moose.armis.com/api/v1`. It is left out for the default host, unless the file points somewhere else.
-- `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` (either case), `SSL_CERT_FILE`, `SSL_CERT_DIR` and `REQUESTS_CA_BUNDLE`, when they are set in the shell that runs `install`.
+- `SSL_CERT_FILE`, `SSL_CERT_DIR` and `REQUESTS_CA_BUNDLE`, when they are set in the shell that runs `install`. Proxy variables are not copied: a proxy written into `.env` would stay in use on every network the machine moves to.
 
-These are merged into an existing `.env`: other lines, comments and the client ID and secret stay as they are, and the file keeps its mode (never more open than `0600`). A value from this run replaces a different one already in the file, and `install` prints each setting it changed with the old value (proxy passwords masked). Re-running `install` with nothing new leaves the files untouched. `--region`/`ARMIS_REGION` must be `us1`, `eu1` or `au1`; any other value stops every command with an error.
+These are merged into an existing `.env`: other lines, comments and the client ID and secret stay as they are, and the file keeps its mode (never more open than `0600`). A value from this run replaces a different one already in the file, and `install` prints each setting it changed with the old value. Re-running `install` with nothing new leaves the files untouched. `--region`/`ARMIS_REGION` must be `us1`, `eu1` or `au1`; any other value stops every command with an error.
 
-`install` keeps the client ID and secret of an existing `.env`. To replace them, set `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` and pass `--rotate-credentials`:
+`install` keeps the client ID and secret already in a `.env`; it adds `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` from its environment only to a file that has none. To replace them, set `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` and pass `--rotate-credentials`:
 
 ```bash
 ARMIS_CLIENT_ID=... ARMIS_CLIENT_SECRET=... armis-cli install --rotate-credentials
@@ -1278,7 +1278,7 @@ armis-cli mcp doctor --no-handshake
 
 Run it from your project folder to include that workspace's `.vscode/mcp.json` and `.vscode/settings.json`. If every check passes but Copilot still doesn't call the tools, the report ends with the remaining manual checks: Agent mode, the tools picker, **MCP: List Servers → Start Server**, and your GitHub organization's "MCP servers in Copilot" policy.
 
-The server reads extra environment variables from `~/.armis/plugins/armis-appsec-mcp/.env`. Behind a corporate proxy or TLS inspection, `HTTPS_PROXY` and `SSL_CERT_FILE` there apply to the server only; restart the editor after changing them. `install` copies them there from its own environment (see above).
+The server reads extra environment variables from `~/.armis/plugins/armis-appsec-mcp/.env`. Behind a corporate proxy or TLS inspection, `HTTPS_PROXY` and `SSL_CERT_FILE` there apply to the server only; restart the editor after changing them. `install` copies `SSL_CERT_FILE` there from its own environment (see above), but not `HTTPS_PROXY`.
 
 ### Other Commands
 

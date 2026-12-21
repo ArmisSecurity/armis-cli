@@ -657,27 +657,17 @@ const (
 	envClientSecret = "ARMIS_CLIENT_SECRET" //nolint:gosec // variable name, not a credential
 )
 
-// writeEnvFromEnvironment brings the .env at envPath up to date. A new file
-// gets ARMIS_CLIENT_ID and ARMIS_CLIENT_SECRET when both are set in the
-// process environment; an existing file keeps its credentials. Either way the
-// region, API URL, proxy and CA settings (connectionEnvVars) are merged in,
-// keeping every other line, and the changed settings are printed. A file with
-// nothing to change is not rewritten.
+// writeEnvFromEnvironment brings the .env at envPath up to date: it fills in
+// missing credentials (missingCredentialVars) and merges in the region, API URL
+// and CA settings (connectionEnvVars), keeping every other line, and prints the
+// changed settings. A file with nothing to change is not rewritten.
 func writeEnvFromEnvironment(envPath string) error {
 	existing, err := parseEnvFile(envPath)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("reading env file: %w", err)
 	}
 
-	var vars [][2]string
-	if existing == nil {
-		clientID := os.Getenv(envClientID)
-		clientSecret := os.Getenv(envClientSecret)
-		if clientID != "" && clientSecret != "" {
-			// armis:ignore cwe:522 reason:CLI writes credentials to .env file with 0600 permissions for local auth config
-			vars = append(vars, [2]string{envClientID, clientID}, [2]string{envClientSecret, clientSecret})
-		}
-	}
+	vars := missingCredentialVars(existing)
 	vars = append(vars, connectionEnvVars(existing)...)
 
 	// armis:ignore cwe:73 reason:envPath constructed from pluginDir (known cache dir) + hardcoded ".env" filename
@@ -686,6 +676,27 @@ func writeEnvFromEnvironment(envPath string) error {
 		return fmt.Errorf("writing env file: %w", err)
 	}
 	reportEnvChanges(envPath, changes)
+	return nil
+}
+
+// missingCredentialVars returns the ARMIS_CLIENT_ID and ARMIS_CLIENT_SECRET
+// from the process environment that the .env contents existing lack. Both must
+// be set in the environment. Credentials already in the file are never
+// replaced, and a secret is added next to a client ID only when the IDs match.
+func missingCredentialVars(existing map[string]string) [][2]string {
+	clientID := os.Getenv(envClientID)
+	clientSecret := os.Getenv(envClientSecret)
+	if clientID == "" || clientSecret == "" || existing[envClientSecret] != "" {
+		return nil
+	}
+	// armis:ignore cwe:522 reason:CLI writes credentials to .env file with 0600 permissions for local auth config
+	secret := [2]string{envClientSecret, clientSecret}
+	switch existing[envClientID] {
+	case "":
+		return [][2]string{{envClientID, clientID}, secret}
+	case clientID:
+		return [][2]string{secret}
+	}
 	return nil
 }
 

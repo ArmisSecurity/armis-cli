@@ -29,9 +29,9 @@ func TestMain(m *testing.M) {
 		runMCPHelperProcess(mode)
 		return
 	}
-	// A proxy or region in the developer's shell would end up in every .env
-	// an install test writes; tests that need one set it with t.Setenv.
-	for _, k := range append([]string{envRegion, envArmisAPI}, networkEnvKeys...) {
+	// A region or CA setting in the developer's shell would end up in every
+	// .env an install test writes; tests that need one set it with t.Setenv.
+	for _, k := range append([]string{envRegion, envArmisAPI}, caEnvKeys...) {
 		_ = os.Unsetenv(k)
 	}
 	envNotices = io.Discard

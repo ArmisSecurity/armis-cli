@@ -13,7 +13,7 @@ import (
 // recorded region, restoring both when the test ends.
 func clearConnectionEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range append([]string{envRegion, envArmisAPI, envClientID, envClientSecret}, networkEnvKeys...) {
+	for _, k := range append([]string{envRegion, envArmisAPI, envClientID, envClientSecret}, caEnvKeys...) {
 		t.Setenv(k, "")
 	}
 	SetRegion("")
@@ -199,15 +199,21 @@ func TestConnectionEnvVars(t *testing.T) {
 		{name: "ARMIS_API_URL wins over the region for the API URL", region: "us1",
 			env:  map[string]string{envArmisAPI: "https://eu.moose.armis.com/api/v1"},
 			want: []string{"ARMIS_REGION=us1", "APPSEC_API_URL=https://eu.moose.armis.com/api/v1"}},
-		{name: "proxy and CA settings are copied",
+		{name: "CA settings are copied",
 			env: map[string]string{
-				"HTTPS_PROXY":        fakeAuthProxy,
-				"no_proxy":           "localhost",
 				"SSL_CERT_FILE":      "/ca.pem",
 				"REQUESTS_CA_BUNDLE": "/b.pem",
 				"SSL_CERT_DIR":       "/certs",
 			},
-			want: []string{"HTTPS_PROXY=" + fakeAuthProxy, "no_proxy=localhost", "SSL_CERT_FILE=/ca.pem", "SSL_CERT_DIR=/certs", "REQUESTS_CA_BUNDLE=/b.pem"}},
+			want: []string{"SSL_CERT_FILE=/ca.pem", "SSL_CERT_DIR=/certs", "REQUESTS_CA_BUNDLE=/b.pem"}},
+		{name: "proxy settings are not copied", region: "us1",
+			env: map[string]string{
+				"HTTPS_PROXY": fakeAuthProxy,
+				"ALL_PROXY":   fakeAuthProxy,
+				"HTTP_PROXY":  fakeAuthProxy,
+				"NO_PROXY":    "localhost",
+			},
+			want: []string{"ARMIS_REGION=us1"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			clearConnectionEnv(t)
@@ -215,42 +221,62 @@ func TestConnectionEnvVars(t *testing.T) {
 			for k, v := range tt.env {
 				t.Setenv(k, v)
 			}
-			want := tt.want
-			if runtime.GOOS == "windows" {
-				want = foldEnvNames(want)
-			}
 			var got []string
 			for _, kv := range connectionEnvVars(tt.existing) {
 				got = append(got, kv[0]+"="+kv[1])
 			}
-			if strings.Join(got, "\n") != strings.Join(want, "\n") {
-				t.Errorf("connectionEnvVars() = %v, want %v", got, want)
+			if strings.Join(got, "\n") != strings.Join(tt.want, "\n") {
+				t.Errorf("connectionEnvVars() = %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-// foldEnvNames gives the names Windows reports for want: a lowercase proxy
-// variable reads back under the uppercase spelling networkEnvKeys lists first.
-func foldEnvNames(want []string) []string {
-	out := make([]string, 0, len(want))
-	for _, kv := range want {
-		k, v, _ := strings.Cut(kv, "=")
-		for _, name := range networkEnvKeys {
-			if strings.EqualFold(name, k) {
-				k = name
-				break
+func TestWriteEnvFromEnvironmentFillsMissingCredentials(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, want string
+	}{
+		{name: "an empty file gets both",
+			file: "",
+			want: "ARMIS_CLIENT_ID=id\nARMIS_CLIENT_SECRET=secret"},
+		{name: "a file with other settings gets both",
+			file: "SSL_CERT_FILE=/ca.pem\n",
+			want: "SSL_CERT_FILE=/ca.pem\nARMIS_CLIENT_ID=id\nARMIS_CLIENT_SECRET=secret"},
+		{name: "the same client ID gets its secret",
+			file: "ARMIS_CLIENT_ID=id\n",
+			want: "ARMIS_CLIENT_ID=id\nARMIS_CLIENT_SECRET=secret"},
+		{name: "another client ID gets no secret",
+			file: "ARMIS_CLIENT_ID=other-id\n",
+			want: "ARMIS_CLIENT_ID=other-id"},
+		{name: "a secret without an ID is left alone",
+			file: "ARMIS_CLIENT_SECRET=other-secret\n",
+			want: "ARMIS_CLIENT_SECRET=other-secret"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearConnectionEnv(t)
+			notices := captureEnvNotices(t)
+			t.Setenv(envClientID, "id")
+			t.Setenv(envClientSecret, "secret")
+			envPath := filepath.Join(t.TempDir(), ".env")
+			mustWrite(t, envPath, tt.file)
+
+			if err := writeEnvFromEnvironment(envPath); err != nil {
+				t.Fatal(err)
 			}
-		}
-		out = append(out, k+"="+v)
+			if got := strings.Join(readEnvLines(t, envPath), "\n"); got != tt.want {
+				t.Errorf("file = %q, want %q", got, tt.want)
+			}
+			if strings.Contains(notices.String(), "secret") {
+				t.Errorf("notices print a credential: %q", notices.String())
+			}
+		})
 	}
-	return out
 }
 
 func TestWriteEnvFromEnvironmentReplacesAConflictingAPIURL(t *testing.T) {
 	clearConnectionEnv(t)
 	notices := captureEnvNotices(t)
-	t.Setenv("HTTPS_PROXY", "http://user:pw@proxy.corp:8080")
+	t.Setenv("HTTPS_PROXY", fakeAuthProxy)
 	SetRegion("eu1")
 	envPath := filepath.Join(t.TempDir(), ".env")
 	mustWrite(t, envPath, "ARMIS_CLIENT_ID=id\nAPPSEC_API_URL=https://moose.armis.com/api/v1\nHTTPS_PROXY=http://proxy.corp:3128\n")
@@ -258,20 +284,15 @@ func TestWriteEnvFromEnvironmentReplacesAConflictingAPIURL(t *testing.T) {
 	if err := writeEnvFromEnvironment(envPath); err != nil {
 		t.Fatal(err)
 	}
-	want := "ARMIS_CLIENT_ID=id\nAPPSEC_API_URL=https://eu.moose.armis.com/api/v1\nHTTPS_PROXY=http://user:pw@proxy.corp:8080\nARMIS_REGION=eu1" //nolint:gosec // G101: fake proxy credentials
+	want := "ARMIS_CLIENT_ID=id\nAPPSEC_API_URL=https://eu.moose.armis.com/api/v1\nHTTPS_PROXY=http://proxy.corp:3128\nARMIS_REGION=eu1"
 	if got := strings.Join(readEnvLines(t, envPath), "\n"); got != want {
 		t.Errorf("file = %q, want %q", got, want)
 	}
 	out := notices.String()
-	for _, s := range []string{
-		"APPSEC_API_URL=https://eu.moose.armis.com/api/v1 (was https://moose.armis.com/api/v1)",
-		"HTTPS_PROXY=http://***@proxy.corp:8080 (was http://proxy.corp:3128)",
-	} {
-		if !strings.Contains(out, s) {
-			t.Errorf("notices = %q, want %q", out, s)
-		}
+	if s := "APPSEC_API_URL=https://eu.moose.armis.com/api/v1 (was https://moose.armis.com/api/v1)"; !strings.Contains(out, s) {
+		t.Errorf("notices = %q, want %q", out, s)
 	}
-	if strings.Contains(out, "user:pw") {
-		t.Errorf("notices leak the proxy password: %q", out)
+	if strings.Contains(out, "PROXY") {
+		t.Errorf("notices = %q, want the file's own proxy left alone", out)
 	}
 }

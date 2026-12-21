@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"strings"
 	"sync"
 
@@ -16,10 +15,11 @@ const envArmisAPI = "ARMIS_API_URL"
 // proxyEnvKeys are the variables that set a proxy for the servers.
 var proxyEnvKeys = []string{envHTTPSProxy, "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"}
 
-// networkEnvKeys are copied from the installer's environment into every .env
-// it manages, because editors start the servers without the user's shell.
-var networkEnvKeys = append(append([]string{}, proxyEnvKeys...),
-	"NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE")
+// caEnvKeys are copied from the installer's environment into every .env it
+// manages, because editors start the servers without the user's shell. Proxy
+// variables are not: a proxy written into .env would stay pinned there after
+// the laptop leaves the network it was found on.
+var caEnvKeys = []string{"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"}
 
 var (
 	regionMu      sync.RWMutex
@@ -74,8 +74,8 @@ func StoredCredentials() (clientID, clientSecret string, ok bool) {
 	return "", "", false
 }
 
-// connectionEnvVars returns the region, API URL, proxy and CA settings to
-// write into a .env whose current contents are existing.
+// connectionEnvVars returns the region, API URL and CA settings to write into
+// a .env whose current contents are existing.
 func connectionEnvVars(existing map[string]string) [][2]string {
 	var vars [][2]string
 	apiURL := strings.TrimSpace(os.Getenv(envArmisAPI))
@@ -89,8 +89,10 @@ func connectionEnvVars(existing map[string]string) [][2]string {
 	if u := appsecAPIURL(region, apiURL, existing[envAppsecAPI]); u != "" {
 		vars = append(vars, [2]string{envAppsecAPI, u})
 	}
-	for _, k := range presentNetworkEnvKeys() {
-		vars = append(vars, [2]string{k, os.Getenv(k)})
+	for _, k := range caEnvKeys {
+		if v := os.Getenv(k); v != "" {
+			vars = append(vars, [2]string{k, v})
+		}
 	}
 	kept := vars[:0]
 	for _, kv := range vars {
@@ -99,32 +101,6 @@ func connectionEnvVars(existing map[string]string) [][2]string {
 		}
 	}
 	return kept
-}
-
-// presentNetworkEnvKeys returns the networkEnvKeys that are set. Windows
-// variable names are case-insensitive, so there HTTPS_PROXY and https_proxy
-// are one variable and only the first spelling is kept.
-func presentNetworkEnvKeys() []string {
-	var keys []string
-	for _, k := range networkEnvKeys {
-		if os.Getenv(k) == "" {
-			continue
-		}
-		if runtime.GOOS == "windows" && containsFold(keys, k) {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	return keys
-}
-
-func containsFold(keys []string, k string) bool {
-	for _, have := range keys {
-		if strings.EqualFold(have, k) {
-			return true
-		}
-	}
-	return false
 }
 
 // appsecAPIURL returns the APPSEC_API_URL to write, or "" to leave the key as
@@ -176,7 +152,7 @@ func mergeEnvFile(envPath string, existing map[string]string, vars [][2]string) 
 }
 
 // reportEnvChanges prints the connection settings an install changed in
-// envPath. Credentials are never printed, and proxy URLs lose their userinfo.
+// envPath. Credentials are never printed, and URLs lose their userinfo.
 func reportEnvChanges(envPath string, changes []envChange) {
 	var parts []string
 	for _, c := range changes {

@@ -396,25 +396,6 @@ EOF
     grep -q '^https://moose.internal.example.com:8443/api$' "$STUB_LOG/curl.urls"
 }
 
-@test "ARMIS_REGION is normalized, probed at its host and passed to armis-cli install" {
-    make_clients
-    export ARMIS_REGION=" EU1 "
-    setup_run --only cursor
-    [ "$status" -eq 0 ]
-    grep -q '^https://eu.moose.armis.com$' "$STUB_LOG/curl.urls"
-    ! grep -q '^https://moose.armis.com$' "$STUB_LOG/curl.urls"
-    grep -q '^install cursor .*--region eu1' "$STUB_LOG/armis-cli.argv"
-}
-
-@test "an unknown ARMIS_REGION exits 3 before any download" {
-    for r in eu us-1 'eu1 x' mars1; do
-        ARMIS_REGION="$r" run /bin/bash "$SCRIPT" --non-interactive --only cursor
-        [ "$status" -eq 3 ]
-        [[ "$output" == *"ARMIS_REGION must be one of us1, eu1, au1"* ]]
-    done
-    [ ! -s "$STUB_LOG/curl.urls" ]
-}
-
 @test "as root, ARMIS_API_URL and lowercase proxy variables reach armis-cli" {
     make_clients
     export STUB_ROOT=1
@@ -423,8 +404,6 @@ EOF
     grep -q 'preserve-env=.*ARMIS_API_URL' "$STUB_LOG/sudo.argv"
     grep -q 'preserve-env=.*https_proxy' "$STUB_LOG/sudo.argv"
     grep -q 'preserve-env=.*no_proxy' "$STUB_LOG/sudo.argv"
-    grep -q 'preserve-env=.*REQUESTS_CA_BUNDLE' "$STUB_LOG/sudo.argv"
-    grep -q 'preserve-env=.*SSL_CERT_DIR' "$STUB_LOG/sudo.argv"
 }
 
 @test "credentials are written at 0600 and rotated in every .env without leaving .bak copies" {

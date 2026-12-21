@@ -461,7 +461,6 @@ func TestMain(m *testing.M) {
 		"ARMIS_REGION",
 		"ARMIS_API_URL",
 		"APPSEC_API_URL",
-		"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
 		"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
 	} {
 		_ = os.Unsetenv(k)
