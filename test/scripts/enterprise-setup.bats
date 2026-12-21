@@ -1257,11 +1257,11 @@ wpad_on() { # wpad_on SEARCH_DOMAIN: auto-discovery on, with one DNS search doma
 }
 
 @test "auto-discovery never asks a domain anyone can register under" {
-    wpad_on weizmann.ac.il
+    wpad_on example.ac.il
     setup_run --only cursor
     [ "$status" -eq 0 ]
     [[ "$output" == *"no PAC file was found through DHCP or wpad.<domain>"* ]]
-    grep -qx 'http://wpad.weizmann.ac.il/wpad.dat' "$STUB_LOG/curl.urls"
+    grep -qx 'http://wpad.example.ac.il/wpad.dat' "$STUB_LOG/curl.urls"
     ! grep -q 'wpad.ac.il' "$STUB_LOG/curl.urls"
     [ ! -e "$(NETENV)" ]
 }
@@ -1415,11 +1415,11 @@ print('read=' + r);"
 }
 
 @test "an untrusted TLS certificate names its issuer" {
-    export STUB_CURL_HOSTS="pypi.org=60:000:000:" STUB_CURL_ISSUER="Weizmann Inspection CA"
+    export STUB_CURL_HOSTS="pypi.org=60:000:000:" STUB_CURL_ISSUER="Example Inspection CA"
     make_clients
     setup_run --only cursor
     [ "$status" -eq 1 ]
-    [[ "$output" == *'issued by "Weizmann Inspection CA", which this Mac does not trust'*"macOS Keychain"* ]]
+    [[ "$output" == *'issued by "Example Inspection CA", which this Mac does not trust'*"macOS Keychain"* ]]
 }
 
 @test "an untrusted certificate on the Armis API stops the run" {
