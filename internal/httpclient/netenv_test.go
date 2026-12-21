@@ -58,7 +58,7 @@ func closedPort(t *testing.T) string {
 func TestLoadNetworkEnvAppliesAReachableProxy(t *testing.T) {
 	path := isolateNetworkEnv(t)
 	proxy := "http://" + listeningProxy(t)
-	writeNetworkEnv(t, path, "# written by enterprise-setup\nHTTPS_PROXY="+proxy+"\nexport NO_PROXY='localhost,.weizmann.ac.il'\nARMIS_CLIENT_SECRET=ignored\n")
+	writeNetworkEnv(t, path, "# written by enterprise-setup\nHTTPS_PROXY="+proxy+"\nexport NO_PROXY='localhost,.example.ac.il'\nARMIS_CLIENT_SECRET=ignored\n")
 
 	if err := loadNetworkEnv(path); err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestLoadNetworkEnvAppliesAReachableProxy(t *testing.T) {
 	if got := os.Getenv("HTTPS_PROXY"); got != proxy {
 		t.Errorf("HTTPS_PROXY = %q, want %q", got, proxy)
 	}
-	if got := os.Getenv("NO_PROXY"); got != "localhost,.weizmann.ac.il" {
+	if got := os.Getenv("NO_PROXY"); got != "localhost,.example.ac.il" {
 		t.Errorf("NO_PROXY = %q", got)
 	}
 	if os.Getenv("ARMIS_CLIENT_SECRET") == "ignored" {
