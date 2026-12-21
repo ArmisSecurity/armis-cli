@@ -1274,6 +1274,66 @@ wpad_on() { # wpad_on SEARCH_DOMAIN: auto-discovery on, with one DNS search doma
     [ ! -e "$T/pwned" ]
 }
 
+@test "a PAC file cannot read files through jsc's other functions" {
+    echo 'secret' > "$T/secret"
+    pac_file "var s; try { s = read(\"$T/secret\"); } catch (e) {} return s ? \"PROXY leaked.corp:8080\" : \"DIRECT\";"
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    [ ! -e "$(NETENV)" ]
+}
+
+@test "a PAC file cannot write files from a new realm" {
+    pac_file "try { \$262.createRealm().global.writeFile(\"$T/pwned\", \"x\"); } catch (e) {} return \"DIRECT\";"
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    [ ! -e "$T/pwned" ]
+}
+
+@test "the PAC sandbox blocks file reads and writes even with every jsc function" {
+    mkdir -p "$T/sb" "$T/w"
+    printf '#!/bin/bash\n[ "$1" != -f ] || cp "$2" "%s/sb/pac.sb"\nexec /usr/bin/sandbox-exec "$@"\n' "$T" > "$T/sb/sandbox-exec"
+    chmod +x "$T/sb/sandbox-exec"
+    export ARMIS_SANDBOX_EXEC="$T/sb/sandbox-exec"
+    pac_file 'return "PROXY pac.corp:8080";'
+    make_clients
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    grep -qx 'HTTPS_PROXY=http://pac.corp:8080' "$(NETENV)"
+    echo 'secret' > "$T/secret"
+    local jsc=/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc js
+    js="var r = 'none'; try { r = read('$T/secret'); } catch (e) {}
+try { \$262.createRealm().global.writeFile('$T/pwned', 'x'); } catch (e) {}
+print('read=' + r);"
+    printf '%s\n' "$js" > "$T/w/escape.js"
+    /usr/bin/sandbox-exec -f "$T/sb/pac.sb" -D "WORK=$(cd "$T/w" && pwd -P)" "$jsc" "$T/w/escape.js" > "$T/escape.out" 2> /dev/null
+    [ "$(cat "$T/escape.out")" = "read=none" ]
+    [ ! -e "$T/pwned" ]
+}
+
+@test "without a sandbox a user's run does not evaluate the PAC file" {
+    printf '#!/bin/sh\necho "sandbox-exec: sandbox_apply: Operation not permitted" >&2\nexit 71\n' > "$T/no-sandbox"
+    chmod +x "$T/no-sandbox"
+    export ARMIS_SANDBOX_EXEC="$T/no-sandbox"
+    pac_file 'return "PROXY pac.corp:8080";'
+    setup_run
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"cannot sandbox the PAC file at file://$T/proxy.pac"*"set ARMIS_PROXY"* ]]
+}
+
+@test "without a sandbox a root run evaluates the PAC file as nobody" {
+    printf '#!/bin/sh\nexit 71\n' > "$T/no-sandbox"
+    chmod +x "$T/no-sandbox"
+    export ARMIS_SANDBOX_EXEC="$T/no-sandbox" STUB_ROOT=1
+    pac_file 'return "PROXY pac.corp:8080";'
+    make_clients
+    setup_run --only cursor
+    grep -q 'cannot sandbox the PAC file.*evaluated as nobody' <<< "$output"
+    grep -q -- '-n -u nobody .*jsc' "$STUB_LOG/sudo.argv"
+    grep -qx 'HTTPS_PROXY=http://pac.corp:8080' "$(NETENV)"
+}
+
 @test "a PAC file that cannot be downloaded exits 3" {
     scutil_dict ProxyAutoConfigEnable=1 "ProxyAutoConfigURLString=file://$T/missing.pac"
     setup_run
@@ -1302,6 +1362,30 @@ wpad_on() { # wpad_on SEARCH_DOMAIN: auto-discovery on, with one DNS search doma
     echo 'HTTPS_PROXY=http://mine:1' > "$(NETENV)"
     setup_run --only cursor
     grep -qx 'HTTPS_PROXY=http://mine:1' "$(NETENV)"
+}
+
+@test "a re-run that finds no proxy keeps network.env" {
+    export ARMIS_PROXY=http://proxy.corp:8080
+    make_clients
+    setup_run --only cursor
+    cp "$(NETENV)" "$T/netenv.before"
+    unset ARMIS_PROXY
+    setup_run --only cursor --report "$T/rep"
+    [ "$status" -eq 0 ]
+    grep -qF "kept $(NETENV): no proxy found on this network; set ARMIS_PROXY=none to remove it" <<< "$output"
+    cmp "$T/netenv.before" "$(NETENV)"
+}
+
+@test "a re-run where the PAC file answers DIRECT keeps network.env" {
+    export ARMIS_PROXY=http://proxy.corp:8080
+    make_clients
+    setup_run --only cursor
+    cp "$(NETENV)" "$T/netenv.before"
+    unset ARMIS_PROXY
+    pac_file 'return "DIRECT";'
+    setup_run --only cursor
+    [ "$status" -eq 0 ]
+    cmp "$T/netenv.before" "$(NETENV)"
 }
 
 @test "a full uninstall removes network.env" {

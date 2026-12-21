@@ -151,8 +151,9 @@ PYTHON_RELEASE_URL="https://github.com/astral-sh/python-build-standalone/release
 PYTHON_SHA256_AARCH64="5cf66ad0310b94fa116a65da2074c859d5160f3b144c71cc8aa9beb2b4a995e3"
 PYTHON_SHA256_X86_64="be3d08cf51dbb03e428e7a15109b880228d7260d613a4b1c831fae54e12db191"
 PYTHON_MARK=".installed-by-armis-enterprise-setup"
-# ARMIS_JSC exists for tests.
+# ARMIS_JSC and ARMIS_SANDBOX_EXEC exist for tests.
 JSC="${ARMIS_JSC:-/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc}"
+SANDBOX_EXEC="${ARMIS_SANDBOX_EXEC:-/usr/bin/sandbox-exec}"
 ALL_CLIENTS="cursor vscode vscode-insiders copilot codex claude antigravity junie windsurf zed cline amazonq continue roocode claude-desktop"
 VALID_NAMES="$ALL_CLIENTS jetbrains hook"
 # Variables passed through sudo to the user's armis-cli commands. Credentials
@@ -804,9 +805,10 @@ scutil_exceptions() {
 }
 
 # PAC_JS evaluates a PAC file for a list of hosts and prints "host<TAB>result".
-# It runs in jsc, which has no ObjC bridge; the jsc file functions are removed
-# before the PAC runs, and as root it runs as nobody. dnsResolve answers only
-# for the hosts given (host=ip arguments); myIpAddress is passed in.
+# It runs in jsc, which has no ObjC bridge. The jsc shell functions are removed
+# before the PAC runs, but jsc has more ways to reach files (a new realm has
+# them all again), so eval_pac also runs it under PAC_SANDBOX. dnsResolve
+# answers only for the hosts given (host=ip arguments); myIpAddress is passed in.
 # shellcheck disable=SC2016 # JavaScript
 PAC_JS='var args = arguments, pacText = readFile(args[0]), myIp = args[1], ips = {}, hosts = [], emit = print, i;
 for (i = 2; i < args.length; i++) {
@@ -814,7 +816,7 @@ for (i = 2; i < args.length; i++) {
     hosts.push(kv[0]);
     if (kv[1]) ips[kv[0]] = kv[1];
 }
-["readFile", "writeFile", "load", "loadString", "run", "runString", "readline", "print", "debug", "$", "createGlobalObject", "evalScript", "detachArrayBuffer", "setTimeout"].forEach(function (n) {
+["readFile", "writeFile", "read", "load", "loadString", "run", "runString", "readline", "print", "printErr", "debug", "describe", "describeArray", "$", "$262", "createGlobalObject", "evalScript", "detachArrayBuffer", "setTimeout", "gc", "fullGC", "edenGC", "jscOptions", "callerSourceOrigin", "quit", "abort"].forEach(function (n) {
     try { globalThis[n] = undefined; } catch (e) {}
 });
 function isPlainHostName(h) { return h.indexOf(".") < 0; }
@@ -840,6 +842,15 @@ function timeRange() { return true; }
 function alert() {}
 (0, eval)(pacText);
 hosts.forEach(function (h) { emit(h + "\t" + String(FindProxyForURL("https://" + h + "/", h))); });'
+
+# PAC_SANDBOX: the sandbox-exec profile jsc runs the PAC file in. No network,
+# no writes, and reads only of the system and of the WORK directory.
+PAC_SANDBOX='(version 1)
+(allow default)
+(deny network*)
+(deny file-write* (require-not (literal "/dev/null")))
+(deny file-read-data (require-not (require-any (literal "/") (literal "/private") (literal "/private/tmp")
+    (subpath "/System") (subpath "/usr") (subpath "/private/var/db") (subpath "/dev") (subpath (param "WORK")))))'
 
 my_ip() {
     local ifc ip
@@ -867,8 +878,19 @@ eval_pac() {
         args="$args $h=$(resolve_ipv4 "$h")"
     done
     if [ ! -x "$JSC" ]; then PAC_ERR="$JSC is missing"; return 1; fi
-    local runner=""
+    local runner="" work
     [ "$IS_ROOT" -eq 0 ] || runner="sudo -n -u nobody"
+    work=$(cd "$WORK" && pwd -P)
+    printf '%s\n' "$PAC_SANDBOX" > "$WORK/pac.sb"
+    chmod 644 "$WORK/pac.sb"
+    if "$SANDBOX_EXEC" -f "$WORK/pac.sb" -D "WORK=$work" /usr/bin/true 2> /dev/null; then
+        runner="$runner $SANDBOX_EXEC -f $WORK/pac.sb -D WORK=$work"
+    elif [ "$IS_ROOT" -eq 1 ]; then
+        warn "cannot sandbox the PAC file (this script already runs in a sandbox); it is evaluated as nobody"
+    else
+        PAC_ERR="cannot sandbox the PAC file at $url (this script already runs in a sandbox)"
+        return 1
+    fi
     # shellcheck disable=SC2086 # runner and args are word lists
     if ! with_timeout 15 $runner "$JSC" "$WORK/pac.js" -- "$WORK/proxy.pac" "$(my_ip)" $args > "$WORK/pac.out" 2> "$WORK/pac.err" \
         || [ ! -s "$WORK/pac.out" ]; then
@@ -1154,14 +1176,19 @@ check_hosts() {
     fi
 }
 
-# write_network_env USER HOME: save the proxy in ~/.armis/network.env, or remove
-# a file this script wrote earlier when there is no proxy now.
+# write_network_env USER HOME: save the proxy in ~/.armis/network.env. A file
+# this script wrote earlier is removed only with ARMIS_PROXY=none: a PAC file
+# answers DIRECT off site, and a re-run there must not drop the office proxy.
 write_network_env() {
     local user=$1 home=$2 f="$2/.armis/network.env" content
     if [ -z "$PROXY_URL" ]; then
         if [ -f "$f" ] && grep -qxF "$NETWORK_ENV_MARK" "$f"; then
+            if [ "$ARMIS_PROXY" != none ]; then
+                log "[$user] kept $f: no proxy found on this network; set ARMIS_PROXY=none to remove it"
+                return 0
+            fi
             if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $f"; return 0; fi
-            as_user "$user" "$home" 0 0 /bin/rm -f "$f" && log "[$user] removed $f (no proxy now)"
+            as_user "$user" "$home" 0 0 /bin/rm -f "$f" && log "[$user] removed $f (ARMIS_PROXY=none)"
         fi
         return 0
     fi
