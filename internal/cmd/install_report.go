@@ -372,11 +372,10 @@ func (t *credentialTracker) finish(rotateTo *clientCredentials) (credentialsRepo
 				entry.Status = credsKept
 			}
 		} else {
-			_, statErr := os.Stat(f.path)
 			switch {
 			case f.existed:
 				entry.Status = credsKept
-			case statErr == nil:
+			case install.EnvFileHasCredentials(f.path):
 				entry.Status = credsWritten
 			default:
 				entry.Status = credsNone

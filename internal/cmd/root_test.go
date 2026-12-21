@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -662,6 +663,54 @@ func TestRootPersistentPreRunE(t *testing.T) {
 			t.Error("expected updateResultCh to remain nil for dev version")
 		}
 	})
+}
+
+// TestRootPersistentPreRunENormalizesRegion covers --region and ARMIS_REGION:
+// both are trimmed and lowercased, and an unknown code stops every command.
+func TestRootPersistentPreRunENormalizesRegion(t *testing.T) {
+	origColor, origTheme, origNoUpdate := colorFlag, themeFlag, noUpdateCheck
+	_ = rootCmd.LocalFlags() // merges the persistent flags into Flags(), as Execute does
+	flag := rootCmd.Flags().Lookup("region")
+	t.Cleanup(func() {
+		colorFlag, themeFlag, noUpdateCheck = origColor, origTheme, origNoUpdate
+		_ = flag.Value.Set("")
+		flag.Changed = false
+		region = ""
+	})
+	colorFlag, themeFlag, noUpdateCheck = testColorAuto, themeAuto, true
+
+	for _, tt := range []struct {
+		name, flagValue, envValue string
+		want, wantErr             string
+	}{
+		{name: "env is normalized", envValue: " EU1 ", want: "eu1"},
+		{name: "flag is normalized", flagValue: "Au1", want: "au1"},
+		{name: "flag wins over env", flagValue: "us1", envValue: "eu1", want: "us1"},
+		{name: "empty means default", want: ""},
+		{name: "unknown env value is rejected", envValue: "eu", wantErr: "invalid ARMIS_REGION"},
+		{name: "unknown flag value is rejected", flagValue: "mars1", envValue: "eu1", wantErr: "invalid --region"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("ARMIS_REGION", tt.envValue)
+			_ = flag.Value.Set(tt.flagValue)
+			flag.Changed = tt.flagValue != ""
+			region = tt.flagValue
+
+			err := rootCmd.PersistentPreRunE(rootCmd, nil)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "us1, eu1, au1") {
+					t.Fatalf("err = %v, want %q naming the valid regions", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if region != tt.want {
+				t.Errorf("region = %q, want %q", region, tt.want)
+			}
+		})
+	}
 }
 
 // TestPrintUpdateNotification tests the update notification printing.
