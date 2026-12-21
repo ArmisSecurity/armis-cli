@@ -96,6 +96,10 @@ function Read-Config {
     $c.ARMIS_CREDENTIALS_FILE = Get-Setting 'ARMIS_CREDENTIALS_FILE' ''
     # Browser sign-in: auto (when run by a developer in a terminal), now, or skip.
     $c.ARMIS_SSO_LOGIN = Get-Setting 'ARMIS_SSO_LOGIN' 'auto'
+    # 1: also save the client ID and secret as the developer's user environment
+    # variables, so armis-cli run in a terminal is signed in; 0 where policy
+    # forbids secrets in the environment (only the MCP .env files get them).
+    $c.ARMIS_CREDENTIALS_IN_ENV = Get-Setting 'ARMIS_CREDENTIALS_IN_ENV' '1'
 
     # Clients to configure (space or comma separated).
     $c.ARMIS_CLIENTS = Get-Setting 'ARMIS_CLIENTS' 'cursor vscode vscode-insiders copilot codex claude antigravity junie windsurf zed cline amazonq continue roocode claude-desktop'
@@ -170,9 +174,15 @@ function Read-Config {
     # Extra hosts that bypass the proxy (comma separated), added to NO_PROXY.
     $c.ARMIS_NO_PROXY = Get-Setting 'ARMIS_NO_PROXY' ''
 
-    # TLS inspection: the inspecting CA must be trusted in the Windows certificate
-    # store (IT deploys it). ARMIS_API_URL is passed on to every armis-cli command
-    # run here, and is not saved.
+    # TLS inspection: the corporate root CA, a PEM or DER file. It is added to
+    # the Windows certificate store (Local Computer as SYSTEM or an
+    # administrator, otherwise the user's, which Windows asks to confirm).
+    # Empty: a root that Windows trusts and that is not a public CA, found while
+    # testing the setup hosts. Either way PIP_CERT, SSL_CERT_FILE and
+    # REQUESTS_CA_BUNDLE name %USERPROFILE%\.armis\ca-bundle.pem (the public CAs
+    # plus that root) and NODE_EXTRA_CA_CERTS names corporate-ca.pem.
+    $c.ARMIS_CA_FILE = Get-Setting 'ARMIS_CA_FILE' ''
+    # ARMIS_API_URL is passed on to every armis-cli command run here, and is not saved.
     $c.ARMIS_API_URL = Get-Setting 'ARMIS_API_URL' ''
     # ---- CONFIG END ------------------------------------------------------------
     $script:Cfg = $c
@@ -186,6 +196,8 @@ $script:MinCliVersion = '1.30.0'
 $script:Repo = 'ArmisSecurity/armis-cli'
 $script:ServerKey = 'armis-appsec'
 $script:NetworkEnvMark = '# managed by armis enterprise-setup'
+$script:CaBundleName = 'ca-bundle.pem'
+$script:CorporateCaName = 'corporate-ca.pem'
 $script:PythonBuild = 'cpython-3.12.16+20261210'
 $script:PythonReleaseUrl = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261210'
 $script:PythonSha256X64 = '5039be67784d9dbe0f4b91bca9a7031d1b0ad3b79cf36ce5798553fbdc3b41bb'
@@ -211,6 +223,8 @@ $script:ScriptPath = $MyInvocation.MyCommand.Path
 
 function Reset-State {
     $script:OnWindows = ($env:OS -eq 'Windows_NT')
+    $script:CorporateRoots = @{}
+    $script:SeenRoots = @{}
     $script:DryRunMode = $false
     $script:UninstallMode = $false
     $script:NonInteractiveMode = $false
@@ -1043,10 +1057,17 @@ $script:UserOps = @{
         if ($changed) { $reg.SetValue('Path', ($entries -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString) }
         $reg.Close()
         foreach ($p in $want.Vars.PSObject.Properties) {
-            if ([Environment]::GetEnvironmentVariable($p.Name, 'User') -ne $p.Value) {
-                [Environment]::SetEnvironmentVariable($p.Name, [string]$p.Value, 'User')
+            $old = [Environment]::GetEnvironmentVariable($p.Name, 'User')
+            if ($old -and $old -ne $p.Value -and $vars -notcontains $p.Name -and @($want.IfUnset) -contains $p.Name) {
+                Write-Output "kept $($p.Name)=$old"
+                continue
             }
+            if ($old -ne $p.Value) { [Environment]::SetEnvironmentVariable($p.Name, [string]$p.Value, 'User') }
             if ($vars -notcontains $p.Name) { $vars += $p.Name }
+        }
+        foreach ($name in @($want.Remove | Where-Object { $vars -contains $_ })) {
+            [Environment]::SetEnvironmentVariable($name, $null, 'User')
+            $vars = @($vars | Where-Object { $_ -ne $name })
         }
         Set-ItemProperty -Path $mk -Name ManagedVars -Value ([string[]]$vars) -Type MultiString -ErrorAction Stop
         Set-ItemProperty -Path $mk -Name ManagedPath -Value ([string[]]$paths) -Type MultiString -ErrorAction Stop
@@ -1057,6 +1078,9 @@ $script:UserOps = @{
         }
     }
     'user-env-remove' = {
+        param($KeepJson)
+        $keepVars = @()
+        if ($KeepJson) { $keepVars = @($KeepJson | ConvertFrom-Json) }
         $mk = 'HKCU:\Software\Armis\EnterpriseSetup'
         if (-not (Test-Path $mk)) { return }
         $state = Get-ItemProperty -Path $mk -ErrorAction SilentlyContinue
@@ -1071,7 +1095,7 @@ $script:UserOps = @{
             $reg.SetValue('Path', ($keep -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
         }
         $reg.Close()
-        foreach ($n in $vars) { [Environment]::SetEnvironmentVariable($n, $null, 'User') }
+        foreach ($n in @($vars | Where-Object { $keepVars -notcontains $_ })) { [Environment]::SetEnvironmentVariable($n, $null, 'User') }
         Remove-Item -Path $mk -Recurse -Force -ErrorAction Stop
         if (-not @(Get-ChildItem 'HKCU:\Software\Armis' -ErrorAction SilentlyContinue).Count -and
             -not @((Get-Item 'HKCU:\Software\Armis' -ErrorAction SilentlyContinue).Property).Count) {
@@ -1709,6 +1733,7 @@ function Invoke-Preflight {
     }
 
     Resolve-Proxy
+    Import-CorporateCa
     Test-SetupHost
 }
 
@@ -2215,7 +2240,7 @@ function Get-CommonName {
 # with ConnectCode), tls-timeout, tls-error, tls-untrusted or error.
 function Invoke-HostProbe {
     param([string]$Url)
-    $r = [pscustomobject]@{ Stage = ''; Code = 0; ConnectCode = 0; ProxyAuth = ''; ContentType = ''; Issuer = ''; Error = '' }
+    $r = [pscustomobject]@{ Stage = ''; Code = 0; ConnectCode = 0; ProxyAuth = ''; ContentType = ''; Issuer = ''; Root = ''; Error = '' }
     $u = [Uri]$Url
     $target = $u.Host
     $port = $u.Port
@@ -2266,12 +2291,15 @@ function Invoke-HostProbe {
             $r.ProxyAuth = (@($head.AuthSchemes | Sort-Object -Unique) -join ',')
             if ($head.Code -ne 200) { $r.Stage = 'connect'; return $r }
         }
-        $state = @{ Issuer = ''; Errors = 'None' }
+        $state = @{ Issuer = ''; Errors = 'None'; Root = '' }
         $callback = {
             param($source, $cert, $chain, $errors)
-            $null = $source, $chain
+            $null = $source
             $state.Issuer = $cert.Issuer
             $state.Errors = [string]$errors
+            if ($chain -and $chain.ChainElements.Count) {
+                $state.Root = [Convert]::ToBase64String($chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.RawData)
+            }
             return $true
         }.GetNewClosure()
         $ssl = New-Object Net.Security.SslStream($io, $false, [Net.Security.RemoteCertificateValidationCallback]$callback)
@@ -2285,6 +2313,7 @@ function Invoke-HostProbe {
             return $r
         }
         $r.Issuer = Get-CommonName $state.Issuer
+        $r.Root = $state.Root
         if ($state.Errors -ne 'None') { $r.Stage = 'tls-untrusted'; $r.Error = $state.Errors; return $r }
         $path = $u.PathAndQuery
         $get = [Text.Encoding]::ASCII.GetBytes("GET $path HTTP/1.1`r`nHost: $($u.Host)`r`nUser-Agent: armis-enterprise-setup/$($script:ScriptVersion)`r`nConnection: close`r`n`r`n")
@@ -2368,6 +2397,7 @@ function Test-SetupHost {
     $stop = @()
     foreach ($h in @(Get-SetupHost)) {
         $probe = Invoke-HostProbe $h.Url
+        Add-SeenRoot $probe
         $problem = Get-HostDiagnosis $h.Name $h.Url $probe
         if ($probe.Stage -eq 'tls-untrusted') { $problem = Get-UserTrustDiagnosis $h $probe $problem }
         if (-not $problem) {
@@ -2650,14 +2680,22 @@ function Test-CliPath {
 # ---- user environment ------------------------------------------------------
 
 # Set-UserEnvironment USER: the user environment variables armis-cli and the
-# editors read (tenant, region, sign-in method) and the PATH entries for
-# armis-cli and the private Python. Programs started afterwards see them.
+# editors read (tenant, region, sign-in method, client credentials) and the
+# PATH entries for armis-cli and the private Python. Programs started
+# afterwards see them.
 function Set-UserEnvironment {
     param($User)
     $vars = [ordered]@{}
+    $remove = @()
     if ($script:Cfg.ARMIS_TENANT_ID) { $vars['ARMIS_TENANT_ID'] = $script:Cfg.ARMIS_TENANT_ID }
     if ($script:Cfg.ARMIS_AUTH_MODE -eq 'sso') { $vars['ARMIS_DEFAULT_AUTH_METHOD'] = 'SSO' }
     if ($script:Cfg.ARMIS_REGION) { $vars['ARMIS_REGION'] = $script:Cfg.ARMIS_REGION }
+    if ($script:Cfg.ARMIS_AUTH_MODE -ne 'client-credentials' -or $script:Cfg.ARMIS_CREDENTIALS_IN_ENV -eq '0') {
+        $remove = @('ARMIS_CLIENT_ID', 'ARMIS_CLIENT_SECRET')
+    } elseif ($script:CredId) {
+        $vars['ARMIS_CLIENT_ID'] = $script:CredId
+        $vars['ARMIS_CLIENT_SECRET'] = $script:CredSecret
+    }
     $prepend = @()
     $py = Get-PrivatePythonDir $User
     # First on PATH: the Microsoft Store python.exe aliases earlier on PATH would
@@ -2666,12 +2704,12 @@ function Set-UserEnvironment {
     $append = @()
     $machine = @(Get-MachinePathEntry | ForEach-Object { $_.TrimEnd('\') })
     if ($machine -notcontains $script:CliDir.TrimEnd('\')) { $append += $script:CliDir }
-    if (-not $vars.Count -and -not $prepend.Count -and -not $append.Count) { return }
+    if (-not $vars.Count -and -not $prepend.Count -and -not $append.Count -and -not $remove.Count) { return }
     if ($script:DryRunMode) {
         Write-SetupLog "[dry-run] would set $(@($vars.Keys) -join ', ') and PATH entries for $($User.Name)"
         return
     }
-    $json = ConvertTo-Json -Compress -InputObject @{ Vars = $vars; Prepend = $prepend; Append = $append }
+    $json = ConvertTo-Json -Compress -InputObject @{ Vars = $vars; Prepend = $prepend; Append = $append; Remove = $remove; IfUnset = @() }
     $r = Invoke-UserOp $User 'user-env' @($json)
     if (-not $r.Ok) {
         Write-SetupWarning "[$($User.Name)] could not update the user environment: $($r.Output)"
@@ -2683,8 +2721,157 @@ function Set-UserEnvironment {
 function Remove-UserEnvironment {
     param($User)
     if ($script:DryRunMode) { Write-SetupLog "[dry-run] would remove the user environment variables this script set for $($User.Name)"; return }
-    $r = Invoke-UserOp $User 'user-env-remove' @()
+    $keep = @()
+    if ($script:Cfg.ARMIS_KEEP_CREDENTIALS -eq '1') { $keep = @('ARMIS_CLIENT_ID', 'ARMIS_CLIENT_SECRET') }
+    $r = Invoke-UserOp $User 'user-env-remove' @((ConvertTo-Json -Compress -InputObject ([string[]]$keep)))
     if (-not $r.Ok) { Write-SetupWarning "[$($User.Name)] could not remove the user environment variables: $($r.Output)" }
+    foreach ($f in @($script:CaBundleName, $script:CorporateCaName)) {
+        $null = Invoke-UserOp $User 'remove' @((Join-PathPart @($User.Home, '.armis', $f)))
+    }
+}
+
+# ---- corporate root CA -----------------------------------------------------
+
+# Read-CertificateFile PATH: the certificates in a PEM (one or more) or DER file.
+function Read-CertificateFile {
+    param([string]$Path)
+    $text = [IO.File]::ReadAllText($Path)
+    $blocks = @([regex]::Matches($text, '-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----') |
+            ForEach-Object { , [Convert]::FromBase64String(($_.Groups[1].Value -replace '\s', '')) })
+    if (-not $blocks.Count) { $blocks = @(, [IO.File]::ReadAllBytes($Path)) }
+    return @($blocks | ForEach-Object { New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, [byte[]]$_) })
+}
+
+function ConvertTo-Pem {
+    param($Cert)
+    $b64 = [Convert]::ToBase64String($Cert.RawData) -replace '(.{64})', "`$1`n"
+    return "# $($Cert.Subject)`n-----BEGIN CERTIFICATE-----`n$($b64.TrimEnd())`n-----END CERTIFICATE-----`n"
+}
+
+function Test-Elevated {
+    $p = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-TrustedRoot {
+    param([string]$Thumbprint)
+    foreach ($loc in @('LocalMachine', 'CurrentUser')) {
+        if (Test-Path -LiteralPath "Cert:\$loc\Root\$Thumbprint") { return $true }
+    }
+    return $false
+}
+
+# Import-CorporateCa: trust the roots in ARMIS_CA_FILE before the setup hosts
+# are tested, and remember them for the CA bundle.
+function Import-CorporateCa {
+    $f = $script:Cfg.ARMIS_CA_FILE
+    if (-not $f) { return }
+    try { $certs = @(Read-CertificateFile $f) } catch { Stop-Setup 3 "ARMIS_CA_FILE $f is not a PEM or DER certificate: $($_.Exception.Message)" }
+    $loc = 'CurrentUser'
+    if ($script:IsSystem -or (Test-Elevated)) { $loc = 'LocalMachine' }
+    foreach ($c in $certs) {
+        $script:CorporateRoots[$c.Thumbprint] = $c
+        $name = Get-CommonName $c.Subject
+        if (Test-TrustedRoot $c.Thumbprint) { Write-SetupVerbose "the CA `"$name`" is already trusted"; continue }
+        if ($script:DryRunMode) { Write-SetupLog "[dry-run] would add the CA `"$name`" to $loc\Root"; continue }
+        if ($loc -eq 'CurrentUser' -and $script:NonInteractiveMode) {
+            Add-Result '-' corporate-ca installed warn
+            Add-Result '-' corporate-ca action "the CA `"$name`" is not trusted; Windows asks the user to confirm adding it, so run this script in a terminal, or as SYSTEM or an administrator"
+            continue
+        }
+        $store = New-Object Security.Cryptography.X509Certificates.X509Store 'Root', $loc
+        try {
+            $store.Open('ReadWrite')
+            $store.Add($c)
+            Write-SetupLog "added the CA `"$name`" to $loc\Root"
+            Add-Result '-' corporate-ca installed ok
+        } catch {
+            Add-Result '-' corporate-ca installed warn
+            Add-Result '-' corporate-ca action "could not add the CA `"$name`" to $loc\Root ($(Get-InnerMessage $_.Exception)); ask IT to deploy it"
+        } finally {
+            $store.Close()
+        }
+    }
+}
+
+# Add-SeenRoot PROBE: a trusted root that a setup host chains to and that is
+# not a public CA is the TLS-inspecting proxy's.
+function Add-SeenRoot {
+    param($Probe)
+    if ($Probe.Stage -ne 'ok' -or -not $Probe.Root) { return }
+    $c = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, [Convert]::FromBase64String($Probe.Root))
+    if ($script:SeenRoots.ContainsKey($c.Thumbprint)) { return }
+    $script:SeenRoots[$c.Thumbprint] = $c
+}
+
+# Get-PublicCaFile USER: the Mozilla CA list (certifi) of the plugin's venv or
+# of the user's Python.
+function Get-PublicCaFile {
+    param($User, [string]$Python)
+    $c = @(Join-PathPart @($User.Home, '.armis', 'plugins', 'armis-appsec-mcp', '.venv', 'Lib', 'site-packages', 'certifi', 'cacert.pem'))
+    if ($Python) { $c += Join-PathPart @((Split-Path -Parent $Python), 'Lib', 'site-packages', 'pip', '_vendor', 'certifi', 'cacert.pem') }
+    $c += Join-PathPart @((Get-PrivatePythonDir $User), 'Lib', 'site-packages', 'pip', '_vendor', 'certifi', 'cacert.pem')
+    foreach ($f in $c) { if (Test-Path -LiteralPath $f -PathType Leaf) { return $f } }
+    return ''
+}
+
+# Set-CaEnvironment USER: when the corporate root CA is known, write the CA
+# files and point Python, pip and Node at them. Python and Node do not read
+# the Windows certificate store. A run that finds no corporate CA (off the
+# office network) keeps what an earlier run set.
+function Set-CaEnvironment {
+    param($User)
+    $n = $User.Name
+    if (-not $script:CorporateRoots.Count -and -not $script:SeenRoots.Count) { return }
+    $public = Get-PublicCaFile $User ''
+    if (-not $public) { $public = Get-PublicCaFile $User (Find-UserPython $User) }
+    $roots = @{}
+    foreach ($k in $script:CorporateRoots.Keys) { $roots[$k] = $script:CorporateRoots[$k] }
+    if ($script:SeenRoots.Count) {
+        if (-not $public) {
+            Write-SetupVerbose "[$n] no certifi CA list, so the roots of the setup hosts are not checked for a TLS-inspecting CA"
+        } else {
+            $known = @{}
+            foreach ($c in @(Read-CertificateFile $public)) { $known[$c.Thumbprint] = $true }
+            foreach ($k in $script:SeenRoots.Keys) { if (-not $known.ContainsKey($k)) { $roots[$k] = $script:SeenRoots[$k] } }
+        }
+    }
+    if (-not $roots.Count) { return }
+    $names = (@($roots.Values | ForEach-Object { "`"$(Get-CommonName $_.Subject)`"" }) -join ', ')
+    if (-not $public) {
+        Add-Result $n corporate-ca installed warn
+        Add-Result $n corporate-ca action "no public CA list (certifi) for $n, so PIP_CERT and SSL_CERT_FILE were not set for the CA $names"
+        return
+    }
+    $dir = Join-PathPart @($User.Home, '.armis')
+    $bundle = Join-Path $dir $script:CaBundleName
+    $corp = Join-Path $dir $script:CorporateCaName
+    if ($script:DryRunMode) { Write-SetupLog "[dry-run] would write $bundle with the CA $names"; return }
+    $pem = (@($roots.Values | ForEach-Object { ConvertTo-Pem $_ }) -join '')
+    $all = ([IO.File]::ReadAllText($public).TrimEnd() + "`n`n" + $pem)
+    $ok = (Invoke-UserOp $User 'write-private' @($corp, $pem)).Ok -and (Invoke-UserOp $User 'write-private' @($bundle, $all)).Ok
+    if (-not $ok) {
+        Add-Result $n corporate-ca installed warn
+        Add-Result $n corporate-ca action "could not write $bundle; Python tools will not trust the CA $names"
+        return
+    }
+    $vars = [ordered]@{ PIP_CERT = $bundle; SSL_CERT_FILE = $bundle; REQUESTS_CA_BUNDLE = $bundle; NODE_EXTRA_CA_CERTS = $corp }
+    $json = ConvertTo-Json -Compress -InputObject @{ Vars = $vars; Prepend = @(); Append = @(); Remove = @(); IfUnset = @($vars.Keys) }
+    $r = Invoke-UserOp $User 'user-env' @($json)
+    if (-not $r.Ok) {
+        Add-Result $n corporate-ca installed warn
+        Add-Result $n corporate-ca action "could not set PIP_CERT and SSL_CERT_FILE ($($r.Output))"
+        return
+    }
+    foreach ($line in @($r.Output -split "`n" | Where-Object { $_ -like 'kept *' })) {
+        Write-SetupWarning "[$n] $line (set by someone else); unset it to use $bundle"
+    }
+    Write-SetupLog "[$n] CA $names saved in $bundle (PIP_CERT, SSL_CERT_FILE, REQUESTS_CA_BUNDLE) and $corp (NODE_EXTRA_CA_CERTS)"
+    Add-Result $n corporate-ca installed ok
+    foreach ($f in @((Join-PathPart @($dir, 'plugins', 'armis-appsec-mcp', '.env')), (Join-PathPart @($dir, 'plugins', 'armis-knowledge-mcp', 'prod', '.env')))) {
+        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }
+        foreach ($k in @('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE')) { $null = Invoke-UserOp $User 'env-add-missing' @($f, $k, $bundle) }
+    }
 }
 
 # ---- auth -------------------------------------------------------------------
@@ -3668,7 +3855,7 @@ function Invoke-UninstallStage {
 
     if (-not $script:DryRunMode) {
         foreach ($f in @((Join-PathPart @($User.Home, '.armis', 'plugins', 'armis-appsec-mcp', '.env.bak')),
-                (Join-PathPart @($User.Home, '.armis', 'plugins', 'armis-knowledge-mcp', '.env.bak')))) {
+                (Join-PathPart @($User.Home, '.armis', 'plugins', 'armis-knowledge-mcp', 'prod', '.env.bak')))) {
             if (Test-Path -LiteralPath $f) { $null = Invoke-UserOp $User 'remove' @($f) }
         }
     }
@@ -3730,7 +3917,7 @@ function Build-ResultTable {
             'verified' { if ($rv -ge $rank[$row.Verified]) { $row.Verified = $r.Value } }
         }
     }
-    $noAuth = @('armis-cli', 'preflight', 'cli-path', 'user-env', 'network-env', 'python', 'git-bash')
+    $noAuth = @('armis-cli', 'preflight', 'cli-path', 'user-env', 'network-env', 'corporate-ca', 'python', 'git-bash')
     $out = foreach ($k in $order) {
         $row = $rows[$k]
         if ($auth.ContainsKey($row.User) -and $noAuth -notcontains $row.Component -and $row.Detected -ne 'no') { $row.Auth = $auth[$row.User] }
@@ -3925,7 +4112,7 @@ function Initialize-Run {
         if ($cfg[$sk] -notmatch '^[0-9a-f]{64}$') { Stop-Usage "$sk must be 64 hex characters" }
     }
     foreach ($v in @('ARMIS_ALLOW_LATEST', 'ARMIS_HOOK_ENABLE', 'ARMIS_HOOK_FAIL_OPEN', 'ARMIS_WITH_KNOWLEDGE', 'ARMIS_SAMPLE_SCAN',
-            'ARMIS_KEEP_CREDENTIALS', 'ARMIS_REMOVE_CLI', 'ARMIS_REQUIRE_COSIGN')) {
+            'ARMIS_KEEP_CREDENTIALS', 'ARMIS_REMOVE_CLI', 'ARMIS_REQUIRE_COSIGN', 'ARMIS_CREDENTIALS_IN_ENV')) {
         if ($cfg[$v] -notin @('0', '1')) { Stop-Usage "$v must be 0 or 1" }
     }
     if ($cfg.ARMIS_TENANT_ID) { Assert-Ident ARMIS_TENANT_ID $cfg.ARMIS_TENANT_ID }
@@ -3939,6 +4126,9 @@ function Initialize-Run {
     }
     if ($cfg.ARMIS_PROXY -and $cfg.ARMIS_PROXY -ne 'none' -and $cfg.ARMIS_PROXY -notmatch '^(https?://)?([^/@\s]+@)?[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$') {
         Stop-Usage "ARMIS_PROXY must be none or an http(s)://host:port URL"
+    }
+    if ($cfg.ARMIS_CA_FILE -and -not $script:UninstallMode -and -not (Test-Path -LiteralPath $cfg.ARMIS_CA_FILE -PathType Leaf)) {
+        Stop-Usage "ARMIS_CA_FILE is not a file: '$($cfg.ARMIS_CA_FILE)'"
     }
     if ($cfg.ARMIS_MCP_VERSION) {
         $cfg.ARMIS_MCP_VERSION = $cfg.ARMIS_MCP_VERSION -replace '^v', ''
@@ -4082,6 +4272,7 @@ function Invoke-Run {
         Invoke-AuthStage $u
         Test-CliPath $u
         Invoke-McpStage $u
+        Set-CaEnvironment $u
         Invoke-JetBrainsStage $u
         Invoke-HookStage $u
         Invoke-VerifyStage $u

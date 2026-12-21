@@ -1095,6 +1095,112 @@ Describe 'enterprise-setup.ps1' {
             $want.Vars.ARMIS_DEFAULT_AUTH_METHOD | Should -Be 'SSO'
             @($want.Append) | Should -Contain $script:BinDir
         }
+
+        It 'the client ID and secret are saved in the user environment, so armis-cli in a terminal is signed in' {
+            Invoke-Setup | Out-Null
+            $want = @($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env' })[0].Arguments[0] | ConvertFrom-Json
+            $want.Vars.ARMIS_CLIENT_ID | Should -Be 'test-id'
+            $want.Vars.ARMIS_CLIENT_SECRET | Should -Be $script:Secret
+            @($want.Remove).Count | Should -Be 0
+        }
+
+        It 'ARMIS_CREDENTIALS_IN_ENV=0 keeps the credentials out of the user environment and removes saved ones' {
+            $env:ARMIS_CREDENTIALS_IN_ENV = '0'
+            $r = Invoke-Setup
+            $want = @($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env' })[0].Arguments[0] | ConvertFrom-Json
+            $want.Vars.PSObject.Properties['ARMIS_CLIENT_ID'] | Should -BeNullOrEmpty
+            @($want.Remove) | Should -Contain 'ARMIS_CLIENT_SECRET'
+            $r.All | Should -Not -Match $script:Secret
+        }
+
+        It 'sso removes client credentials an earlier run saved' {
+            $env:ARMIS_AUTH_MODE = 'sso'
+            $env:ARMIS_TENANT_ID = 'acme'
+            $env:ARMIS_CLIENT_ID = $null
+            $env:ARMIS_CLIENT_SECRET = $null
+            Invoke-Setup | Out-Null
+            $want = @($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env' })[0].Arguments[0] | ConvertFrom-Json
+            @($want.Remove) | Should -Contain 'ARMIS_CLIENT_ID'
+        }
+    }
+
+    Context 'corporate root CA' {
+        BeforeAll {
+            function New-TestCa {
+                param([string]$Name)
+                $key = [Security.Cryptography.RSA]::Create(2048)
+                $req = New-Object Security.Cryptography.X509Certificates.CertificateRequest ("CN=$Name", $key,
+                    [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+                $req.CertificateExtensions.Add((New-Object Security.Cryptography.X509Certificates.X509BasicConstraintsExtension ($true, $false, 0, $true)))
+                $now = [DateTimeOffset]::UtcNow
+                return $req.CreateSelfSigned($now.AddDays(-1), $now.AddDays(30))
+            }
+            $script:PublicCa = New-TestCa 'Public Root'
+            $script:CorpCa = New-TestCa 'Corp Inspection CA'
+            function Get-CaEnvOp {
+                return @($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env' } | ForEach-Object { $_.Arguments[0] | ConvertFrom-Json } |
+                        Where-Object { $_.Vars.PSObject.Properties['PIP_CERT'] })
+            }
+        }
+
+        BeforeEach {
+            New-Client
+            $script:CertifiFile = Join-Path $script:TestUser.Home '.armis/plugins/armis-appsec-mcp/.venv/Lib/site-packages/certifi/cacert.pem'
+            Write-TestFile $script:CertifiFile (ConvertTo-Pem $script:PublicCa)
+            Mock Test-Elevated { $false }
+            Mock Test-TrustedRoot { $true }
+        }
+
+        It 'a trusted root that is not a public CA (TLS inspection) is saved for pip, Python and Node' {
+            $b64 = [Convert]::ToBase64String($script:CorpCa.RawData)
+            $script:Stub.Probes['pypi.org'] = [pscustomobject]@{ Stage = 'ok'; Code = 200; ConnectCode = 0; ContentType = 'text/html'; Issuer = 'Corp Inspection CA'; Root = $b64; Error = '' }
+            $r = Invoke-Setup
+            $r.Code | Should -Be 0
+            $op = @(Get-CaEnvOp)[0]
+            $bundle = Join-Path $script:TestUser.Home '.armis/ca-bundle.pem'
+            $op.Vars.PIP_CERT | Should -Be $bundle
+            $op.Vars.SSL_CERT_FILE | Should -Be $bundle
+            $op.Vars.NODE_EXTRA_CA_CERTS | Should -Be (Join-Path $script:TestUser.Home '.armis/corporate-ca.pem')
+            @($op.IfUnset) | Should -Contain 'SSL_CERT_FILE'
+            $thumbs = @(Read-CertificateFile $bundle | ForEach-Object { $_.Thumbprint })
+            $thumbs | Should -Contain $script:CorpCa.Thumbprint
+            $thumbs | Should -Contain $script:PublicCa.Thumbprint
+            (Get-Row corporate-ca).Installed | Should -Be 'ok'
+        }
+
+        It 'roots that are public CAs set nothing' {
+            $b64 = [Convert]::ToBase64String($script:PublicCa.RawData)
+            $script:Stub.Probes['pypi.org'] = [pscustomobject]@{ Stage = 'ok'; Code = 200; ConnectCode = 0; ContentType = 'text/html'; Issuer = 'Public Root'; Root = $b64; Error = '' }
+            Invoke-Setup | Out-Null
+            @(Get-CaEnvOp).Count | Should -Be 0
+            Test-Path -LiteralPath (Join-Path $script:TestUser.Home '.armis/ca-bundle.pem') | Should -BeFalse
+        }
+
+        It 'ARMIS_CA_FILE is used even when no setup host shows it' {
+            $f = Join-Path $script:T 'corp.cer'
+            [IO.File]::WriteAllBytes($f, $script:CorpCa.RawData)
+            $env:ARMIS_CA_FILE = $f
+            (Invoke-Setup).Code | Should -Be 0
+            $thumbs = @(Read-CertificateFile (Join-Path $script:TestUser.Home '.armis/corporate-ca.pem') | ForEach-Object { $_.Thumbprint })
+            $thumbs | Should -Be @($script:CorpCa.Thumbprint)
+        }
+
+        It 'an untrusted ARMIS_CA_FILE in a run with nobody to confirm is reported, not added' {
+            Mock Test-TrustedRoot { $false }
+            $f = Join-Path $script:T 'corp.pem'
+            Write-TestFile $f (ConvertTo-Pem $script:CorpCa)
+            $env:ARMIS_CA_FILE = $f
+            Invoke-Setup | Out-Null
+            (Get-Row corporate-ca '-').Installed | Should -Be 'warn'
+            (Get-Row corporate-ca '-').Action | Should -Match 'confirm'
+        }
+
+        It 'a missing ARMIS_CA_FILE exits 3' {
+            $env:ARMIS_CA_FILE = Join-Path $script:T 'nope.pem'
+            $r = Invoke-Setup
+            $r.Code | Should -Be 3
+            $r.Err | Should -Match 'ARMIS_CA_FILE is not a file'
+        }
     }
 
     Context 'credentials and auth' {
@@ -1336,6 +1442,15 @@ Describe 'enterprise-setup.ps1' {
             $a | Should -Not -Contain 'cursor'
             (Get-Row cursor).Verified | Should -Be 'ok'
             @($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env-remove' }).Count | Should -Be 1
+            (@($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env-remove' })[0].Arguments[0] | ConvertFrom-Json) | Should -BeNullOrEmpty
+        }
+
+        It 'ARMIS_KEEP_CREDENTIALS=1 keeps the saved client credentials on uninstall' {
+            New-Client
+            $env:ARMIS_KEEP_CREDENTIALS = '1'
+            Invoke-Setup @{ Uninstall = $true } | Out-Null
+            $keep = @(@($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env-remove' })[0].Arguments[0] | ConvertFrom-Json)
+            $keep | Should -Contain 'ARMIS_CLIENT_SECRET'
             (Get-Report).mode | Should -Be 'uninstall'
         }
 
