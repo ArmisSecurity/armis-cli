@@ -203,7 +203,7 @@ $script:ValidNames = $script:AllClients + @('jetbrains', 'hook')
 # Passed to armis-cli commands run for another user; any other copy in that
 # user's own environment is removed, as sudo's env_reset does on macOS.
 $script:PreserveEnv = @('ARMIS_TENANT_ID', 'ARMIS_REGION', 'ARMIS_API_URL', 'ARMIS_DEFAULT_AUTH_METHOD',
-    'ARMIS_MCP_VERSION', 'ARMIS_AGENT_HOOKS', 'ARMIS_NO_UPDATE_CHECK', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY')
+    'ARMIS_MCP_VERSION', 'ARMIS_AGENT_HOOKS', 'ARMIS_NO_UPDATE_CHECK', 'ARMIS_NO_SYSTEM_PROXY', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY')
 $script:ExitMarker = 'armis-setup-exit'
 $script:ScriptPath = $MyInvocation.MyCommand.Path
 
@@ -2023,6 +2023,11 @@ function Resolve-Proxy {
         $script:ProxyUrl = $env:HTTPS_PROXY
         $script:ProxySource = 'HTTPS_PROXY'
         $script:ProxyNoProxy = [string]$env:NO_PROXY
+    } elseif ($env:HTTP_PROXY) {
+        Write-SetupWarning "only HTTP_PROXY is set, so HTTPS would bypass the proxy; using $(ConvertTo-MaskedUrl $env:HTTP_PROXY) for HTTPS too. Set HTTPS_PROXY or ARMIS_PROXY to choose the HTTPS proxy"
+        $script:ProxyUrl = $env:HTTP_PROXY
+        $script:ProxySource = 'HTTP_PROXY'
+        $script:ProxyNoProxy = [string]$env:NO_PROXY
     } else {
         $first = $null
         if (@($script:Users).Count) { $first = @($script:Users)[0] }
@@ -2030,6 +2035,7 @@ function Resolve-Proxy {
         if ($s.AutoConfigURL) {
             Resolve-PacProxy $s.AutoConfigURL
             $script:ProxySource = "PAC file $($s.AutoConfigURL)"
+            Skip-SystemProxyWhenDirect
         } elseif ($s.ProxyEnable -eq 1 -and $s.ProxyServer) {
             $p = ConvertFrom-ProxyServer $s.ProxyServer
             if ($p) {
@@ -2042,6 +2048,7 @@ function Resolve-Proxy {
             if ($pac) {
                 Resolve-PacProxy $pac
                 $script:ProxySource = "WPAD $pac"
+                Skip-SystemProxyWhenDirect
             } elseif (-not (Use-WinHttpDefaultProxy)) {
                 Write-SetupWarning 'Windows proxy auto-discovery (WPAD) is on, but no PAC file was found through DHCP or wpad.<domain>; set ARMIS_PROXY if the network needs a proxy'
             }
@@ -2066,6 +2073,15 @@ function Resolve-Proxy {
     $env:HTTP_PROXY = $script:ProxyUrl
     $env:NO_PROXY = $script:ProxyNoProxy
     Write-SetupLog "proxy: $(ConvertTo-MaskedUrl $script:ProxyUrl) from $($script:ProxySource) (NO_PROXY=$($script:ProxyNoProxy))"
+}
+
+# Skip-SystemProxyWhenDirect: armis-cli reads the PAC file itself and takes
+# only its first proxy, so an answer of 'PROXY down:9; DIRECT' that resolved to
+# DIRECT here must turn its own lookup off.
+function Skip-SystemProxyWhenDirect {
+    if ($script:ProxyUrl) { return }
+    $env:ARMIS_NO_SYSTEM_PROXY = '1'
+    Write-SetupVerbose "$($script:ProxySource) answers DIRECT for the setup hosts; armis-cli runs with ARMIS_NO_SYSTEM_PROXY=1"
 }
 
 # Test-NoProxyMatch HOST: does HOST bypass the proxy (Go's NO_PROXY rules)?

@@ -298,7 +298,7 @@ BeforeAll {
         $script:Calls.Add([pscustomobject]@{
                 User = $u.Name; AsSelf = (-not $User); File = $File; Args = $A; Creds = [bool]$Creds; Env = $copy; Cwd = $Cwd
                 NoUpdateCheck = $env:ARMIS_NO_UPDATE_CHECK; AgentHooks = $env:ARMIS_AGENT_HOOKS; ApiUrl = $env:ARMIS_API_URL
-                Proxy = $env:HTTPS_PROXY; SecretInEnv = [bool]$env:ARMIS_CLIENT_SECRET
+                Proxy = $env:HTTPS_PROXY; NoSystemProxy = $env:ARMIS_NO_SYSTEM_PROXY; SecretInEnv = [bool]$env:ARMIS_CLIENT_SECRET
             })
         $so = New-Object Text.StringBuilder
         $se = New-Object Text.StringBuilder
@@ -1466,6 +1466,15 @@ Describe 'enterprise-setup.ps1' {
             foreach ($j in @(Get-ChildItem $script:LogDirT -Filter *.json)) { [IO.File]::ReadAllText($j.FullName) | Should -Not -Match 'Pr0xyPass' }
         }
 
+        It 'HTTP_PROXY alone is used for HTTPS too, with a warning' {
+            New-Client
+            $env:HTTP_PROXY = 'http://plain.corp:3128'
+            $r = Invoke-Setup
+            $r.All | Should -Match 'only HTTP_PROXY is set.*using http://plain.corp:3128 for HTTPS too'
+            (Get-CliCall install)[0].Proxy | Should -Be 'http://plain.corp:3128'
+            (Get-Report).proxy_source | Should -Be 'HTTP_PROXY'
+        }
+
         It 'HTTPS_PROXY from the environment wins over the Windows settings' {
             $env:HTTPS_PROXY = 'http://envproxy:3128'
             $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 1; ProxyServer = 'other:1'; ProxyOverride = ''; AutoConfigURL = ''; AutoDetect = $false }
@@ -1519,10 +1528,30 @@ Describe 'enterprise-setup.ps1' {
         }
 
         It 'a PAC file that answers DIRECT for every host means no proxy' {
+            New-Client
             $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 0; ProxyServer = ''; ProxyOverride = ''; AutoConfigURL = 'http://wpad.corp/proxy.pac'; AutoDetect = $false }
             $script:Stub.Pac = { param($h) $null = $h; 'DIRECT' }
             (Invoke-Setup).Code | Should -Be 0
             Test-Path -LiteralPath (Join-Path $script:TestUser.Home '.armis/network.env') | Should -BeFalse
+            (Get-CliCall install)[0].NoSystemProxy | Should -Be '1'
+        }
+
+        It 'a PAC answer that falls back to DIRECT keeps armis-cli off the dead proxy' {
+            New-Client
+            $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 0; ProxyServer = ''; ProxyOverride = ''; AutoConfigURL = 'http://wpad.corp/proxy.pac'; AutoDetect = $false }
+            $script:Stub.Pac = { param($h) $null = $h; ConvertFrom-WinHttpProxy 'dead.corp:9;DIRECT' }
+            $script:Stub.TcpDown = @('dead.corp:9')
+            (Invoke-Setup).Code | Should -Be 0
+            (Get-CliCall install)[0].Proxy | Should -BeNullOrEmpty
+            (Get-CliCall install)[0].NoSystemProxy | Should -Be '1'
+        }
+
+        It 'armis-cli keeps its own Windows proxy lookup when the PAC file names a proxy' {
+            New-Client
+            $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 0; ProxyServer = ''; ProxyOverride = ''; AutoConfigURL = 'http://wpad.corp/proxy.pac'; AutoDetect = $false }
+            $script:Stub.Pac = { param($h) $null = $h; 'PROXY pac.corp:8080' }
+            (Invoke-Setup).Code | Should -Be 0
+            (Get-CliCall install)[0].NoSystemProxy | Should -BeNullOrEmpty
         }
 
         It 'a PAC file that splits the hosts over two proxies uses the Armis API''s' {
