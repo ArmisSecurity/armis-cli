@@ -183,8 +183,16 @@ func runInstall(cmd *cobra.Command, args []string) error {
 
 	// Interactive mode: explicit flag, or (no args + TTY + not --non-interactive)
 	if interactive || (len(args) == 0 && !nonInteractive && !scripted && cli.IsInteractive()) {
+		// The wizard validates the credentials it asks for and keeps their region.
+		prepareInstallRegion(nil)
 		return runInteractiveInstall(force)
 	}
+
+	creds := opts.rotateTo
+	if creds == nil {
+		creds = installCredentials()
+	}
+	prepareInstallRegion(creds)
 
 	if len(args) == 0 {
 		return installAll(opts)
@@ -584,7 +592,7 @@ func installClaudeTarget(force bool, kt *knowledgeTargets, rep *installReport, t
 		fmt.Fprintf(os.Stderr, "  ⚠ Could not write install manifest: %v\n", err)
 	}
 
-	if ci.HasExistingEnv() {
+	if ci.HasCredentials() {
 		fmt.Fprintln(os.Stderr, "Credentials configured. Restart Claude Code to pick up the updated plugin.")
 		fmt.Fprintln(os.Stderr, "Run 'armis-cli mcp doctor' to verify the setup works.")
 	} else {
@@ -598,7 +606,7 @@ func installClaudeTarget(force bool, kt *knowledgeTargets, rep *installReport, t
 }
 
 func printCredentialStatus(ei *install.EditorInstaller) {
-	if ei.HasExistingEnv() {
+	if ei.HasCredentials() {
 		fmt.Fprintln(os.Stderr, "Credentials configured. Restart your editors to use the MCP server.")
 		fmt.Fprintln(os.Stderr, "Run 'armis-cli mcp doctor' to verify the setup works.")
 	} else {

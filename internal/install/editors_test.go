@@ -465,26 +465,22 @@ func TestNewEditorInstaller(t *testing.T) {
 	}
 }
 
-func TestEditorInstallerHasExistingEnv(t *testing.T) {
+func TestEditorInstallerHasCredentials(t *testing.T) {
 	dir := t.TempDir()
 	ei := &EditorInstaller{pluginDir: dir, plugin: newPluginInstaller()}
 
-	if ei.HasExistingEnv() {
-		t.Error("HasExistingEnv() should return false when .env doesn't exist")
+	if ei.HasCredentials() {
+		t.Error("HasCredentials() should return false when .env doesn't exist")
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("HTTPS_PROXY=http://p:8080\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if ei.HasExistingEnv() {
-		t.Error("HasExistingEnv() should return false when .env has no credentials")
+	mustWrite(t, filepath.Join(dir, ".env"), "ARMIS_REGION=eu1\nAPPSEC_API_URL=https://eu.moose.armis.com/api/v1\n")
+	if ei.HasCredentials() {
+		t.Error("HasCredentials() should return false for a .env with only the region")
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("ARMIS_CLIENT_ID=id\nARMIS_CLIENT_SECRET=s\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if !ei.HasExistingEnv() {
-		t.Error("HasExistingEnv() should return true when .env has both credentials")
+	mustWrite(t, filepath.Join(dir, ".env"), "ARMIS_CLIENT_ID=id\nARMIS_CLIENT_SECRET=s\n")
+	if !ei.HasCredentials() {
+		t.Error("HasCredentials() should return true when both credentials are set")
 	}
 }
 
