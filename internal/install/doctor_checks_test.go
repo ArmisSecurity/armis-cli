@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ArmisSecurity/armis-cli/internal/auth"
 )
 
 // stubVSCode points the VS Code checks at variants (nil for none) and
@@ -274,20 +276,6 @@ func TestNetworkHint(t *testing.T) {
 	}
 }
 
-func TestServerAPIURL(t *testing.T) {
-	t.Setenv("APPSEC_API_URL", "")
-	t.Setenv("APPSEC_ENV", "")
-	if got := serverAPIURL(nil); got != appsecProdURL {
-		t.Errorf("default = %q", got)
-	}
-	if got := serverAPIURL(map[string]string{"APPSEC_ENV": "dev"}); got != appsecDevURL {
-		t.Errorf("dev = %q", got)
-	}
-	if got := serverAPIURL(map[string]string{"APPSEC_ENV": "dev", "APPSEC_API_URL": "https://x"}); got != "https://x" {
-		t.Errorf("override = %q", got)
-	}
-}
-
 func TestCheckVenvBase(t *testing.T) {
 	dir := t.TempDir()
 	report := &DoctorReport{}
@@ -318,7 +306,7 @@ func TestCheckCredentialsBOMAndSecrets(t *testing.T) {
 	mustWrite(t, envFile, "\xEF\xBB\xBFARMIS_CLIENT_ID=the-id\nARMIS_CLIENT_SECRET=the-secret\n")
 
 	report := &DoctorReport{}
-	env := checkCredentials(report, "scanner", envFile)
+	env := checkCredentials(report, "scanner", envFile, nil)
 	if env["ARMIS_CLIENT_ID"] != "the-id" {
 		t.Errorf("env = %v, want BOM stripped from the first key", env)
 	}
@@ -343,7 +331,7 @@ func TestCheckCredentialsProxyOnlyScrubsCredentials(t *testing.T) {
 		"HTTPS_PROXY=http://proxy.corp:8080\nHTTP_PROXY=http://user:pw@proxy.corp:8080\n")
 
 	report := &DoctorReport{}
-	checkCredentials(report, "scanner", envFile)
+	checkCredentials(report, "scanner", envFile, nil)
 
 	for _, want := range []string{"the-secret", "user:pw"} {
 		found := false
@@ -837,40 +825,56 @@ func TestKnowledgeAPIURL(t *testing.T) {
 	}
 }
 
+// stubSessions makes usableSessions return one login per issuer given.
+func stubSessions(t *testing.T, sessions map[string]*auth.StoredToken) {
+	t.Helper()
+	orig := usableSessions
+	usableSessions = func() map[string]*auth.StoredToken { return sessions }
+	t.Cleanup(func() { usableSessions = orig })
+}
+
 func TestCheckCredentialsSessionFallback(t *testing.T) {
 	envFile := filepath.Join(t.TempDir(), ".env")
 	mustWrite(t, envFile, "HTTPS_PROXY=http://p:1\n")
+	const us, eu = "https://moose.armis.com", "https://eu.moose.armis.com"
 
 	for _, tt := range []struct {
-		name    string
-		session bool
-		want    CheckStatus
+		name     string
+		sessions map[string]*auth.StoredToken
+		issuers  []string
+		want     CheckStatus
+		hint     []string
 	}{
-		{"no .env credentials and no login", false, StatusWarn},
-		{"no .env credentials but a login exists", true, StatusOK},
+		{name: "no .env credentials and no login", issuers: []string{us}, want: StatusWarn, hint: []string{"shell", "auth login"}},
+		{name: "a login for the server's host", sessions: map[string]*auth.StoredToken{us: {}}, issuers: []string{us}, want: StatusOK},
+		{name: "any login will do without an issuer", sessions: map[string]*auth.StoredToken{eu: {}}, want: StatusOK},
+		{name: "a login only for another host", sessions: map[string]*auth.StoredToken{eu: {}}, issuers: []string{us},
+			want: StatusFail, hint: []string{"armis-cli auth login", "APPSEC_API_URL=https://eu.moose.armis.com/api/v1"}},
+		{name: "an unpinned server takes a login under either region", sessions: map[string]*auth.StoredToken{eu: {}},
+			issuers: regionalIssuers, want: StatusOK},
+		{name: "an unpinned server with only a dev login", sessions: map[string]*auth.StoredToken{"https://moose-dev.armis.com": {}},
+			issuers: regionalIssuers, want: StatusFail},
+		{name: "an EU server with only a US login", sessions: map[string]*auth.StoredToken{us: {}}, issuers: []string{eu},
+			want: StatusFail, hint: []string{"ARMIS_REGION=eu1 armis-cli auth login"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			orig := sessionUsable
-			sessionUsable = func() bool { return tt.session }
-			t.Cleanup(func() { sessionUsable = orig })
-
+			stubSessions(t, tt.sessions)
 			r := &DoctorReport{}
-			checkCredentials(r, "scanner", envFile)
+			checkCredentials(r, "scanner", envFile, tt.issuers)
 			c := wantStatus(t, checkMap(r), "scanner/credentials", tt.want)
-			if tt.want == StatusWarn && (!strings.Contains(c.Remediation, "shell") || !strings.Contains(c.Remediation, "auth login")) {
-				t.Errorf("hint should explain shell exports and name the login alternative: %q", c.Remediation)
+			for _, h := range tt.hint {
+				if !strings.Contains(c.Remediation, h) {
+					t.Errorf("hint %q should mention %q", c.Remediation, h)
+				}
 			}
 		})
 	}
 }
 
 func TestCheckCredentialsMissingFileWithoutLogin(t *testing.T) {
-	orig := sessionUsable
-	sessionUsable = func() bool { return false }
-	t.Cleanup(func() { sessionUsable = orig })
-
+	stubSessions(t, nil)
 	r := &DoctorReport{}
-	checkCredentials(r, "scanner", filepath.Join(t.TempDir(), "absent.env"))
+	checkCredentials(r, "scanner", filepath.Join(t.TempDir(), "absent.env"), []string{"https://moose.armis.com"})
 	wantStatus(t, checkMap(r), "scanner/credentials", StatusWarn)
 }
 
