@@ -4,6 +4,7 @@
 #   STUB_CURL_FAIL=1          every request fails to connect
 #   STUB_CURL_HOSTS="h=rc:code:connect:ctype ..."  per-host probe answers
 #   STUB_CURL_ISSUER          issuer shown for -w %{certs}
+#   STUB_CURL_CHAIN           PEM file shown as the chain's certificate for -w %{certs}
 #   STUB_PROXY_AUTH           Proxy-Authenticate schemes on a 407 (default NTLM)
 #   STUB_WPAD="host=file ..." files served for any URL on host (PAC files)
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,6 +54,7 @@ if [ -n "$fmt" ]; then
     if [ "$fmt" = '%{certs}' ]; then
         [ "$insecure" = 1 ] || exit 60
         printf 'Subject:CN = %s\nIssuer:C = IL, O = Corp, CN = %s\n' "$host" "${STUB_CURL_ISSUER:-Corp Inspection CA}"
+        [ -z "${STUB_CURL_CHAIN:-}" ] || sed '1s/^/Cert:/' "$STUB_CURL_CHAIN"
         exit 0
     fi
     if [ -n "$headers" ]; then

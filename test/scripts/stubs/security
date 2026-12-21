@@ -1,0 +1,29 @@
+#!/bin/bash
+# Fake macOS security tool for the CA tests.
+#   STUB_TRUSTED          file of SHA-1 fingerprints this Mac trusts
+#   STUB_CA_APPROVE=1     add-trusted-cert succeeds (the user approved it)
+#   STUB_KEYCHAINS        directory with <keychain file name>.pem, the
+#                         certificates find-certificate returns for it
+LOG="${STUB_LOG:?}"
+printf '%s\n' "$*" >> "$LOG/security.argv"
+fp() { /usr/bin/openssl x509 -noout -fingerprint -sha1 -in "$1" 2>/dev/null | sed 's/.*=//; s/://g'; }
+cmd=$1; shift
+file=""
+for a in "$@"; do file=$a; done
+case $cmd in
+    verify-cert)
+        while [ $# -gt 0 ]; do [ "$1" = -c ] && file=$2; shift; done
+        [ -n "${STUB_TRUSTED:-}" ] && grep -qx "$(fp "$file")" "$STUB_TRUSTED" 2>/dev/null ;;
+    add-trusted-cert)
+        if [ "${STUB_CA_APPROVE:-0}" = 1 ]; then
+            fp "$file" >> "${STUB_TRUSTED:?}"
+            exit 0
+        fi
+        echo "SecTrustSettingsSetTrustSettings: The authorization was denied since no user interaction was possible." >&2
+        exit 1 ;;
+    find-certificate)
+        f="${STUB_KEYCHAINS:-/nonexistent}/$(basename "$file").pem"
+        [ -f "$f" ] || exit 44
+        cat "$f" ;;
+    *) exit 1 ;;
+esac

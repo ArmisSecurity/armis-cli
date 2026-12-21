@@ -34,6 +34,12 @@ setup() {
     export ARMIS_MCP_VERSION=1.4.2
     unset ARMIS_TENANT_ID ARMIS_CREDENTIALS_FILE ARMIS_API_URL ARMIS_AGENT_HOOKS ARMIS_WITH_KNOWLEDGE
     unset ARMIS_JETBRAINS_PROJECTS ARMIS_HOOK_ENABLE ARMIS_HOOK_REPOS HTTPS_PROXY SSL_CERT_FILE
+    unset ARMIS_CA_FILE ARMIS_CREDENTIALS_IN_ENV PIP_CERT REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS
+    export ARMIS_SECURITY="$STUBS/security"
+    export STUB_TRUSTED="$T/trusted"
+    : > "$STUB_TRUSTED"
+    export ARMIS_PUBLIC_CA_FILE="$T/public-cas.pem"
+    printf '%s\n' '-----BEGIN CERTIFICATE-----' 'UFVCTElD' '-----END CERTIFICATE-----' > "$ARMIS_PUBLIC_CA_FILE"
 
     install_fake_cli
 }
@@ -1555,4 +1561,156 @@ python_tarball() { # python_tarball: a fake python-build-standalone tarball, ser
     setup_run
     [ "$status" -eq 3 ]
     [[ "$output" == *"set ARMIS_PYTHON_URL and ARMIS_PYTHON_SHA256 together"* ]]
+}
+
+# ---- credentials for terminals and the corporate CA ------------------------
+
+# make_ca DIR: DIR/ca.pem, a root CA, and DIR/leaf.pem, a server certificate it signed.
+make_ca() {
+    mkdir -p "$1"
+    /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout "$1/ca.key" -out "$1/ca.pem" \
+        -subj "/O=Example/CN=Example Inspection CA" -days 30 2>/dev/null
+    /usr/bin/openssl req -newkey rsa:2048 -nodes -keyout "$1/leaf.key" -out "$1/leaf.csr" -subj "/CN=moose.armis.com" 2>/dev/null
+    /usr/bin/openssl x509 -req -in "$1/leaf.csr" -CA "$1/ca.pem" -CAkey "$1/ca.key" -CAcreateserial \
+        -out "$1/leaf.pem" -days 30 2>/dev/null
+}
+
+# refute CMD...: fails the test when CMD succeeds (a bare `! CMD` does not, mid-test).
+refute() { if "$@"; then return 1; fi; }
+
+fingerprint() { /usr/bin/openssl x509 -noout -fingerprint -sha1 -in "$1" | sed 's/.*=//; s/://g'; }
+
+@test "the client credentials are saved for terminals in a 0600 file the profile loads" {
+    make_clients
+    export ARMIS_CLIENT_SECRET="it's \$ecret \"x\" \\ y"
+    setup_run
+    f="$HOME/.armis/credentials.env"
+    [ "$(stat -f %Lp "$f")" = 600 ]
+    grep -qF 'if [ -r "$HOME/.armis/credentials.env" ]; then . "$HOME/.armis/credentials.env"; fi' "$HOME/.zshenv"
+    got=$(env -i HOME="$HOME" /bin/sh -c '. "$HOME/.zshenv"; printf "%s|%s" "$ARMIS_CLIENT_ID" "$ARMIS_CLIENT_SECRET"')
+    [ "$got" = "test-id|$ARMIS_CLIENT_SECRET" ]
+    got=$(env -i HOME="$HOME" /bin/zsh -c '. "$HOME/.zshenv"; printf "%s" "$ARMIS_CLIENT_SECRET"')
+    [ "$got" = "$ARMIS_CLIENT_SECRET" ]
+    refute grep -qF 'ecret' <<< "$output"
+    refute grep -rqF 'ecret' "$LOG_DIR"
+}
+
+@test "ARMIS_CREDENTIALS_IN_ENV=0 removes saved credentials and the profile line" {
+    make_clients
+    setup_run
+    [ -f "$HOME/.armis/credentials.env" ]
+    export ARMIS_CREDENTIALS_IN_ENV=0
+    setup_run
+    [ ! -e "$HOME/.armis/credentials.env" ]
+    refute grep -qF credentials.env "$HOME/.zshenv"
+}
+
+@test "ARMIS_CREDENTIALS_IN_ENV must be 0 or 1" {
+    export ARMIS_CREDENTIALS_IN_ENV=yes
+    setup_run
+    [ "$status" -eq 3 ]
+    grep -qF 'ARMIS_CREDENTIALS_IN_ENV must be 0 or 1' <<< "$output"
+}
+
+@test "uninstall removes saved credentials unless ARMIS_KEEP_CREDENTIALS=1" {
+    make_clients
+    setup_run
+    export ARMIS_KEEP_CREDENTIALS=1
+    setup_run --uninstall
+    [ -f "$HOME/.armis/credentials.env" ]
+    grep -qF '. "$HOME/.armis/credentials.env"' "$HOME/.zshenv"
+    refute grep -qF ARMIS_REGION "$HOME/.zshenv"
+    export ARMIS_KEEP_CREDENTIALS=0
+    setup_run --uninstall
+    [ ! -e "$HOME/.armis/credentials.env" ]
+    refute grep -qF credentials.env "$HOME/.zshenv"
+}
+
+@test "an ARMIS_CA_FILE that is not a certificate exits 3" {
+    echo "not a certificate" > "$T/ca.txt"
+    export ARMIS_CA_FILE="$T/ca.txt"
+    setup_run
+    [ "$status" -eq 3 ]
+    grep -qF "ARMIS_CA_FILE $T/ca.txt is not a PEM or DER certificate" <<< "$output"
+    export ARMIS_CA_FILE="$T/missing.pem"
+    setup_run
+    [ "$status" -eq 3 ]
+    grep -qF "ARMIS_CA_FILE is not a readable file" <<< "$output"
+}
+
+@test "a non-interactive run reports an untrusted ARMIS_CA_FILE and still writes the CA bundle" {
+    make_clients
+    make_ca "$T/pki"
+    export ARMIS_CA_FILE="$T/pki/ca.pem"
+    setup_run
+    refute grep -q add-trusted-cert "$STUB_LOG/security.argv"
+    grep -qF 'corporate-ca' <<< "$output"
+    grep -qF 'MDM certificate profile' <<< "$output"
+    grep -qF 'UFVCTElD' "$HOME/.armis/ca-bundle.pem"
+    grep -qF "$(sed -n 2p "$T/pki/ca.pem")" "$HOME/.armis/ca-bundle.pem"
+    cmp -s <(/usr/bin/openssl x509 -in "$T/pki/ca.pem") "$HOME/.armis/corporate-ca.pem"
+    got=$(env -i HOME="$HOME" /bin/sh -c '. "$HOME/.zshenv"; printf "%s|%s|%s|%s" "$PIP_CERT" "$SSL_CERT_FILE" "$REQUESTS_CA_BUNDLE" "$NODE_EXTRA_CA_CERTS"')
+    [ "$got" = "$HOME/.armis/ca-bundle.pem|$HOME/.armis/ca-bundle.pem|$HOME/.armis/ca-bundle.pem|$HOME/.armis/corporate-ca.pem" ]
+    grep -qx "SSL_CERT_FILE=$HOME/.armis/ca-bundle.pem" "$HOME/.armis/plugins/armis-appsec-mcp/.env"
+    grep -qx "REQUESTS_CA_BUNDLE=$HOME/.armis/ca-bundle.pem" "$HOME/.armis/plugins/armis-appsec-mcp/.env"
+}
+
+@test "an ARMIS_CA_FILE the Mac already trusts is not added again" {
+    make_clients
+    make_ca "$T/pki"
+    fingerprint "$T/pki/ca.pem" > "$STUB_TRUSTED"
+    export ARMIS_CA_FILE="$T/pki/ca.pem"
+    setup_run
+    refute grep -q add-trusted-cert "$STUB_LOG/security.argv"
+    refute grep -qF 'MDM certificate profile' <<< "$output"
+    [ -f "$HOME/.armis/ca-bundle.pem" ]
+}
+
+@test "CA variables someone already set are kept" {
+    make_clients
+    make_ca "$T/pki"
+    export ARMIS_CA_FILE="$T/pki/ca.pem"
+    setup_run
+    got=$(env -i HOME="$HOME" SSL_CERT_FILE=/corp/mine.pem /bin/sh -c '. "$HOME/.zshenv"; printf "%s|%s" "$SSL_CERT_FILE" "$PIP_CERT"')
+    [ "$got" = "/corp/mine.pem|$HOME/.armis/ca-bundle.pem" ]
+}
+
+@test "a corporate root in the System keychain is found from the Armis API's chain" {
+    make_clients
+    make_ca "$T/pki"
+    export STUB_CURL_CHAIN="$T/pki/leaf.pem"
+    export STUB_KEYCHAINS="$T/keychains"
+    mkdir -p "$STUB_KEYCHAINS"
+    cp "$T/pki/ca.pem" "$STUB_KEYCHAINS/System.keychain.pem"
+    setup_run
+    grep -q 'find-certificate -a -c Example Inspection CA -p /Library/Keychains/System.keychain' "$STUB_LOG/security.argv"
+    cmp -s <(/usr/bin/openssl x509 -in "$T/pki/ca.pem") "$HOME/.armis/corporate-ca.pem"
+    grep -qF 'CA "Example Inspection CA" saved in' <<< "$output"
+}
+
+@test "a keychain root that did not sign the chain is not used" {
+    make_clients
+    make_ca "$T/pki"
+    make_ca "$T/other"
+    export STUB_CURL_CHAIN="$T/pki/leaf.pem"
+    export STUB_KEYCHAINS="$T/keychains"
+    mkdir -p "$STUB_KEYCHAINS"
+    cp "$T/other/ca.pem" "$STUB_KEYCHAINS/System.keychain.pem"
+    setup_run
+    [ ! -e "$HOME/.armis/ca-bundle.pem" ]
+}
+
+@test "a run that finds no corporate CA keeps the bundle; uninstall removes it" {
+    make_clients
+    make_ca "$T/pki"
+    export ARMIS_CA_FILE="$T/pki/ca.pem"
+    setup_run
+    before=$(shasum "$HOME/.armis/ca-bundle.pem")
+    unset ARMIS_CA_FILE
+    setup_run
+    [ "$before" = "$(shasum "$HOME/.armis/ca-bundle.pem")" ]
+    grep -qF 'SSL_CERT_FILE="$HOME/.armis/ca-bundle.pem"' "$HOME/.zshenv"
+    setup_run --uninstall
+    [ ! -e "$HOME/.armis/ca-bundle.pem" ]
+    [ ! -e "$HOME/.armis/corporate-ca.pem" ]
 }

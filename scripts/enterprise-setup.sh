@@ -129,9 +129,21 @@ ARMIS_PROXY="${ARMIS_PROXY:-}"
 # Extra hosts that bypass the proxy (comma separated), added to NO_PROXY.
 ARMIS_NO_PROXY="${ARMIS_NO_PROXY:-}"
 
-# TLS inspection: the inspecting CA must be trusted in the macOS Keychain (IT
-# deploys it). SSL_CERT_FILE and ARMIS_API_URL are passed on to curl and to every
-# armis-cli command run here, and are not saved.
+# 1: also save the client ID and secret for terminals, in ~/.armis/credentials.env
+# (mode 0600, loaded by the managed shell profile block), so armis-cli run in a
+# terminal is signed in. 0 where policy forbids it (only the MCP .env files get them).
+ARMIS_CREDENTIALS_IN_ENV="${ARMIS_CREDENTIALS_IN_ENV:-1}"
+
+# TLS inspection: the corporate root CA, a PEM or DER file. It is trusted in the
+# System keychain as root, otherwise in the user's login keychain; macOS asks a
+# person to approve either, so an MDM run with nobody at the Mac reports that
+# the CA must come from an MDM certificate profile. Empty: a root that this Mac
+# already trusts and that is not one of Apple's, found on the Armis API's TLS
+# chain. Either way PIP_CERT, SSL_CERT_FILE and REQUESTS_CA_BUNDLE name
+# ~/.armis/ca-bundle.pem (the public CAs plus that root) and NODE_EXTRA_CA_CERTS
+# names ~/.armis/corporate-ca.pem, in the managed shell profile block.
+# ARMIS_API_URL is passed on to every armis-cli command run here, and is not saved.
+ARMIS_CA_FILE="${ARMIS_CA_FILE:-}"
 # ---- CONFIG END ------------------------------------------------------------
 
 SCRIPT_VERSION="2.0.0"
@@ -146,6 +158,13 @@ REPO="ArmisSecurity/armis-cli"
 SAFE_PATH="${ARMIS_SAFE_PATH:-/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 SERVER_KEY="armis-appsec"
 NETWORK_ENV_MARK="# managed by armis enterprise-setup"
+CREDS_ENV_NAME="credentials.env"
+CA_BUNDLE_NAME="ca-bundle.pem"
+CORP_CA_NAME="corporate-ca.pem"
+SYSTEM_KEYCHAIN="/Library/Keychains/System.keychain"
+# ARMIS_SECURITY and ARMIS_PUBLIC_CA_FILE exist for tests.
+SECURITY="${ARMIS_SECURITY:-/usr/bin/security}"
+PUBLIC_CA_FILE="${ARMIS_PUBLIC_CA_FILE:-/etc/ssl/cert.pem}"
 PYTHON_BUILD="cpython-3.12.16+20261210"
 PYTHON_RELEASE_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261210"
 PYTHON_SHA256_AARCH64="5cf66ad0310b94fa116a65da2074c859d5160f3b144c71cc8aa9beb2b4a995e3"
@@ -767,7 +786,10 @@ stage_preflight() {
     fi
 
     resolve_proxy
+    import_corporate_ca
     check_hosts
+    fetch_chain_top
+    find_corporate_root "$SYSTEM_KEYCHAIN" "$CA_DIR"
 }
 
 # ---- proxy and network --------------------------------------------------------
@@ -1135,7 +1157,7 @@ diagnose_host() {
             return ;;
         35 | 51 | 58 | 60 | 77 | 83 | 90 | 91)
             issuer=$(cert_issuer "$url")
-            echo "the TLS certificate for $(host_of "$url") is issued by \"${issuer:-unknown}\", which this Mac does not trust$via. If that is your TLS-inspecting proxy, ask IT to deploy its CA to the macOS Keychain" ;;
+            echo "the TLS certificate for $(host_of "$url") is issued by \"${issuer:-unknown}\", which this Mac does not trust$via. If that is your TLS-inspecting proxy, set ARMIS_CA_FILE to its root CA, or ask IT to deploy it to the macOS Keychain" ;;
         5) echo "cannot resolve the proxy host in $(mask_url "$PROXY_URL"); check ARMIS_PROXY or the macOS proxy settings" ;;
         6) echo "cannot resolve $(host_of "$url") (DNS)$via" ;;
         7) echo "cannot connect to $(host_of "$url")$via: refused or no route; a firewall may block it${HTTP_ONLY_PROXY:+ (macOS has only a Web (HTTP) proxy, $HTTP_ONLY_PROXY: if it also carries HTTPS, set ARMIS_PROXY=$HTTP_ONLY_PROXY)}" ;;
@@ -1216,6 +1238,176 @@ remove_network_env() { # remove_network_env USER HOME
     [ -f "$f" ] && grep -qxF "$NETWORK_ENV_MARK" "$f" || return 0
     if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $f"; return 0; fi
     as_user "$1" "$2" 0 0 /bin/rm -f "$f"
+}
+
+# ---- corporate root CA --------------------------------------------------------
+
+# CA_DIR holds the corporate roots this run knows (ARMIS_CA_FILE, and a root
+# found in the System keychain), one PEM file each, named by SHA-1 fingerprint.
+
+cert_cn() { # cert_cn PEM
+    /usr/bin/openssl x509 -noout -subject -in "$1" 2>/dev/null | sed -E 's/.*CN ?= ?//; s/[\/,].*//'
+}
+
+# add_certs FILE DIR: each certificate in FILE (PEM, one or more, or DER) as
+# DIR/<fingerprint>.pem. Fails when FILE holds none.
+add_certs() {
+    local file=$1 dir=$2 parts="$WORK/certs.$$" c fp found=1
+    rm -rf "$parts"
+    mkdir -p "$parts" "$dir"
+    if grep -q -- '-----BEGIN CERTIFICATE-----' "$file" 2>/dev/null; then
+        awk -v d="$parts" '/-----BEGIN CERTIFICATE-----/ { n++; f = d "/" n ".pem" }
+            f { print > f }
+            /-----END CERTIFICATE-----/ { close(f); f = "" }' "$file"
+    else
+        /usr/bin/openssl x509 -inform DER -in "$file" -out "$parts/1.pem" 2>/dev/null || { rm -rf "$parts"; return 1; }
+    fi
+    for c in "$parts"/*.pem; do
+        [ -f "$c" ] || continue
+        fp=$(/usr/bin/openssl x509 -noout -fingerprint -sha1 -in "$c" 2>/dev/null | sed 's/.*=//; s/://g')
+        [ -n "$fp" ] || { found=1; break; }
+        /usr/bin/openssl x509 -in "$c" -out "$dir/$fp.pem" 2>/dev/null && found=0
+    done
+    rm -rf "$parts"
+    return "$found"
+}
+
+ca_names() { # ca_names DIR: "A", "B"
+    local c out=""
+    for c in "$1"/*.pem; do
+        [ -f "$c" ] || continue
+        out="${out:+$out, }\"$(cert_cn "$c")\""
+    done
+    printf '%s' "$out"
+}
+
+# import_corporate_ca: trust the roots in ARMIS_CA_FILE before the setup hosts
+# are tested. macOS asks a person to approve a trust change, even from root.
+import_corporate_ca() {
+    local f=$ARMIS_CA_FILE c name where
+    [ -n "$f" ] || return 0
+    add_certs "$f" "$CA_DIR" || fatal 3 "ARMIS_CA_FILE $f is not a PEM or DER certificate"
+    for c in "$CA_DIR"/*.pem; do
+        name=$(cert_cn "$c")
+        if "$SECURITY" verify-cert -c "$c" -L -q -p basic > /dev/null 2>&1; then
+            vlog "the CA \"$name\" is already trusted"
+            continue
+        fi
+        if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would trust the CA \"$name\""; continue; fi
+        local trust_args
+        if [ "$IS_ROOT" -eq 1 ]; then
+            trust_args=(-d -r trustRoot -k "$SYSTEM_KEYCHAIN")
+            where="the System keychain"
+        elif [ "$NONINTERACTIVE" -eq 1 ]; then
+            rec "-" corporate-ca installed warn
+            rec "-" corporate-ca action "the CA \"$name\" is not trusted, and macOS asks the user to approve trusting it: run this script in a terminal, or ask IT to deploy the CA with an MDM certificate profile"
+            continue
+        else
+            trust_args=(-r trustRoot -k "$HOME/Library/Keychains/login.keychain-db")
+            where="your login keychain"
+        fi
+        log "trusting the CA \"$name\" in $where: approve it when macOS asks"
+        if with_timeout 180 "$SECURITY" add-trusted-cert "${trust_args[@]}" "$c" > "$WORK/ca.out" 2>&1 < /dev/null \
+            && "$SECURITY" verify-cert -c "$c" -L -q -p basic > /dev/null 2>&1; then
+            log "trusted the CA \"$name\" in $where"
+            rec "-" corporate-ca installed ok
+        else
+            vlog "security add-trusted-cert: $(tail -n 1 "$WORK/ca.out")"
+            rec "-" corporate-ca installed warn
+            rec "-" corporate-ca action "could not trust the CA \"$name\" in $where (not approved, or nobody at the Mac to approve it); ask IT to deploy it with an MDM certificate profile"
+        fi
+    done
+}
+
+# fetch_chain_top: the last certificate the Armis API sends, in $WORK/chain-top.pem.
+fetch_chain_top() {
+    curl -sS -k -o /dev/null -w '%{certs}' --connect-timeout 10 --max-time 20 "$(api_base)" 2>/dev/null |
+        awk '{ sub(/^Cert:/, "") }
+            /-----BEGIN CERTIFICATE-----/ { b = ""; inb = 1 }
+            inb { b = b $0 "\n" }
+            /-----END CERTIFICATE-----/ { inb = 0; last = b }
+            END { printf "%s", last }' > "$WORK/chain-top.pem"
+}
+
+# find_corporate_root KEYCHAIN DIR: add to DIR the root in KEYCHAIN that the
+# Armis API's chain ends in. Apple's roots are in another keychain, so a root
+# found here was added by IT or the user: a TLS-inspecting proxy's CA.
+find_corporate_root() {
+    local kc=$1 dir=$2 cn cand="$WORK/cand.$$" c
+    [ -s "$WORK/chain-top.pem" ] && [ -f "$kc" ] || return 0
+    cn=$(/usr/bin/openssl x509 -noout -issuer -in "$WORK/chain-top.pem" 2>/dev/null | sed -E 's/.*CN ?= ?//; s/[\/,].*//')
+    [ -n "$cn" ] || return 0
+    rm -rf "$cand"
+    "$SECURITY" find-certificate -a -c "$cn" -p "$kc" > "$cand.all" 2>/dev/null || { rm -f "$cand.all"; return 0; }
+    if add_certs "$cand.all" "$cand"; then
+        for c in "$cand"/*.pem; do
+            [ "$(/usr/bin/openssl x509 -noout -subject -in "$c" 2>/dev/null | sed 's/^subject= *//')" = \
+                "$(/usr/bin/openssl x509 -noout -issuer -in "$c" 2>/dev/null | sed 's/^issuer= *//')" ] || continue
+            /usr/bin/openssl verify -CAfile "$c" "$WORK/chain-top.pem" > /dev/null 2>&1 || continue
+            mkdir -p "$dir"
+            cp "$c" "$dir/"
+        done
+    fi
+    rm -rf "$cand" "$cand.all"
+}
+
+# set_ca_environment USER HOME: when a corporate root is known, write
+# ~/.armis/ca-bundle.pem and corporate-ca.pem; the profile block points Python,
+# pip and Node at them, which do not read the Keychain. A run that finds no
+# corporate root (off the office network) keeps what an earlier run wrote.
+set_ca_environment() {
+    local user=$1 home=$2 dir="$WORK/ca.$1" names
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    cp "$CA_DIR"/*.pem "$dir/" 2>/dev/null
+    find_corporate_root "$home/Library/Keychains/login.keychain-db" "$dir"
+    ls "$dir"/*.pem > /dev/null 2>&1 || return 0
+    names=$(ca_names "$dir")
+    if [ ! -f "$PUBLIC_CA_FILE" ]; then
+        rec "$user" corporate-ca installed warn
+        rec "$user" corporate-ca action "no public CA list at $PUBLIC_CA_FILE, so PIP_CERT and SSL_CERT_FILE were not set for the CA $names"
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would write $home/.armis/$CA_BUNDLE_NAME with the CA $names"; return 0; fi
+    cat "$dir"/*.pem > "$dir.corp"
+    { cat "$PUBLIC_CA_FILE"; printf '\n'; cat "$dir.corp"; } > "$dir.bundle"
+    chmod 644 "$dir.corp" "$dir.bundle"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    if as_user "$user" "$home" 0 0 /bin/sh -c 'mkdir -p "$1" && cat "$2" > "$1/$4.tmp" && mv -f "$1/$4.tmp" "$1/$4" &&
+            cat "$3" > "$1/$5.tmp" && mv -f "$1/$5.tmp" "$1/$5"' \
+            sh "$home/.armis" "$dir.bundle" "$dir.corp" "$CA_BUNDLE_NAME" "$CORP_CA_NAME"; then
+        log "[$user] CA $names saved in $home/.armis/$CA_BUNDLE_NAME (PIP_CERT, SSL_CERT_FILE, REQUESTS_CA_BUNDLE) and $CORP_CA_NAME (NODE_EXTRA_CA_CERTS)"
+        rec "$user" corporate-ca installed ok
+    else
+        rec "$user" corporate-ca installed warn
+        rec "$user" corporate-ca action "could not write $home/.armis/$CA_BUNDLE_NAME; Python tools will not trust the CA $names"
+    fi
+}
+
+# add_ca_to_env_files USER HOME: point the MCP servers' .env files at the CA
+# bundle, keeping a CA setting they already have.
+add_ca_to_env_files() {
+    local user=$1 home=$2 bundle="$2/.armis/$CA_BUNDLE_NAME" f
+    [ -f "$bundle" ] && [ "$DRY_RUN" -eq 0 ] || return 0
+    for f in "$home/.armis/plugins/armis-appsec-mcp/.env" "$home/.armis/plugins/armis-knowledge-mcp/prod/.env"; do
+        [ -f "$f" ] || continue
+        # shellcheck disable=SC2016 # expanded by the inner shell
+        as_user "$user" "$home" 0 0 /bin/sh -c 'f=$1 v=$2
+            for k in SSL_CERT_FILE REQUESTS_CA_BUNDLE; do
+                grep -q "^$k=" "$f" && continue
+                [ -z "$(tail -c 1 "$f")" ] || printf "\n" >> "$f"
+                printf "%s=%s\n" "$k" "$v" >> "$f"
+            done' sh "$f" "$bundle" || warn "[$user] could not add the CA bundle to $f"
+    done
+}
+
+remove_ca_files() { # remove_ca_files USER HOME
+    local f
+    for f in "$2/.armis/$CA_BUNDLE_NAME" "$2/.armis/$CORP_CA_NAME"; do
+        [ -f "$f" ] || continue
+        if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $f"; continue; fi
+        as_user "$1" "$2" 0 0 /bin/rm -f "$f"
+    done
 }
 
 # ---- armis-cli --------------------------------------------------------------
@@ -1469,12 +1661,28 @@ profile_block_content() { # profile_block_content HOME
         # shellcheck disable=SC2016 # $HOME must expand when the profile is sourced
         c="${c:+$c$'\n'}"'export PATH="$PATH:$HOME/.armis/python/bin"'
     fi
+    if creds_env_wanted; then c="${c:+$c$'\n'}$(creds_env_line)"; fi
+    if [ -f "$1/.armis/$CA_BUNDLE_NAME" ]; then
+        # shellcheck disable=SC2016 # $HOME must expand when the profile is sourced
+        c="${c:+$c$'\n'}"'if [ -f "$HOME/.armis/'"$CA_BUNDLE_NAME"'" ]; then
+    [ -n "${PIP_CERT:-}" ] || export PIP_CERT="$HOME/.armis/'"$CA_BUNDLE_NAME"'"
+    [ -n "${SSL_CERT_FILE:-}" ] || export SSL_CERT_FILE="$HOME/.armis/'"$CA_BUNDLE_NAME"'"
+    [ -n "${REQUESTS_CA_BUNDLE:-}" ] || export REQUESTS_CA_BUNDLE="$HOME/.armis/'"$CA_BUNDLE_NAME"'"
+    [ -n "${NODE_EXTRA_CA_CERTS:-}" ] || export NODE_EXTRA_CA_CERTS="$HOME/.armis/'"$CORP_CA_NAME"'"
+fi'
+    fi
     printf '%s' "$c"
 }
 
-configure_profiles() { # configure_profiles USER HOME
+# creds_env_line: the profile line that loads ~/.armis/credentials.env.
+creds_env_line() {
+    # shellcheck disable=SC2016 # $HOME must expand when the profile is sourced
+    printf '%s' 'if [ -r "$HOME/.armis/'"$CREDS_ENV_NAME"'" ]; then . "$HOME/.armis/'"$CREDS_ENV_NAME"'"; fi'
+}
+
+configure_profiles() { # configure_profiles USER HOME [CONTENT]
     local user=$1 home=$2 content f
-    content=$(profile_block_content "$home")
+    content=${3:-$(profile_block_content "$home")}
     [ -n "$content" ] || return 0
     set_managed_block "$home/.zshenv" "$user" "$home" "$content"
     if [ -f "$home/.bash_profile" ]; then f="$home/.bash_profile"; else f="$home/.profile"; fi
@@ -1487,6 +1695,48 @@ remove_profiles() { # remove_profiles USER HOME
     for f in "$home/.zshenv" "$home/.bash_profile" "$home/.profile" "$home/.bashrc"; do
         if [ -f "$f" ] && grep -qF "$MARK_BEGIN" "$f"; then set_managed_block "$f" "$user" "$home" ""; fi
     done
+}
+
+# ---- client credentials for terminals ---------------------------------------
+
+creds_env_wanted() { [ "$ARMIS_AUTH_MODE" = client-credentials ] && [ "$ARMIS_CREDENTIALS_IN_ENV" = 1 ]; }
+
+# The values come from the environment, so they never appear in a process list;
+# %q quotes them for sh, bash and zsh.
+# shellcheck disable=SC2016 # expanded by the inner shell
+CREDS_ENV_SH='umask 077
+mkdir -p "$(dirname "$1")" || exit 1
+{
+    printf "%s\n" "$2"
+    printf "export ARMIS_CLIENT_ID=%q\n" "$ARMIS_CLIENT_ID"
+    printf "export ARMIS_CLIENT_SECRET=%q\n" "$ARMIS_CLIENT_SECRET"
+} > "$1.tmp" && mv -f "$1.tmp" "$1"'
+
+# write_credentials_env USER HOME: save the client credentials for terminals.
+# A run without credentials leaves an earlier file alone; SSO or
+# ARMIS_CREDENTIALS_IN_ENV=0 removes it.
+write_credentials_env() {
+    local user=$1 home=$2 f="$2/.armis/$CREDS_ENV_NAME"
+    if ! creds_env_wanted; then
+        remove_credentials_env "$user" "$home"
+        return 0
+    fi
+    [ -n "$CRED_ID" ] || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would write $f"; return 0; fi
+    if as_user "$user" "$home" 1 0 /bin/bash -c "$CREDS_ENV_SH" bash "$f" "$NETWORK_ENV_MARK
+# Client credentials for armis-cli in a terminal, loaded by the armis-cli block in the shell profiles."; then
+        log "[$user] saved the client credentials in $f for terminals"
+    else
+        rec "$user" profile installed warn
+        rec "$user" profile action "could not write $f; armis-cli run in a terminal is not signed in"
+    fi
+}
+
+remove_credentials_env() { # remove_credentials_env USER HOME
+    local f="$2/.armis/$CREDS_ENV_NAME"
+    [ -f "$f" ] && grep -qxF "$NETWORK_ENV_MARK" "$f" || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $f"; return 0; fi
+    as_user "$1" "$2" 0 0 /bin/rm -f "$f" && log "[$1] removed $f"
 }
 
 # ---- auth -------------------------------------------------------------------
@@ -2273,6 +2523,12 @@ stage_uninstall() { # stage_uninstall USER HOME
     if [ "$FULL_UNINSTALL" -eq 1 ] || [ "$keep_profile" -eq 0 ]; then
         remove_profiles "$user" "$home"
         remove_network_env "$user" "$home"
+        remove_ca_files "$user" "$home"
+        if [ "$ARMIS_KEEP_CREDENTIALS" = 1 ] && [ -f "$home/.armis/$CREDS_ENV_NAME" ]; then
+            configure_profiles "$user" "$home" "$(creds_env_line)"
+        else
+            remove_credentials_env "$user" "$home"
+        fi
         [ "$FULL_UNINSTALL" -eq 0 ] || remove_python "$user" "$home"
     fi
 
@@ -2299,7 +2555,7 @@ stage_uninstall() { # stage_uninstall USER HOME
 
     if [ "$DRY_RUN" -eq 0 ]; then
         as_user "$user" "$home" 0 0 /bin/rm -f \
-            "$home/.armis/plugins/armis-appsec-mcp/.env.bak" "$home/.armis/plugins/armis-knowledge-mcp/.env.bak"
+            "$home/.armis/plugins/armis-appsec-mcp/.env.bak" "$home/.armis/plugins/armis-knowledge-mcp/prod/.env.bak"
     fi
 }
 
@@ -2358,7 +2614,7 @@ build_table() {
             for (i = 1; i <= n; i++) {
                 k = order[i]
                 a = (u[k] in auth) ? auth[u[k]] : ""
-                if (c[k] == "armis-cli" || c[k] == "preflight" || c[k] == "cli-path" || c[k] == "profile" || c[k] == "network-env" || c[k] == "python" || det[k] == "no") a = ""
+                if (c[k] == "armis-cli" || c[k] == "preflight" || c[k] == "cli-path" || c[k] == "profile" || c[k] == "network-env" || c[k] == "corporate-ca" || c[k] == "python" || det[k] == "no") a = ""
                 action = act[k]
                 if (c[k] == "mcp-server" && uact[u[k]] != "") action = (action == "" ? uact[u[k]] : action "; " uact[u[k]])
                 printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\n", u[k], c[k], det[k], ins[k], a, ver[k], action
@@ -2481,10 +2737,13 @@ if [ -n "$ARMIS_PYTHON_URL$ARMIS_PYTHON_SHA256" ]; then
     ARMIS_PYTHON_SHA256=$(printf '%s' "$ARMIS_PYTHON_SHA256" | tr 'A-F' 'a-f')
     matches "$ARMIS_PYTHON_SHA256" '^[0-9a-f]{64}$' || die_usage "ARMIS_PYTHON_SHA256 must be 64 hex characters"
 fi
-for v in ARMIS_ALLOW_LATEST ARMIS_HOOK_ENABLE ARMIS_HOOK_FAIL_OPEN ARMIS_WITH_KNOWLEDGE ARMIS_SAMPLE_SCAN ARMIS_KEEP_CREDENTIALS ARMIS_REMOVE_CLI ARMIS_REQUIRE_COSIGN; do
+for v in ARMIS_ALLOW_LATEST ARMIS_HOOK_ENABLE ARMIS_HOOK_FAIL_OPEN ARMIS_WITH_KNOWLEDGE ARMIS_SAMPLE_SCAN ARMIS_KEEP_CREDENTIALS ARMIS_REMOVE_CLI ARMIS_REQUIRE_COSIGN ARMIS_CREDENTIALS_IN_ENV; do
     case ${!v} in 0 | 1) ;; *) die_usage "$v must be 0 or 1" ;; esac
 done
 [ -z "$ARMIS_TENANT_ID" ] || require_ident ARMIS_TENANT_ID "$ARMIS_TENANT_ID"
+if [ -n "$ARMIS_CA_FILE" ] && [ "$DO_UNINSTALL" -eq 0 ] && { [ ! -f "$ARMIS_CA_FILE" ] || [ ! -r "$ARMIS_CA_FILE" ]; }; then
+    die_usage "ARMIS_CA_FILE is not a readable file: '$ARMIS_CA_FILE'"
+fi
 [ -z "$ARMIS_REGION" ] || require_ident ARMIS_REGION "$ARMIS_REGION"
 # Also keeps a value starting with "-" from reaching curl as an option.
 if [ -n "${ARMIS_API_URL:-}" ]; then
@@ -2588,6 +2847,8 @@ chmod 755 "$WORK"
 trap cleanup EXIT
 RESULTS="$WORK/results.tsv"
 : > "$RESULTS"
+CA_DIR="$WORK/ca"
+mkdir -p "$CA_DIR"
 chmod 600 "$RESULTS"
 write_json_tool
 
@@ -2657,9 +2918,12 @@ for u in $USERS; do
         network_check "$u" "$h"
     fi
     write_network_env "$u" "$h"
+    set_ca_environment "$u" "$h"
+    write_credentials_env "$u" "$h"
     stage_auth "$u" "$h"
     check_cli_path "$u" "$h"
     stage_mcp "$u" "$h"
+    add_ca_to_env_files "$u" "$h"
     stage_jetbrains "$u" "$h"
     stage_hook "$u" "$h"
     stage_verify "$u" "$h"
