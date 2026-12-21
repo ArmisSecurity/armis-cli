@@ -246,7 +246,7 @@ The proxy applies to the script's own downloads and to every armis-cli command i
 
 **Editors started from the Dock** do not read shell profiles, so the proxy is never put in one. The MCP server reads it from `network.env` however the editor was started. It reads credentials from its `.env` (see [Credentials](#credentials)). Other programs on the machine are unaffected.
 
-**TLS inspection.** The inspecting proxy's CA must be trusted in the macOS Keychain. IT deploys it, usually through MDM; the script does not add certificates. curl, armis-cli and the MCP server all use the Keychain. When a host's certificate is not trusted, the host check names the issuer, so IT knows which CA to deploy. For example:
+**TLS inspection.** The inspecting proxy's CA must be trusted in the macOS Keychain. IT deploys it, usually through MDM, or the script trusts the CA given in `ARMIS_CA_FILE` (see [Corporate root CA](#corporate-root-ca)). curl, armis-cli and the MCP server all use the Keychain. When a host's certificate is not trusted, the host check names the issuer, so IT knows which CA to deploy. For example:
 
 ```text
 the TLS certificate for pypi.org is issued by "Corp Inspection CA", which this Mac does not trust
