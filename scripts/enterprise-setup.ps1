@@ -1080,7 +1080,7 @@ $script:UserOps = @{
     'user-env-remove' = {
         param($KeepJson)
         $keepVars = @()
-        if ($KeepJson) { $keepVars = @($KeepJson | ConvertFrom-Json) }
+        if ($KeepJson) { $keepVars = @(ConvertFrom-Json -InputObject $KeepJson | ForEach-Object { $_ }) }
         $mk = 'HKCU:\Software\Armis\EnterpriseSetup'
         if (-not (Test-Path $mk)) { return }
         $state = Get-ItemProperty -Path $mk -ErrorAction SilentlyContinue

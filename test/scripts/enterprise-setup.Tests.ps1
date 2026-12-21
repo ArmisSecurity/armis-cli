@@ -1449,7 +1449,7 @@ Describe 'enterprise-setup.ps1' {
             New-Client
             $env:ARMIS_KEEP_CREDENTIALS = '1'
             Invoke-Setup @{ Uninstall = $true } | Out-Null
-            $keep = @(@($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env-remove' })[0].Arguments[0] | ConvertFrom-Json)
+            $keep = @(@($script:UserEnvOps | Where-Object { $_.Name -eq 'user-env-remove' })[0].Arguments[0] | ConvertFrom-Json | ForEach-Object { $_ })
             $keep | Should -Contain 'ARMIS_CLIENT_SECRET'
             (Get-Report).mode | Should -Be 'uninstall'
         }
@@ -2246,6 +2246,26 @@ Describe 'helpers' {
         }
         $err.ToString() | Should -Match "unknown file operation 'nope'"
         $out.ToString() | Should -Be 'x|'
+    }
+
+    It 'user-env-remove keeps the variables it is given' {
+        if ($env:OS -ne 'Windows_NT') { Set-ItResult -Skipped -Because 'it uses the Windows registry'; return }
+        if (Test-Path 'HKCU:\Software\Armis') { Set-ItResult -Skipped -Because 'this machine has a real Armis setup'; return }
+        $mk = 'HKCU:\Software\Armis\EnterpriseSetup'
+        New-Item -Path $mk -Force | Out-Null
+        Set-ItemProperty -Path $mk -Name ManagedVars -Value ([string[]]@('ARMIS_TEST_KEEP', 'ARMIS_TEST_DROP')) -Type MultiString
+        [Environment]::SetEnvironmentVariable('ARMIS_TEST_KEEP', 'k', 'User')
+        [Environment]::SetEnvironmentVariable('ARMIS_TEST_DROP', 'd', 'User')
+        try {
+            & $script:UserOps['user-env-remove'] '["ARMIS_TEST_KEEP"]'
+            [Environment]::GetEnvironmentVariable('ARMIS_TEST_KEEP', 'User') | Should -Be 'k'
+            [Environment]::GetEnvironmentVariable('ARMIS_TEST_DROP', 'User') | Should -BeNullOrEmpty
+            Test-Path $mk | Should -BeFalse
+        } finally {
+            [Environment]::SetEnvironmentVariable('ARMIS_TEST_KEEP', $null, 'User')
+            [Environment]::SetEnvironmentVariable('ARMIS_TEST_DROP', $null, 'User')
+            Remove-Item -Path 'HKCU:\Software\Armis' -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     It 'Initialize-Native names application control when the helper cannot be compiled' {
