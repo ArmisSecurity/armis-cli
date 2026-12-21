@@ -2399,16 +2399,22 @@ function Get-UserTrustDiagnosis {
     return $Problem
 }
 
-# Write-NetworkEnv USER: save the proxy in %USERPROFILE%\.armis\network.env, or
-# remove a file this script wrote earlier when there is no proxy now.
+# Write-NetworkEnv USER: save the proxy in %USERPROFILE%\.armis\network.env.
+# A run that finds no proxy keeps a file this script wrote earlier: off the
+# office network a PAC file answers DIRECT, and the saved proxy is needed again
+# back in the office. Only ARMIS_PROXY=none removes it.
 function Write-NetworkEnv {
     param($User)
     $f = Join-PathPart @($User.Home, '.armis', 'network.env')
     if (-not $script:ProxyUrl) {
-        if (Test-ManagedNetworkEnv $f) {
+        if (-not (Test-ManagedNetworkEnv $f)) { return }
+        if ($script:Cfg.ARMIS_PROXY -eq 'none') {
             if ($script:DryRunMode) { Write-SetupLog "[dry-run] would remove $f"; return }
-            if ((Invoke-UserOp $User 'remove' @($f)).Ok) { Write-SetupLog "[$($User.Name)] removed $f (no proxy now)" }
+            if ((Invoke-UserOp $User 'remove' @($f)).Ok) { Write-SetupLog "[$($User.Name)] removed $f (ARMIS_PROXY=none)" }
+            return
         }
+        Write-SetupLog "[$($User.Name)] kept $f`: no proxy found on this network; set ARMIS_PROXY=none to remove it"
+        Add-Result $User.Name network-env installed ok
         return
     }
     $content = (@(

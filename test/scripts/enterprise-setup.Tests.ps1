@@ -1642,6 +1642,28 @@ Describe 'enterprise-setup.ps1' {
             Test-Path -LiteralPath (Join-Path $script:TestUser.Home '.armis/network.env') | Should -BeFalse
         }
 
+        It 'a run that finds no proxy keeps a network.env this script wrote' {
+            $f = Join-Path $script:TestUser.Home '.armis/network.env'
+            $saved = "# managed by armis enterprise-setup`nHTTPS_PROXY=http://office:8080`nHTTP_PROXY=http://office:8080`n"
+            Write-TestFile $f $saved
+            $r = Invoke-Setup
+            $r.Code | Should -Be 0
+            [IO.File]::ReadAllText($f) | Should -Be $saved
+            $r.Log | Should -Match 'kept .*network.env: no proxy found on this network; set ARMIS_PROXY=none to remove it'
+            (Get-Row network-env).Installed | Should -Be 'ok'
+            (Get-CliCall '--version')[0].Proxy | Should -BeNullOrEmpty
+        }
+
+        It 'a PAC file that answers DIRECT keeps a network.env this script wrote' {
+            $f = Join-Path $script:TestUser.Home '.armis/network.env'
+            $saved = "# managed by armis enterprise-setup`nHTTPS_PROXY=http://office:8080`n"
+            Write-TestFile $f $saved
+            $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 0; ProxyServer = ''; ProxyOverride = ''; AutoConfigURL = 'http://wpad.corp/proxy.pac'; AutoDetect = $false }
+            $script:Stub.Pac = { param($h) $null = $h; 'DIRECT' }
+            (Invoke-Setup).Code | Should -Be 0
+            [IO.File]::ReadAllText($f) | Should -Be $saved
+        }
+
         It 'ARMIS_PROXY=none removes a network.env this script wrote, not someone else''s' {
             $f = Join-Path $script:TestUser.Home '.armis/network.env'
             $env:ARMIS_PROXY = 'none'
