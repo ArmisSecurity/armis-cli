@@ -1,0 +1,6 @@
+#!/bin/bash
+# Fake nc: `nc -z -G N host port` succeeds unless "host:port" is in STUB_NC_DOWN.
+host=${*: -2:1} port=${*: -1}
+printf '%s:%s\n' "$host" "$port" >> "${STUB_LOG:?}/nc.dials"
+case " ${STUB_NC_DOWN:-} " in *" $host:$port "*) exit 1 ;; esac
+exit 0

@@ -133,7 +133,7 @@ go install github.com/ArmisSecurity/armis-cli/cmd/armis-cli@latest
 
 ### Fleet / MDM deployment (macOS)
 
-To roll out armis-cli and the Armis AppSec MCP server to many Macs, run `scripts/enterprise-setup.sh` by hand or from Jamf, Kandji or another MDM. It installs a pinned armis-cli, registers the MCP server in Cursor, VS Code with Copilot, Copilot CLI, Codex, Claude Code, Antigravity and Junie (and JetBrains projects you list), checks the result, and writes a JSON report per machine, user and component.
+To roll out armis-cli and the Armis AppSec MCP server to many Macs, run `scripts/enterprise-setup.sh` by hand or from Jamf, Kandji or another MDM. It installs a pinned armis-cli and MCP server, registers the server in every editor and code agent armis-cli supports that it finds (and JetBrains projects you list), works out the proxy (including a PAC file) and tests every host through it, installs a private Python when a developer has none, checks the result, and writes a JSON report per machine, user and component.
 
 ```bash
 ARMIS_CLI_VERSION=1.27.0 ./scripts/enterprise-setup.sh --dry-run          # preview
@@ -1201,6 +1201,19 @@ armis-cli mcp update     # update the server and re-register editors
 armis-cli mcp doctor     # diagnose why an editor doesn't see or can't use the server
 ```
 
+#### Agent hooks
+
+In Claude Code, Cursor, Codex CLI, Copilot CLI and Cline, `install` also adds agent hooks: the agent is stopped before `git commit`, `git push` or `gh pr create` until it has scanned the change. To install without them, or to remove them from an earlier install:
+
+```bash
+armis-cli install --agent-hooks off   # or ARMIS_AGENT_HOOKS=off
+armis-cli install --agent-hooks on    # turn them back on
+```
+
+The choice is saved, and `mcp update` and `mcp doctor --fix` keep it. Only Armis entries are removed: your own hooks and other plugins' hooks stay. Restart Claude Code after changing it.
+
+With agent hooks off, nothing stops an agent from committing, pushing or opening a pull request without a scan. The git pre-commit hook (`armis-cli hook init`) is separate and still checks every commit in the repositories where it is installed, whoever makes it.
+
 #### Scripted installs and credential rotation
 
 For CI and device-management rollouts, `install` and `uninstall` can report their result as one JSON document on stdout. Spinners and human text stay on stderr, `--format json` implies `--non-interactive`, and the exit code is the same as without it.
@@ -1233,7 +1246,7 @@ Install output:
 }
 ```
 
-`clients[].client` is a stable lowercase id (`cursor`, `vscode`, `copilot`, `codex`, `claude`, `antigravity`, `junie`, `jetbrains`, and so on). `status` is `ok`, `fail`, `warn` (manual setup needed, as for JetBrains) or `skip`. `hook` appears for clients with a native hook and is `ok` or `warn`. `plugin.version` is the installed release (the pinned one when `--plugin-version` or `ARMIS_MCP_VERSION` is set, and `pinned` is then `true`). A failed client or a hook warning makes the command exit non-zero and is named in `error`; in a full install, Claude Code is `skip` when `~/.claude` does not exist. `uninstall` does the same for clients, hooks, the pre-commit hook and plugin files it could not remove. `knowledge` is `null` unless `--with-knowledge` was given. `credentials.status` is `written`, `kept`, `rotated`, `none` or `failed`. A fatal error adds an `error` field and still exits non-zero.
+`clients[].client` is a stable lowercase id (`cursor`, `vscode`, `copilot`, `codex`, `claude`, `antigravity`, `junie`, `jetbrains`, and so on). `status` is `ok`, `fail`, `warn` (manual setup needed, as for JetBrains) or `skip`. `hook` appears for clients with an agent hook (Claude Code, Cursor, Codex CLI, Copilot CLI, Cline) and is `ok`, `warn`, or `skip` when agent hooks are off. `plugin.version` is the installed release (the pinned one when `--plugin-version` or `ARMIS_MCP_VERSION` is set, and `pinned` is then `true`). A failed client or a hook warning makes the command exit non-zero and is named in `error`; in a full install, Claude Code is `skip` when `~/.claude` does not exist. `uninstall` does the same for clients, hooks, the pre-commit hook and plugin files it could not remove. `knowledge` is `null` unless `--with-knowledge` was given. `credentials.status` is `written`, `kept`, `rotated`, `none` or `failed`. A fatal error adds an `error` field and still exits non-zero.
 
 `install` also tells the MCP server where your tenant lives. In every `.env` it manages (the shared plugin, the Claude Code plugin cache copy and Armis Knowledge) it sets:
 
@@ -1294,8 +1307,10 @@ The server reads extra environment variables from `~/.armis/plugins/armis-appsec
 # the Armis AppSec MCP is enabled. Run with sudo to scan all user profiles.
 armis-cli agent-detection
 
-# Install a git pre-commit hook that blocks commits unless scanning passed.
-# Use --fail-open to warn instead of block, or --remove to uninstall.
+# Install a git pre-commit hook that blocks commits with HIGH/CRITICAL findings.
+# A commit the scan can't check (offline, no credentials) goes through with a
+# warning; APPSEC_HOOK_STRICT=1 blocks it. Use --fail-open to warn about
+# findings instead of blocking, or --remove to uninstall.
 armis-cli hook init
 
 # Generate a shell completion script (bash, zsh, fish, PowerShell).

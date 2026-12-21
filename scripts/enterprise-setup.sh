@@ -18,8 +18,10 @@
 #   --dry-run          Print what would change; write nothing.
 #   --uninstall        Remove what this script installed (see docs).
 #   --non-interactive  Never prompt (implied when stdin is not a terminal).
-#   --only / --skip    Comma-separated components: cursor, vscode, copilot,
-#                      codex, claude, antigravity, junie, jetbrains, hook.
+#   --only / --skip    Comma-separated components: cursor, vscode,
+#                      vscode-insiders, copilot, codex, claude, antigravity,
+#                      junie, windsurf, zed, cline, amazonq, continue, roocode,
+#                      claude-desktop, jetbrains, hook.
 #   --report PATH      Write the JSON report to PATH.json.
 #   --bundle           Also write an `armis-cli mcp doctor` support bundle per user.
 #   --verbose          Log every command the script runs.
@@ -30,7 +32,8 @@
 # Secrets: client credentials come from the environment or a root-owned 0600
 # file, never from arguments. They are not written to logs or reports.
 #
-# Requirements: macOS 12+, curl, git, Python 3.11+ on each developer's PATH.
+# Requirements: macOS 12+, curl, git. Python 3.11+ on each developer's PATH, or
+# the script installs a private Python 3.12 (ARMIS_INSTALL_PYTHON).
 set -u
 set -o pipefail
 
@@ -43,15 +46,17 @@ fi
 # Every value can be set from the environment (MDM script parameters or a
 # wrapper). Values given here are the defaults.
 
-# armis-cli release to install, 1.27.0 or later. Required with --non-interactive
+# armis-cli release to install, 1.30.0 or later. Required with --non-interactive
 # unless ARMIS_ALLOW_LATEST=1. The installer script is fetched from the same tag.
 ARMIS_CLI_VERSION="${ARMIS_CLI_VERSION:-}"
 ARMIS_ALLOW_LATEST="${ARMIS_ALLOW_LATEST:-0}"
-# MCP server release to pin, e.g. 1.4.2. Empty follows the latest release.
+# MCP server release to pin, e.g. 1.4.3. Required with --non-interactive unless
+# ARMIS_ALLOW_LATEST=1: a pinned release downloads without the GitHub API, whose
+# limit of 60 requests an hour is shared by every machine behind one address.
 ARMIS_MCP_VERSION="${ARMIS_MCP_VERSION:-}"
 
-# Tenant and region. The tenant is required for sso. The region is only needed
-# outside the default one (for example eu1).
+# Tenant and region. The tenant is required for sso. The region is required:
+# us1, eu1 or au1.
 ARMIS_TENANT_ID="${ARMIS_TENANT_ID:-}"
 ARMIS_REGION="${ARMIS_REGION:-}"
 
@@ -65,7 +70,7 @@ ARMIS_CREDENTIALS_FILE="${ARMIS_CREDENTIALS_FILE:-}"
 ARMIS_SSO_LOGIN="${ARMIS_SSO_LOGIN:-auto}"
 
 # Clients to configure (space or comma separated).
-ARMIS_CLIENTS="${ARMIS_CLIENTS:-cursor vscode copilot codex claude antigravity junie}"
+ARMIS_CLIENTS="${ARMIS_CLIENTS:-cursor vscode vscode-insiders copilot codex claude antigravity junie windsurf zed cline amazonq continue roocode claude-desktop}"
 # JetBrains AI Assistant is per project: comma-separated project directories.
 ARMIS_JETBRAINS_PROJECTS="${ARMIS_JETBRAINS_PROJECTS:-}"
 # Commit gate (pre-commit hook) in specific repositories: 1 to enable, plus a
@@ -73,8 +78,11 @@ ARMIS_JETBRAINS_PROJECTS="${ARMIS_JETBRAINS_PROJECTS:-}"
 ARMIS_HOOK_ENABLE="${ARMIS_HOOK_ENABLE:-0}"
 ARMIS_HOOK_REPOS="${ARMIS_HOOK_REPOS:-}"
 ARMIS_HOOK_FAIL_OPEN="${ARMIS_HOOK_FAIL_OPEN:-0}"
+# Agent hooks (the scan-before-commit/push/PR gate inside Claude Code, Cursor,
+# Codex CLI, Copilot CLI and Cline): on or off. Empty keeps what each user has.
+ARMIS_AGENT_HOOKS="${ARMIS_AGENT_HOOKS:-}"
 
-# Also install Armis Knowledge (cannot be pinned).
+# Also install Armis Knowledge (cannot be pinned; not available in eu1).
 ARMIS_WITH_KNOWLEDGE="${ARMIS_WITH_KNOWLEDGE:-0}"
 # Scan a two-line sample through the API to prove the whole path. This uses
 # tenant scan quota. 0 to skip.
@@ -94,6 +102,14 @@ ARMIS_INSTALLER_SHA256="${ARMIS_INSTALLER_SHA256:-}"
 ARMIS_REQUIRE_COSIGN="${ARMIS_REQUIRE_COSIGN:-0}"
 # Extra directories appended to every user's PATH when looking for Python.
 ARMIS_EXTRA_PATH="${ARMIS_EXTRA_PATH:-}"
+# Python for the MCP server. auto: a user with no Python 3.11+ gets a private
+# CPython 3.12 in ~/.armis/python (no admin rights needed); 0: report it instead.
+ARMIS_INSTALL_PYTHON="${ARMIS_INSTALL_PYTHON:-auto}"
+# An internal copy of that Python (a python-build-standalone install_only
+# tarball) and its SHA-256, both required together. Default: the pinned
+# release from GitHub, checked against the checksums below.
+ARMIS_PYTHON_URL="${ARMIS_PYTHON_URL:-}"
+ARMIS_PYTHON_SHA256="${ARMIS_PYTHON_SHA256:-}"
 
 # Logs and reports. Default: /Library/Logs/Armis as root, ~/Library/Logs/Armis otherwise.
 ARMIS_LOG_DIR="${ARMIS_LOG_DIR:-}"
@@ -103,23 +119,65 @@ ARMIS_REPORT_PATH="${ARMIS_REPORT_PATH:-}"
 ARMIS_KEEP_CREDENTIALS="${ARMIS_KEEP_CREDENTIALS:-0}"
 ARMIS_REMOVE_CLI="${ARMIS_REMOVE_CLI:-0}"
 
-# Proxy and TLS inspection: HTTPS_PROXY, HTTP_PROXY, NO_PROXY (either case),
-# SSL_CERT_FILE and ARMIS_API_URL are passed on to curl and to every armis-cli command.
+# Proxy. Empty: HTTPS_PROXY from the environment, else the macOS proxy settings
+# (a PAC file is evaluated for the hosts this setup needs; a static HTTPS proxy
+# is read as is). A URL such as http://proxy.example:8080 sets the proxy; none
+# means connect directly. The proxy is saved in each user's
+# ~/.armis/network.env, which armis-cli and the MCP server use only while the
+# proxy can be reached.
+ARMIS_PROXY="${ARMIS_PROXY:-}"
+# Extra hosts that bypass the proxy (comma separated), added to NO_PROXY.
+ARMIS_NO_PROXY="${ARMIS_NO_PROXY:-}"
+
+# 1: also save the client ID and secret for terminals, in ~/.armis/credentials.env
+# (mode 0600, loaded by the managed shell profile block), so armis-cli run in a
+# terminal is signed in. 0 where policy forbids it (only the MCP .env files get them).
+ARMIS_CREDENTIALS_IN_ENV="${ARMIS_CREDENTIALS_IN_ENV:-1}"
+
+# TLS inspection: the corporate root CA, a PEM or DER file. It is trusted in the
+# System keychain as root, otherwise in the user's login keychain; macOS asks a
+# person to approve either, so an MDM run with nobody at the Mac reports that
+# the CA must come from an MDM certificate profile. Empty: a root that this Mac
+# already trusts and that is not one of Apple's, found on the Armis API's TLS
+# chain. Either way PIP_CERT, SSL_CERT_FILE and REQUESTS_CA_BUNDLE name
+# ~/.armis/ca-bundle.pem (the public CAs plus that root) and NODE_EXTRA_CA_CERTS
+# names ~/.armis/corporate-ca.pem, in the managed shell profile block.
+# ARMIS_API_URL is passed on to every armis-cli command run here, and is not saved.
+ARMIS_CA_FILE="${ARMIS_CA_FILE:-}"
 # ---- CONFIG END ------------------------------------------------------------
 
-SCRIPT_VERSION="1.0.0"
-MIN_CLI_VERSION="1.27.0"
+SCRIPT_VERSION="2.0.0"
+# --agent-hooks, ~/.armis/network.env, VS Code Insiders, Zed's settings path,
+# pinned plugin downloads without the GitHub API, and a plugin venv that Claude
+# Code keeps instead of rebuilding.
+MIN_CLI_VERSION="1.30.0"
 MARK_BEGIN="# >>> armis-cli (managed) >>>"
 MARK_END="# <<< armis-cli (managed) <<<"
 REPO="ArmisSecurity/armis-cli"
 # Fixed so MDM runs do not depend on the caller's PATH. ARMIS_SAFE_PATH exists for tests.
 SAFE_PATH="${ARMIS_SAFE_PATH:-/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 SERVER_KEY="armis-appsec"
-ALL_CLIENTS="cursor vscode copilot codex claude antigravity junie"
+NETWORK_ENV_MARK="# managed by armis enterprise-setup"
+CREDS_ENV_NAME="credentials.env"
+CA_BUNDLE_NAME="ca-bundle.pem"
+CORP_CA_NAME="corporate-ca.pem"
+SYSTEM_KEYCHAIN="/Library/Keychains/System.keychain"
+# ARMIS_SECURITY and ARMIS_PUBLIC_CA_FILE exist for tests.
+SECURITY="${ARMIS_SECURITY:-/usr/bin/security}"
+PUBLIC_CA_FILE="${ARMIS_PUBLIC_CA_FILE:-/etc/ssl/cert.pem}"
+PYTHON_BUILD="cpython-3.12.16+20261210"
+PYTHON_RELEASE_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261210"
+PYTHON_SHA256_AARCH64="5cf66ad0310b94fa116a65da2074c859d5160f3b144c71cc8aa9beb2b4a995e3"
+PYTHON_SHA256_X86_64="be3d08cf51dbb03e428e7a15109b880228d7260d613a4b1c831fae54e12db191"
+PYTHON_MARK=".installed-by-armis-enterprise-setup"
+# ARMIS_JSC and ARMIS_SANDBOX_EXEC exist for tests.
+JSC="${ARMIS_JSC:-/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc}"
+SANDBOX_EXEC="${ARMIS_SANDBOX_EXEC:-/usr/bin/sandbox-exec}"
+ALL_CLIENTS="cursor vscode vscode-insiders copilot codex claude antigravity junie windsurf zed cline amazonq continue roocode claude-desktop"
 VALID_NAMES="$ALL_CLIENTS jetbrains hook"
 # Variables passed through sudo to the user's armis-cli commands. Credentials
 # travel only this way, never as arguments.
-PRESERVE_ENV="ARMIS_CLIENT_ID,ARMIS_CLIENT_SECRET,ARMIS_TENANT_ID,ARMIS_REGION,ARMIS_API_URL,ARMIS_DEFAULT_AUTH_METHOD,ARMIS_MCP_VERSION,HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,NO_PROXY,no_proxy,SSL_CERT_FILE"
+PRESERVE_ENV="ARMIS_CLIENT_ID,ARMIS_CLIENT_SECRET,ARMIS_TENANT_ID,ARMIS_REGION,ARMIS_API_URL,ARMIS_DEFAULT_AUTH_METHOD,ARMIS_MCP_VERSION,ARMIS_AGENT_HOOKS,ARMIS_NO_UPDATE_CHECK,HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,NO_PROXY,no_proxy,SSL_CERT_FILE"
 
 DRY_RUN=0
 DO_UNINSTALL=0
@@ -150,6 +208,15 @@ USERS=""
 NO_PYTHON_USERS=""
 # Users for whom `armis-cli install` did not run, so there is nothing for mcp doctor to check.
 NO_MCP_USERS=""
+# The proxy this run uses and saves: its URL, where it came from, and NO_PROXY.
+PROXY_URL=""
+PROXY_SOURCE="none"
+PROXY_NO_PROXY=""
+HTTP_ONLY_PROXY=""
+# Proxies found reachable or not this run, as host:port words.
+PROXY_UP=""
+PROXY_DOWN=""
+PAC_CHOICE=""
 
 # ---- logging and results ---------------------------------------------------
 
@@ -304,7 +371,7 @@ as_user() {
     local user=$1 home=$2 creds=$3 gui=$4 uid upath
     shift 4
     uid=$(id -u "$user" 2>/dev/null) || return 127
-    upath="$SAFE_PATH:$home/.local/bin"
+    upath="$SAFE_PATH:$home/.local/bin:$home/.armis/python/bin"
     if [ -n "$ARMIS_EXTRA_PATH" ]; then upath="$ARMIS_EXTRA_PATH:$upath"; fi
     if [ -n "$CLI_BIN" ]; then upath="$upath:$(dirname "$CLI_BIN")"; fi
     (
@@ -483,11 +550,19 @@ client_label() {
     case $1 in
         cursor) echo "Cursor" ;;
         vscode) echo "VS Code" ;;
+        vscode-insiders) echo "VS Code Insiders" ;;
         copilot) echo "Copilot CLI" ;;
         codex) echo "Codex CLI" ;;
         claude) echo "Claude Code" ;;
         antigravity) echo "Antigravity" ;;
         junie) echo "Junie" ;;
+        windsurf) echo "Windsurf" ;;
+        zed) echo "Zed" ;;
+        cline) echo "Cline" ;;
+        amazonq) echo "Amazon Q" ;;
+        continue) echo "Continue" ;;
+        roocode) echo "Roo Code" ;;
+        claude-desktop) echo "Claude Desktop" ;;
     esac
 }
 
@@ -498,21 +573,35 @@ client_from_doctor() { # client_from_doctor LABEL
     done
 }
 
-client_detect_dir() { # client HOME: directory whose presence means "installed"
+# client_detect_dir CLIENT HOME: the directory whose presence means
+# "installed". For the editors armis-cli detects itself this is the directory
+# of the MCP config it writes, as armis-cli checks.
+client_detect_dir() {
+    local as="$2/Library/Application Support"
     case $1 in
         cursor) echo "$2/.cursor" ;;
-        vscode) echo "$2/Library/Application Support/Code/User" ;;
+        vscode) echo "$as/Code/User" ;;
+        vscode-insiders) echo "$as/Code - Insiders/User" ;;
         copilot) echo "$2/.copilot" ;;
         codex) echo "$2/.codex" ;;
         claude) echo "$2/.claude" ;;
         antigravity) echo "$2/.gemini/config" ;;
         junie) echo "$2/.junie/mcp" ;;
+        windsurf) echo "$2/.codeium/windsurf" ;;
+        zed) echo "$2/.config/zed" ;;
+        cline) echo "$2/.cline/data/settings" ;;
+        amazonq) echo "$2/.aws/amazonq" ;;
+        continue) echo "$2/.continue" ;;
+        roocode) echo "$as/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings" ;;
+        claude-desktop) echo "$as/Claude" ;;
     esac
 }
 
 # client_files CLIENT HOME: lines of "kind|path|topkey". Kinds: json (parsed
-# before and after), toml (backed up only). topkey names the object holding servers.
+# before and after), toml and yaml (backed up only). topkey names the object
+# holding servers.
 client_files() {
+    local as="$2/Library/Application Support"
     case $1 in
         cursor) printf 'json|%s|mcpServers\njson|%s|\n' "$2/.cursor/mcp.json" "$2/.cursor/hooks.json" ;;
         vscode) printf 'json|%s|servers\n' "$2/Library/Application Support/Code/User/mcp.json" ;;
@@ -522,6 +611,15 @@ client_files() {
             "$2/.claude/plugins/installed_plugins.json" "$2/.claude/plugins/known_marketplaces.json" ;;
         antigravity) printf 'json|%s|mcpServers\n' "$2/.gemini/config/mcp_config.json" ;;
         junie) printf 'json|%s|mcpServers\n' "$2/.junie/mcp/mcp.json" ;;
+        vscode-insiders) printf 'json|%s|servers\n' "$as/Code - Insiders/User/mcp.json" ;;
+        windsurf) printf 'json|%s|mcpServers\n' "$2/.codeium/windsurf/mcp_config.json" ;;
+        zed) printf 'json|%s|context_servers\n' "$2/.config/zed/settings.json" ;;
+        cline) printf 'json|%s|mcpServers\njson|%s|\n' "$2/.cline/data/settings/cline_mcp_settings.json" \
+            "$as/Code/User/globalStorage/saoudrizwan.claude-dev/hooks.json" ;;
+        amazonq) printf 'json|%s|mcpServers\n' "$2/.aws/amazonq/mcp.json" ;;
+        continue) printf 'yaml|%s|\n' "$2/.continue/config.yaml" ;;
+        roocode) printf 'json|%s|mcpServers\n' "$as/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json" ;;
+        claude-desktop) printf 'json|%s|mcpServers\n' "$as/Claude/claude_desktop_config.json" ;;
     esac
 }
 
@@ -530,7 +628,11 @@ is_running() { # is_running CLIENT USER
     uid=$(id -u "$2" 2>/dev/null) || return 1
     case $1 in
         cursor) pgrep -f -u "$uid" "Cursor.app/Contents/MacOS" >/dev/null 2>&1 ;;
-        vscode) pgrep -f -u "$uid" "Visual Studio Code.app/Contents/MacOS" >/dev/null 2>&1 ;;
+        vscode | cline | roocode | continue) pgrep -f -u "$uid" "Visual Studio Code.app/Contents/MacOS" >/dev/null 2>&1 ;;
+        vscode-insiders) pgrep -f -u "$uid" "Visual Studio Code - Insiders.app/Contents/MacOS" >/dev/null 2>&1 ;;
+        windsurf) pgrep -f -u "$uid" "Windsurf.app/Contents/MacOS" >/dev/null 2>&1 ;;
+        zed) pgrep -f -u "$uid" "Zed.app/Contents/MacOS" >/dev/null 2>&1 ;;
+        claude-desktop) pgrep -f -u "$uid" "Claude.app/Contents/MacOS" >/dev/null 2>&1 ;;
         antigravity) pgrep -f -u "$uid" "Antigravity.app/Contents/MacOS" >/dev/null 2>&1 ;;
         claude) pgrep -x -u "$uid" claude >/dev/null 2>&1 ;;
         codex) pgrep -x -u "$uid" codex >/dev/null 2>&1 ;;
@@ -636,17 +738,6 @@ fatal() { # fatal CODE MESSAGE
     finish
 }
 
-probe() { # probe URL: prints the HTTP status, 000 if unreachable
-    local code
-    if [ -n "${SSL_CERT_FILE:-}" ]; then
-        code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 \
-            --cacert "$SSL_CERT_FILE" "$1" 2>/dev/null) || code=000
-    else
-        code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "$1" 2>/dev/null) || code=000
-    fi
-    printf '%s' "${code:-000}"
-}
-
 api_base() {
     if [ -n "${ARMIS_API_URL:-}" ]; then
         printf '%s' "$ARMIS_API_URL"
@@ -694,17 +785,629 @@ stage_preflight() {
         fatal 3 "$dir is not writable by $(id -un)"
     fi
 
-    for url in "$(api_base)" "https://github.com/$REPO/releases"; do
-        code=$(probe "$url")
-        if [ "$code" = 000 ]; then
-            fatal 3 "cannot reach $url (check the network, HTTPS_PROXY and SSL_CERT_FILE)"
-        fi
-        vlog "reachable: $url ($code)"
-    done
-    if [ -z "$ARMIS_INSTALLER_URL" ]; then
-        code=$(probe "https://raw.githubusercontent.com")
-        [ "$code" != 000 ] || fatal 3 "cannot reach https://raw.githubusercontent.com (set ARMIS_INSTALLER_URL to an internal mirror)"
+    resolve_proxy
+    import_corporate_ca
+    check_hosts
+    fetch_chain_top
+    find_corporate_root "$SYSTEM_KEYCHAIN" "$CA_DIR"
+}
+
+# ---- proxy and network --------------------------------------------------------
+
+# mask_url URL: URL with any user:password@ replaced by ***@.
+mask_url() { printf '%s' "$1" | sed -E 's#://[^/@]*@#://***@#'; }
+
+# setup_hosts: the hosts this setup and the tools it installs connect to, one
+# "name|url|required" per line. A required host that fails stops the run.
+# The armis-cli download hosts are required only when armis-cli has to be
+# downloaded.
+setup_hosts() {
+    local download=0
+    if [ "$ARMIS_CLI_VERSION" = latest ] || ! cli_version_ok; then download=1; fi
+    printf 'Armis API|%s|1\n' "$(api_base)"
+    printf 'GitHub releases|https://github.com/%s/releases|%s\n' "$REPO" "$download"
+    printf 'GitHub release downloads|https://release-assets.githubusercontent.com|0\n'
+    [ -n "$ARMIS_INSTALLER_URL" ] || printf 'GitHub raw files|https://raw.githubusercontent.com|%s\n' "$download"
+    printf 'MCP server download|https://codeload.github.com|0\n'
+    printf 'Python packages|https://pypi.org/simple/|0\n'
+    printf 'Python package files|https://files.pythonhosted.org|0\n'
+    printf 'Scan uploads (S3)|https://s3.amazonaws.com|0\n'
+}
+
+host_of() { local h=${1#*://}; h=${h%%/*}; printf '%s' "${h%%:*}"; }
+
+# scutil_value KEY: a scalar from `scutil --proxy`.
+scutil_value() { awk -v k="$1" '$1 == k && $2 == ":" { print $3; exit }' "$WORK/scutil-proxy"; }
+
+# scutil_exceptions: the bypass list as NO_PROXY entries (*.corp becomes .corp;
+# partial IP ranges such as 169.254/16 cannot be expressed and are left out).
+scutil_exceptions() {
+    awk '/ExceptionsList : <array>/ { on = 1; next } on && /}/ { on = 0 } on && $2 == ":" { print $3 }' "$WORK/scutil-proxy" |
+        sed -e 's/^\*\./\./' | grep -Ev '/|\*' | paste -sd, -
+}
+
+# PAC_JS evaluates a PAC file for a list of hosts and prints "host<TAB>result".
+# It runs in jsc, which has no ObjC bridge. The jsc shell functions are removed
+# before the PAC runs, but jsc has more ways to reach files (a new realm has
+# them all again), so eval_pac also runs it under PAC_SANDBOX. dnsResolve
+# answers only for the hosts given (host=ip arguments); myIpAddress is passed in.
+# shellcheck disable=SC2016 # JavaScript
+PAC_JS='var args = arguments, pacText = readFile(args[0]), myIp = args[1], ips = {}, hosts = [], emit = print, i;
+for (i = 2; i < args.length; i++) {
+    var kv = args[i].split("=");
+    hosts.push(kv[0]);
+    if (kv[1]) ips[kv[0]] = kv[1];
+}
+["readFile", "writeFile", "read", "load", "loadString", "run", "runString", "readline", "print", "printErr", "debug", "describe", "describeArray", "$", "$262", "createGlobalObject", "evalScript", "detachArrayBuffer", "setTimeout", "gc", "fullGC", "edenGC", "jscOptions", "callerSourceOrigin", "quit", "abort"].forEach(function (n) {
+    try { globalThis[n] = undefined; } catch (e) {}
+});
+function isPlainHostName(h) { return h.indexOf(".") < 0; }
+function dnsDomainIs(h, d) { return h.length >= d.length && h.substring(h.length - d.length) === d; }
+function localHostOrDomainIs(h, hd) { return h === hd || hd.lastIndexOf(h + ".", 0) === 0; }
+function isValidIpAddress(a) { return /^\d{1,3}(\.\d{1,3}){3}$/.test(a); }
+function dnsResolve(h) { return isValidIpAddress(h) ? h : (ips[h] || null); }
+function isResolvable(h) { return dnsResolve(h) !== null || hosts.indexOf(h) >= 0; }
+function myIpAddress() { return myIp; }
+function dnsDomainLevels(h) { return h.split(".").length - 1; }
+function convertAddr(a) { var b = a.split("."); return ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0; }
+function isInNet(h, pat, mask) {
+    var a = dnsResolve(h);
+    if (!a || !isValidIpAddress(pat) || !isValidIpAddress(mask)) return false;
+    return (convertAddr(a) & convertAddr(mask)) >>> 0 === (convertAddr(pat) & convertAddr(mask)) >>> 0;
+}
+function shExpMatch(s, p) {
+    return new RegExp("^" + p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(s);
+}
+function weekdayRange() { return true; }
+function dateRange() { return true; }
+function timeRange() { return true; }
+function alert() {}
+(0, eval)(pacText);
+hosts.forEach(function (h) { emit(h + "\t" + String(FindProxyForURL("https://" + h + "/", h))); });'
+
+# PAC_SANDBOX: the sandbox-exec profile jsc runs the PAC file in. No network,
+# no writes, and reads only of the system and of the WORK directory.
+PAC_SANDBOX='(version 1)
+(allow default)
+(deny network*)
+(deny file-write* (require-not (literal "/dev/null")))
+(deny file-read-data (require-not (require-any (literal "/") (literal "/private") (literal "/private/tmp")
+    (subpath "/System") (subpath "/usr") (subpath "/private/var/db") (subpath "/dev") (subpath (param "WORK")))))'
+
+my_ip() {
+    local ifc ip
+    ifc=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
+    [ -z "$ifc" ] || ip=$(ipconfig getifaddr "$ifc" 2>/dev/null)
+    printf '%s' "${ip:-127.0.0.1}"
+}
+
+resolve_ipv4() { dscacheutil -q host -a name "$1" 2>/dev/null | awk '$1 == "ip_address:" { print $2; exit }'; }
+
+# eval_pac URL: run the PAC file at URL for the setup hosts into $WORK/pac.out.
+eval_pac() {
+    local url=$1 h args=""
+    case $url in http://* | https://* | file://*) ;; *) PAC_ERR="unsupported PAC URL $url"; return 1 ;; esac
+    # The PAC file is usually served inside the network, so it is fetched directly.
+    if ! curl -fsSL --noproxy '*' --connect-timeout 10 --max-time 20 --max-filesize 1048576 \
+        -o "$WORK/proxy.pac" "$url" 2> "$WORK/pac.err"; then
+        PAC_ERR="could not download $url: $(tail -n 1 "$WORK/pac.err")"
+        return 1
     fi
+    chmod 644 "$WORK/proxy.pac"
+    printf '%s' "$PAC_JS" > "$WORK/pac.js"
+    chmod 644 "$WORK/pac.js"
+    for h in $(setup_hosts | while IFS='|' read -r _ u _; do host_of "$u"; echo; done | sort -u); do
+        args="$args $h=$(resolve_ipv4 "$h")"
+    done
+    if [ ! -x "$JSC" ]; then PAC_ERR="$JSC is missing"; return 1; fi
+    local runner="" work
+    [ "$IS_ROOT" -eq 0 ] || runner="sudo -n -u nobody"
+    work=$(cd "$WORK" && pwd -P)
+    printf '%s\n' "$PAC_SANDBOX" > "$WORK/pac.sb"
+    chmod 644 "$WORK/pac.sb"
+    if "$SANDBOX_EXEC" -f "$WORK/pac.sb" -D "WORK=$work" /usr/bin/true 2> /dev/null; then
+        runner="$runner $SANDBOX_EXEC -f $WORK/pac.sb -D WORK=$work"
+    elif [ "$IS_ROOT" -eq 1 ]; then
+        warn "cannot sandbox the PAC file (this script already runs in a sandbox); it is evaluated as nobody"
+    else
+        PAC_ERR="cannot sandbox the PAC file at $url (this script already runs in a sandbox)"
+        return 1
+    fi
+    # shellcheck disable=SC2086 # runner and args are word lists
+    if ! with_timeout 15 $runner "$JSC" "$WORK/pac.js" -- "$WORK/proxy.pac" "$(my_ip)" $args > "$WORK/pac.out" 2> "$WORK/pac.err" \
+        || [ ! -s "$WORK/pac.out" ]; then
+        PAC_ERR="the PAC file at $url could not be evaluated: $(head -n 1 "$WORK/pac.err")"
+        return 1
+    fi
+}
+
+# proxy_reachable URL: whether a TCP connection to the proxy at URL opens.
+# Answers are cached for the run.
+proxy_reachable() {
+    local hp=${1#*://} host port
+    hp=${hp##*@}
+    host=${hp%%:*}
+    port=${hp##*:}
+    [ "$port" != "$hp" ] || port=80
+    case " $PROXY_UP " in *" $host:$port "*) return 0 ;; esac
+    case " $PROXY_DOWN " in *" $host:$port "*) return 1 ;; esac
+    if nc -z -G 3 "$host" "$port" >/dev/null 2>&1; then
+        PROXY_UP="$PROXY_UP $host:$port"
+        return 0
+    fi
+    PROXY_DOWN="$PROXY_DOWN $host:$port"
+    return 1
+}
+
+# pac_choice RESULT: set PAC_CHOICE to the proxy URL to use for one
+# FindProxyForURL answer, or to DIRECT: the first entry that is DIRECT or a
+# reachable HTTP(S) proxy. When
+# no proxy listed can be reached, the first one (so the network check names
+# the problem). SOCKS entries are skipped; a list of only those fails.
+pac_choice() {
+    local entry url fallback=""
+    local IFS=';'
+    for entry in $1; do
+        entry=$(printf '%s' "$entry" | awk '{ $1 = $1; print }')
+        case $entry in
+            DIRECT) PAC_CHOICE=DIRECT; return 0 ;;
+            "PROXY "* | "HTTP "*) url="http://${entry#* }" ;;
+            "HTTPS "*) url="https://${entry#* }" ;;
+            *) continue ;;
+        esac
+        if proxy_reachable "$url"; then PAC_CHOICE=$url; return 0; fi
+        [ -n "$fallback" ] || fallback=$url
+    done
+    PAC_CHOICE=$fallback
+    [ -n "$fallback" ]
+}
+
+# proxy_from_pac URL: set PROXY_URL and PROXY_NO_PROXY from the PAC file's
+# answer for each setup host. armis-cli and the MCP server take one proxy: when
+# the PAC file names several, the Armis API's is used for every host, and the
+# network check shows which hosts it cannot reach. Stops the run when the
+# answers cannot be turned into a proxy.
+proxy_from_pac() {
+    local host result proxies="" direct="" n chosen="" api_host
+    api_host=$(host_of "$(api_base)")
+    PAC_ERR=""
+    eval_pac "$1" || fatal 3 "$PAC_ERR; set ARMIS_PROXY to the proxy to use (or none)"
+    while IFS=$'\t' read -r host result; do
+        [ -n "$host" ] || continue
+        pac_choice "$result" \
+            || fatal 3 "the PAC file answers '$result' for $host, which armis-cli cannot use; set ARMIS_PROXY to an HTTP proxy (or none)"
+        case $PAC_CHOICE in
+            DIRECT) direct="${direct:+$direct,}$host" ;;
+            *)
+                proxies="$proxies $PAC_CHOICE"
+                if [ "$host" = "$api_host" ] || [ -z "$chosen" ]; then chosen=$PAC_CHOICE; fi ;;
+        esac
+        vlog "PAC: $host -> $result (using $PAC_CHOICE)"
+    done < "$WORK/pac.out"
+    # shellcheck disable=SC2086 # one proxy per word
+    proxies=$(printf '%s\n' $proxies | sort -u | sed '/^$/d')
+    n=$(printf '%s' "$proxies" | grep -c .)
+    if [ "$n" -gt 1 ]; then
+        warn "the PAC file sends the setup hosts through different proxies ($(printf '%s' "$proxies" | paste -sd, -)); armis-cli and the MCP server take one, so $chosen is used for all of them. Set ARMIS_PROXY to choose another"
+        proxies=$chosen
+    fi
+    PROXY_URL=$proxies
+    [ -z "$PROXY_URL" ] || PROXY_NO_PROXY=$direct
+}
+
+# wpad_candidates: the PAC URLs proxy auto-discovery tries: the DHCP answer
+# (option 252), then wpad.<domain> for each DNS search domain and its parents.
+# It stops at the organisation's domain: never wpad.<tld>, nor a ccTLD's
+# shared level such as ac.il or co.uk, which anyone can register under.
+wpad_candidates() {
+    local ifc d
+    ifc=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
+    [ -z "$ifc" ] || ipconfig getoption "$ifc" 252 2>/dev/null | awk 'NF { print $1; exit }'
+    scutil --dns 2>/dev/null |
+        awk '$1 == "search" && $2 ~ /^domain/ { print $NF } $1 == "domain" && $2 == ":" { print $3 }' |
+        grep -Ev '(^|\.)(arpa|local)$' | awk '!seen[$0]++' |
+        while read -r d; do
+            while :; do
+                case $d in *.*) ;; *) break ;; esac
+                printf 'http://wpad.%s/wpad.dat\n' "$d"
+                d=${d#*.}
+                case $d in *.*) ;; *) break ;; esac
+                ! matches "$d" '^(ac|co|com|edu|gov|net|org|or|ne|go)\.[a-z]{2}$' || break
+            done
+        done | awk '!seen[$0]++'
+}
+
+# discover_wpad: print the first auto-discovery URL that serves a PAC file.
+discover_wpad() {
+    local url
+    for url in $(wpad_candidates); do
+        vlog "WPAD: trying $url"
+        if curl -fsS --noproxy '*' --connect-timeout 3 --max-time 5 --max-filesize 1048576 \
+            -o "$WORK/wpad.pac" "$url" 2>/dev/null && grep -q FindProxyForURL "$WORK/wpad.pac"; then
+            printf '%s' "$url"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# resolve_proxy: decide the proxy (explicit, environment, PAC or static system
+# proxy) and export it so curl and armis-cli use it during this run.
+resolve_proxy() {
+    local pac host port
+    if [ "$ARMIS_PROXY" = none ]; then
+        unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy
+        PROXY_SOURCE=none
+    elif [ -n "$ARMIS_PROXY" ]; then
+        PROXY_URL=$ARMIS_PROXY
+        PROXY_SOURCE=ARMIS_PROXY
+        PROXY_NO_PROXY=${NO_PROXY:-${no_proxy:-}}
+    elif [ -n "${HTTPS_PROXY:-${https_proxy:-}}" ]; then
+        PROXY_URL=${HTTPS_PROXY:-${https_proxy:-}}
+        PROXY_SOURCE=HTTPS_PROXY
+        PROXY_NO_PROXY=${NO_PROXY:-${no_proxy:-}}
+    else
+        scutil --proxy > "$WORK/scutil-proxy" 2>/dev/null || : > "$WORK/scutil-proxy"
+        pac=""
+        [ "$(scutil_value ProxyAutoConfigEnable)" != 1 ] || pac=$(scutil_value ProxyAutoConfigURLString)
+        if [ -n "$pac" ]; then
+            proxy_from_pac "$pac"
+            PROXY_SOURCE="PAC file $pac"
+        elif [ "$(scutil_value HTTPSEnable)" = 1 ]; then
+            host=$(scutil_value HTTPSProxy)
+            port=$(scutil_value HTTPSPort)
+            if [ -n "$host" ]; then
+                PROXY_URL="http://$host:${port:-80}"
+                PROXY_SOURCE="macOS proxy settings"
+                PROXY_NO_PROXY=$(scutil_exceptions)
+            fi
+        elif [ "$(scutil_value ProxyAutoDiscoveryEnable)" = 1 ]; then
+            if pac=$(discover_wpad); then
+                proxy_from_pac "$pac"
+                PROXY_SOURCE="WPAD $pac"
+            else
+                warn "macOS proxy auto-discovery (WPAD) is on, but no PAC file was found through DHCP or wpad.<domain>; set ARMIS_PROXY if the network needs a proxy"
+            fi
+        elif [ "$(scutil_value HTTPEnable)" = 1 ] && [ -n "$(scutil_value HTTPProxy)" ]; then
+            # macOS sends HTTPS direct when only the Web (HTTP) proxy is set.
+            HTTP_ONLY_PROXY="http://$(scutil_value HTTPProxy):$(scutil_value HTTPPort)"
+            HTTP_ONLY_PROXY=${HTTP_ONLY_PROXY%:}
+            warn "macOS has a Web (HTTP) proxy, $HTTP_ONLY_PROXY, but no Secure Web (HTTPS) proxy, so HTTPS connects directly; if that proxy also carries HTTPS, set ARMIS_PROXY=$HTTP_ONLY_PROXY"
+        fi
+    fi
+    if [ -z "$PROXY_URL" ]; then
+        log "proxy: none (direct connection)"
+        return 0
+    fi
+    case $PROXY_URL in *://*) ;; *) PROXY_URL="http://$PROXY_URL" ;; esac
+    matches "$PROXY_URL" '^https?://([^/@[:space:]]+@)?[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$' \
+        || fatal 3 "the proxy '$(mask_url "$PROXY_URL")' from $PROXY_SOURCE is not an http(s)://host:port URL"
+    PROXY_URL=${PROXY_URL%/}
+    if [ -n "$ARMIS_NO_PROXY" ]; then PROXY_NO_PROXY="${PROXY_NO_PROXY:+$PROXY_NO_PROXY,}$ARMIS_NO_PROXY"; fi
+    case ",$PROXY_NO_PROXY," in *,localhost,*) ;; *) PROXY_NO_PROXY="${PROXY_NO_PROXY:+$PROXY_NO_PROXY,}localhost,127.0.0.1" ;; esac
+    export HTTPS_PROXY="$PROXY_URL" HTTP_PROXY="$PROXY_URL" NO_PROXY="$PROXY_NO_PROXY"
+    unset https_proxy http_proxy no_proxy
+    log "proxy: $(mask_url "$PROXY_URL") from $PROXY_SOURCE (NO_PROXY=$PROXY_NO_PROXY)"
+}
+
+# cert_issuer URL: who issued the certificate URL presents, read without verifying it.
+cert_issuer() {
+    curl -sS -k -o /dev/null -w '%{certs}' --connect-timeout 10 --max-time 20 "$1" 2>/dev/null |
+        awk -F'Issuer:' 'NF > 1 { print $2; exit }' | sed -E 's/.*CN ?= ?//; s/,.*//'
+}
+
+# proxy_signin_problem NAME HOST: what to do about a 407, by the sign-in
+# schemes the proxy offers (Proxy-Authenticate in $WORK/curl.headers).
+# armis-cli, pip and the MCP server can send Basic credentials from the proxy URL only.
+proxy_signin_problem() {
+    local name=$1 host=$2 schemes
+    schemes=$(awk 'tolower($1) == "proxy-authenticate:" { print $2 }' "$WORK/curl.headers" 2>/dev/null | tr -d '\r' | sort -u | paste -sd, -)
+    case $PROXY_URL in
+        *://*@*)
+            echo "the proxy rejected the user name and password in the proxy URL (HTTP 407) for $name; check them, or ask IT to allow $host without proxy sign-in"
+            return ;;
+    esac
+    case ",$(printf '%s' "$schemes" | tr '[:upper:]' '[:lower:]')," in
+        *,basic,*)
+            echo "the proxy asks for a user name and password (HTTP 407, Basic) for $name. Set ARMIS_PROXY=http://USER:PASSWORD@<proxy>:<port> (a service account: it is saved in each developer's ~/.armis/network.env, mode 0600), or ask IT to allow $host without proxy sign-in" ;;
+        *)
+            echo "the proxy asks for a sign-in (HTTP 407: $(signin_names "$schemes")) for $name, which armis-cli and the MCP server cannot answer. Ask IT to allow $host without proxy sign-in, or run $(signin_helper "$schemes") on the Mac and set ARMIS_PROXY to it" ;;
+    esac
+}
+
+# signin_names SCHEMES: "NTLM or Negotiate (Kerberos)" from "NTLM,Negotiate".
+signin_names() {
+    [ -n "$1" ] || { printf 'no scheme named'; return; }
+    printf '%s' "$1" | sed -e 's/Negotiate/Negotiate (Kerberos)/' -e 's/,/ or /g'
+}
+
+# signin_helper SCHEMES: the local proxy that can answer them on macOS. Px's
+# macOS build has no NTLM, and cntlm has no Kerberos.
+signin_helper() {
+    case ",$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')," in
+        *,ntlm,*) printf 'cntlm (brew install cntlm) with a domain account' ;;
+        *,negotiate,* | *,kerberos,*) printf "Px (pip install px-proxy) with the Mac's Kerberos ticket" ;;
+        *) printf 'a local signing-in proxy (cntlm for NTLM, Px for Kerberos)' ;;
+    esac
+}
+
+# diagnose_host NAME URL: empty if URL answers through the proxy settings in use,
+# else a one-line explanation.
+diagnose_host() {
+    local name=$1 url=$2 res rc code connect ctype issuer via=""
+    [ -z "$PROXY_URL" ] || via=" through the proxy $(mask_url "$PROXY_URL")"
+    if [ -n "${SSL_CERT_FILE:-}" ]; then
+        res=$(curl -sS -o /dev/null -D "$WORK/curl.headers" -w '%{http_code}|%{http_connect}|%{content_type}' --connect-timeout 10 --max-time 20 \
+            --cacert "$SSL_CERT_FILE" "$url" 2> "$WORK/curl.err")
+    else
+        res=$(curl -sS -o /dev/null -D "$WORK/curl.headers" -w '%{http_code}|%{http_connect}|%{content_type}' --connect-timeout 10 --max-time 20 \
+            "$url" 2> "$WORK/curl.err")
+    fi
+    rc=$?
+    IFS='|' read -r code connect ctype <<< "$res"
+    if [ "$connect" = 407 ] || [ "$code" = 407 ]; then
+        proxy_signin_problem "$name" "$(host_of "$url")"
+        return
+    fi
+    case $rc in
+        0)
+            case $code:$ctype in
+                403:text/html*) echo "$name answered HTTP 403 with a web page$via, which usually means a proxy or firewall blocks $(host_of "$url"); ask IT to allow it" ;;
+            esac
+            return ;;
+        35 | 51 | 58 | 60 | 77 | 83 | 90 | 91)
+            issuer=$(cert_issuer "$url")
+            echo "the TLS certificate for $(host_of "$url") is issued by \"${issuer:-unknown}\", which this Mac does not trust$via. If that is your TLS-inspecting proxy, set ARMIS_CA_FILE to its root CA, or ask IT to deploy it to the macOS Keychain" ;;
+        5) echo "cannot resolve the proxy host in $(mask_url "$PROXY_URL"); check ARMIS_PROXY or the macOS proxy settings" ;;
+        6) echo "cannot resolve $(host_of "$url") (DNS)$via" ;;
+        7) echo "cannot connect to $(host_of "$url")$via: refused or no route; a firewall may block it${HTTP_ONLY_PROXY:+ (macOS has only a Web (HTTP) proxy, $HTTP_ONLY_PROXY: if it also carries HTTPS, set ARMIS_PROXY=$HTTP_ONLY_PROXY)}" ;;
+        28)
+            if grep -q 'SSL connection timeout' "$WORK/curl.err"; then
+                echo "the TLS handshake with $(host_of "$url") timed out$via; a TLS-inspecting proxy or firewall may be holding it. Ask IT to allow $(host_of "$url")"
+            else
+                echo "connecting to $(host_of "$url") timed out$via; a firewall may be dropping the connection"
+            fi ;;
+        56) echo "the proxy refused the connection to $(host_of "$url") (HTTP ${connect:-?}); ask IT to allow it" ;;
+        *) echo "cannot reach $url$via (curl exit $rc: $(tail -n 1 "$WORK/curl.err"))" ;;
+    esac
+}
+
+# check_hosts: test every setup host the way the installed tools will reach
+# it. Failures are reported per host; a required host that fails stops the run.
+check_hosts() {
+    local name url required problem stop=""
+    while IFS='|' read -r name url required; do
+        [ -n "$name" ] || continue
+        problem=$(diagnose_host "$name" "$url")
+        if [ -z "$problem" ]; then
+            vlog "reachable: $url"
+            continue
+        fi
+        warn "$problem"
+        if [ "$required" = 1 ]; then
+            rec "-" "network: $name" installed fail
+            stop="${stop:+$stop, }$name"
+        else
+            rec "-" "network: $name" installed warn
+        fi
+        rec "-" "network: $name" action "$problem"
+    done <<< "$(setup_hosts)"
+    if [ -n "$stop" ]; then
+        case $stop in *"GitHub raw files"*) stop="$stop (ARMIS_INSTALLER_URL can point to an internal copy of the installer)" ;; esac
+        fatal 3 "cannot continue without $stop; see the network rows"
+    fi
+}
+
+# write_network_env USER HOME: save the proxy in ~/.armis/network.env. A file
+# this script wrote earlier is removed only with ARMIS_PROXY=none: a PAC file
+# answers DIRECT off site, and a re-run there must not drop the office proxy.
+write_network_env() {
+    local user=$1 home=$2 f="$2/.armis/network.env" content
+    if [ -z "$PROXY_URL" ]; then
+        if [ -f "$f" ] && grep -qxF "$NETWORK_ENV_MARK" "$f"; then
+            if [ "$ARMIS_PROXY" != none ]; then
+                log "[$user] kept $f: no proxy found on this network; set ARMIS_PROXY=none to remove it"
+                return 0
+            fi
+            if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $f"; return 0; fi
+            as_user "$user" "$home" 0 0 /bin/rm -f "$f" && log "[$user] removed $f (ARMIS_PROXY=none)"
+        fi
+        return 0
+    fi
+    content="$NETWORK_ENV_MARK
+# Proxy for armis-cli and the Armis MCP server, from $PROXY_SOURCE.
+# They use it only while it can be reached, and connect directly otherwise.
+HTTPS_PROXY=$PROXY_URL
+HTTP_PROXY=$PROXY_URL
+NO_PROXY=$PROXY_NO_PROXY"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "[dry-run] would write $f (HTTPS_PROXY=$(mask_url "$PROXY_URL"))"
+        return 0
+    fi
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    if as_user "$user" "$home" 0 0 /bin/sh -c 'umask 077; mkdir -p "$(dirname "$1")" && printf "%s\n" "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"' sh "$f" "$content"; then
+        rec "$user" network-env installed ok
+    else
+        rec "$user" network-env installed warn
+        rec "$user" network-env action "could not write $f; armis-cli and the MCP server will not use the proxy"
+    fi
+}
+
+remove_network_env() { # remove_network_env USER HOME
+    local f="$2/.armis/network.env"
+    [ -f "$f" ] && grep -qxF "$NETWORK_ENV_MARK" "$f" || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $f"; return 0; fi
+    as_user "$1" "$2" 0 0 /bin/rm -f "$f"
+}
+
+# ---- corporate root CA --------------------------------------------------------
+
+# CA_DIR holds the corporate roots this run knows (ARMIS_CA_FILE, and a root
+# found in the System keychain), one PEM file each, named by SHA-1 fingerprint.
+
+cert_cn() { # cert_cn PEM
+    /usr/bin/openssl x509 -noout -subject -in "$1" 2>/dev/null | sed -E 's/.*CN ?= ?//; s/[\/,].*//'
+}
+
+# add_certs FILE DIR: each certificate in FILE (PEM, one or more, or DER) as
+# DIR/<fingerprint>.pem. Fails when FILE holds none.
+add_certs() {
+    local file=$1 dir=$2 parts="$WORK/certs.$$" c fp found=1
+    rm -rf "$parts"
+    mkdir -p "$parts" "$dir"
+    if grep -q -- '-----BEGIN CERTIFICATE-----' "$file" 2>/dev/null; then
+        awk -v d="$parts" '/-----BEGIN CERTIFICATE-----/ { n++; f = d "/" n ".pem" }
+            f { print > f }
+            /-----END CERTIFICATE-----/ { close(f); f = "" }' "$file"
+    else
+        /usr/bin/openssl x509 -inform DER -in "$file" -out "$parts/1.pem" 2>/dev/null || { rm -rf "$parts"; return 1; }
+    fi
+    for c in "$parts"/*.pem; do
+        [ -f "$c" ] || continue
+        fp=$(/usr/bin/openssl x509 -noout -fingerprint -sha1 -in "$c" 2>/dev/null | sed 's/.*=//; s/://g')
+        [ -n "$fp" ] || { found=1; break; }
+        /usr/bin/openssl x509 -in "$c" -out "$dir/$fp.pem" 2>/dev/null && found=0
+    done
+    rm -rf "$parts"
+    return "$found"
+}
+
+ca_names() { # ca_names DIR: "A", "B"
+    local c out=""
+    for c in "$1"/*.pem; do
+        [ -f "$c" ] || continue
+        out="${out:+$out, }\"$(cert_cn "$c")\""
+    done
+    printf '%s' "$out"
+}
+
+# import_corporate_ca: trust the roots in ARMIS_CA_FILE before the setup hosts
+# are tested. macOS asks a person to approve a trust change, even from root.
+import_corporate_ca() {
+    local f=$ARMIS_CA_FILE c name where
+    [ -n "$f" ] || return 0
+    add_certs "$f" "$CA_DIR" || fatal 3 "ARMIS_CA_FILE $f is not a PEM or DER certificate"
+    for c in "$CA_DIR"/*.pem; do
+        name=$(cert_cn "$c")
+        if "$SECURITY" verify-cert -c "$c" -L -q -p basic > /dev/null 2>&1; then
+            vlog "the CA \"$name\" is already trusted"
+            continue
+        fi
+        if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would trust the CA \"$name\""; continue; fi
+        local trust_args
+        if [ "$IS_ROOT" -eq 1 ]; then
+            trust_args=(-d -r trustRoot -k "$SYSTEM_KEYCHAIN")
+            where="the System keychain"
+        elif [ "$NONINTERACTIVE" -eq 1 ]; then
+            rec "-" corporate-ca installed warn
+            rec "-" corporate-ca action "the CA \"$name\" is not trusted, and macOS asks the user to approve trusting it: run this script in a terminal, or ask IT to deploy the CA with an MDM certificate profile"
+            continue
+        else
+            trust_args=(-r trustRoot -k "$HOME/Library/Keychains/login.keychain-db")
+            where="your login keychain"
+        fi
+        log "trusting the CA \"$name\" in $where: approve it when macOS asks"
+        if with_timeout 180 "$SECURITY" add-trusted-cert "${trust_args[@]}" "$c" > "$WORK/ca.out" 2>&1 < /dev/null \
+            && "$SECURITY" verify-cert -c "$c" -L -q -p basic > /dev/null 2>&1; then
+            log "trusted the CA \"$name\" in $where"
+            rec "-" corporate-ca installed ok
+        else
+            vlog "security add-trusted-cert: $(tail -n 1 "$WORK/ca.out")"
+            rec "-" corporate-ca installed warn
+            rec "-" corporate-ca action "could not trust the CA \"$name\" in $where (not approved, or nobody at the Mac to approve it); ask IT to deploy it with an MDM certificate profile"
+        fi
+    done
+}
+
+# fetch_chain_top: the last certificate the Armis API sends, in $WORK/chain-top.pem.
+fetch_chain_top() {
+    curl -sS -k -o /dev/null -w '%{certs}' --connect-timeout 10 --max-time 20 "$(api_base)" 2>/dev/null |
+        awk '{ sub(/^Cert:/, "") }
+            /-----BEGIN CERTIFICATE-----/ { b = ""; inb = 1 }
+            inb { b = b $0 "\n" }
+            /-----END CERTIFICATE-----/ { inb = 0; last = b }
+            END { printf "%s", last }' > "$WORK/chain-top.pem"
+}
+
+# find_corporate_root KEYCHAIN DIR: add to DIR the root in KEYCHAIN that the
+# Armis API's chain ends in. Apple's roots are in another keychain, so a root
+# found here was added by IT or the user: a TLS-inspecting proxy's CA.
+find_corporate_root() {
+    local kc=$1 dir=$2 cn cand="$WORK/cand.$$" c
+    [ -s "$WORK/chain-top.pem" ] && [ -f "$kc" ] || return 0
+    cn=$(/usr/bin/openssl x509 -noout -issuer -in "$WORK/chain-top.pem" 2>/dev/null | sed -E 's/.*CN ?= ?//; s/[\/,].*//')
+    [ -n "$cn" ] || return 0
+    rm -rf "$cand"
+    "$SECURITY" find-certificate -a -c "$cn" -p "$kc" > "$cand.all" 2>/dev/null || { rm -f "$cand.all"; return 0; }
+    if add_certs "$cand.all" "$cand"; then
+        for c in "$cand"/*.pem; do
+            [ "$(/usr/bin/openssl x509 -noout -subject -in "$c" 2>/dev/null | sed 's/^subject= *//')" = \
+                "$(/usr/bin/openssl x509 -noout -issuer -in "$c" 2>/dev/null | sed 's/^issuer= *//')" ] || continue
+            /usr/bin/openssl verify -CAfile "$c" "$WORK/chain-top.pem" > /dev/null 2>&1 || continue
+            mkdir -p "$dir"
+            cp "$c" "$dir/"
+        done
+    fi
+    rm -rf "$cand" "$cand.all"
+}
+
+# set_ca_environment USER HOME: when a corporate root is known, write
+# ~/.armis/ca-bundle.pem and corporate-ca.pem; the profile block points Python,
+# pip and Node at them, which do not read the Keychain. A run that finds no
+# corporate root (off the office network) keeps what an earlier run wrote.
+set_ca_environment() {
+    local user=$1 home=$2 dir="$WORK/ca.$1" names
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    cp "$CA_DIR"/*.pem "$dir/" 2>/dev/null
+    find_corporate_root "$home/Library/Keychains/login.keychain-db" "$dir"
+    ls "$dir"/*.pem > /dev/null 2>&1 || return 0
+    names=$(ca_names "$dir")
+    if [ ! -f "$PUBLIC_CA_FILE" ]; then
+        rec "$user" corporate-ca installed warn
+        rec "$user" corporate-ca action "no public CA list at $PUBLIC_CA_FILE, so PIP_CERT and SSL_CERT_FILE were not set for the CA $names"
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would write $home/.armis/$CA_BUNDLE_NAME with the CA $names"; return 0; fi
+    cat "$dir"/*.pem > "$dir.corp"
+    { cat "$PUBLIC_CA_FILE"; printf '\n'; cat "$dir.corp"; } > "$dir.bundle"
+    chmod 644 "$dir.corp" "$dir.bundle"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    if as_user "$user" "$home" 0 0 /bin/sh -c 'mkdir -p "$1" && cat "$2" > "$1/$4.tmp" && mv -f "$1/$4.tmp" "$1/$4" &&
+            cat "$3" > "$1/$5.tmp" && mv -f "$1/$5.tmp" "$1/$5"' \
+            sh "$home/.armis" "$dir.bundle" "$dir.corp" "$CA_BUNDLE_NAME" "$CORP_CA_NAME"; then
+        log "[$user] CA $names saved in $home/.armis/$CA_BUNDLE_NAME (PIP_CERT, SSL_CERT_FILE, REQUESTS_CA_BUNDLE) and $CORP_CA_NAME (NODE_EXTRA_CA_CERTS)"
+        rec "$user" corporate-ca installed ok
+    else
+        rec "$user" corporate-ca installed warn
+        rec "$user" corporate-ca action "could not write $home/.armis/$CA_BUNDLE_NAME; Python tools will not trust the CA $names"
+    fi
+}
+
+# add_ca_to_env_files USER HOME: point the MCP servers' .env files at the CA
+# bundle, keeping a CA setting they already have.
+add_ca_to_env_files() {
+    local user=$1 home=$2 bundle="$2/.armis/$CA_BUNDLE_NAME" f
+    [ -f "$bundle" ] && [ "$DRY_RUN" -eq 0 ] || return 0
+    for f in "$home/.armis/plugins/armis-appsec-mcp/.env" "$home/.armis/plugins/armis-knowledge-mcp/prod/.env"; do
+        [ -f "$f" ] || continue
+        # shellcheck disable=SC2016 # expanded by the inner shell
+        as_user "$user" "$home" 0 0 /bin/sh -c 'f=$1 v=$2
+            for k in SSL_CERT_FILE REQUESTS_CA_BUNDLE; do
+                grep -q "^$k=" "$f" && continue
+                [ -z "$(tail -c 1 "$f")" ] || printf "\n" >> "$f"
+                printf "%s=%s\n" "$k" "$v" >> "$f"
+            done' sh "$f" "$bundle" || warn "[$user] could not add the CA bundle to $f"
+    done
+}
+
+remove_ca_files() { # remove_ca_files USER HOME
+    local f
+    for f in "$2/.armis/$CA_BUNDLE_NAME" "$2/.armis/$CORP_CA_NAME"; do
+        [ -f "$f" ] || continue
+        if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $f"; continue; fi
+        as_user "$1" "$2" 0 0 /bin/rm -f "$f"
+    done
 }
 
 # ---- armis-cli --------------------------------------------------------------
@@ -945,7 +1648,7 @@ set_managed_block() { # set_managed_block FILE USER HOME CONTENT
     drop_unchanged "$user" "$home" "$list"
 }
 
-profile_block_content() {
+profile_block_content() { # profile_block_content HOME
     local c=""
     if [ -n "$ARMIS_TENANT_ID" ]; then c="export ARMIS_TENANT_ID='$ARMIS_TENANT_ID'"; fi
     if [ "$ARMIS_AUTH_MODE" = sso ]; then c="${c:+$c$'\n'}export ARMIS_DEFAULT_AUTH_METHOD='SSO'"; fi
@@ -954,12 +1657,32 @@ profile_block_content() {
         # shellcheck disable=SC2016 # $HOME must expand when the profile is sourced
         c="${c:+$c$'\n'}"'export PATH="$HOME/.local/bin:$PATH"'
     fi
+    if [ -f "$1/.armis/python/$PYTHON_MARK" ]; then
+        # shellcheck disable=SC2016 # $HOME must expand when the profile is sourced
+        c="${c:+$c$'\n'}"'export PATH="$PATH:$HOME/.armis/python/bin"'
+    fi
+    if creds_env_wanted; then c="${c:+$c$'\n'}$(creds_env_line)"; fi
+    if [ -f "$1/.armis/$CA_BUNDLE_NAME" ]; then
+        # shellcheck disable=SC2016 # $HOME must expand when the profile is sourced
+        c="${c:+$c$'\n'}"'if [ -f "$HOME/.armis/'"$CA_BUNDLE_NAME"'" ]; then
+    [ -n "${PIP_CERT:-}" ] || export PIP_CERT="$HOME/.armis/'"$CA_BUNDLE_NAME"'"
+    [ -n "${SSL_CERT_FILE:-}" ] || export SSL_CERT_FILE="$HOME/.armis/'"$CA_BUNDLE_NAME"'"
+    [ -n "${REQUESTS_CA_BUNDLE:-}" ] || export REQUESTS_CA_BUNDLE="$HOME/.armis/'"$CA_BUNDLE_NAME"'"
+    [ -n "${NODE_EXTRA_CA_CERTS:-}" ] || export NODE_EXTRA_CA_CERTS="$HOME/.armis/'"$CORP_CA_NAME"'"
+fi'
+    fi
     printf '%s' "$c"
 }
 
-configure_profiles() { # configure_profiles USER HOME
+# creds_env_line: the profile line that loads ~/.armis/credentials.env.
+creds_env_line() {
+    # shellcheck disable=SC2016 # $HOME must expand when the profile is sourced
+    printf '%s' 'if [ -r "$HOME/.armis/'"$CREDS_ENV_NAME"'" ]; then . "$HOME/.armis/'"$CREDS_ENV_NAME"'"; fi'
+}
+
+configure_profiles() { # configure_profiles USER HOME [CONTENT]
     local user=$1 home=$2 content f
-    content=$(profile_block_content)
+    content=${3:-$(profile_block_content "$home")}
     [ -n "$content" ] || return 0
     set_managed_block "$home/.zshenv" "$user" "$home" "$content"
     if [ -f "$home/.bash_profile" ]; then f="$home/.bash_profile"; else f="$home/.profile"; fi
@@ -972,6 +1695,48 @@ remove_profiles() { # remove_profiles USER HOME
     for f in "$home/.zshenv" "$home/.bash_profile" "$home/.profile" "$home/.bashrc"; do
         if [ -f "$f" ] && grep -qF "$MARK_BEGIN" "$f"; then set_managed_block "$f" "$user" "$home" ""; fi
     done
+}
+
+# ---- client credentials for terminals ---------------------------------------
+
+creds_env_wanted() { [ "$ARMIS_AUTH_MODE" = client-credentials ] && [ "$ARMIS_CREDENTIALS_IN_ENV" = 1 ]; }
+
+# The values come from the environment, so they never appear in a process list;
+# %q quotes them for sh, bash and zsh.
+# shellcheck disable=SC2016 # expanded by the inner shell
+CREDS_ENV_SH='umask 077
+mkdir -p "$(dirname "$1")" || exit 1
+{
+    printf "%s\n" "$2"
+    printf "export ARMIS_CLIENT_ID=%q\n" "$ARMIS_CLIENT_ID"
+    printf "export ARMIS_CLIENT_SECRET=%q\n" "$ARMIS_CLIENT_SECRET"
+} > "$1.tmp" && mv -f "$1.tmp" "$1"'
+
+# write_credentials_env USER HOME: save the client credentials for terminals.
+# A run without credentials leaves an earlier file alone; SSO or
+# ARMIS_CREDENTIALS_IN_ENV=0 removes it.
+write_credentials_env() {
+    local user=$1 home=$2 f="$2/.armis/$CREDS_ENV_NAME"
+    if ! creds_env_wanted; then
+        remove_credentials_env "$user" "$home"
+        return 0
+    fi
+    [ -n "$CRED_ID" ] || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would write $f"; return 0; fi
+    if as_user "$user" "$home" 1 0 /bin/bash -c "$CREDS_ENV_SH" bash "$f" "$NETWORK_ENV_MARK
+# Client credentials for armis-cli in a terminal, loaded by the armis-cli block in the shell profiles."; then
+        log "[$user] saved the client credentials in $f for terminals"
+    else
+        rec "$user" profile installed warn
+        rec "$user" profile action "could not write $f; armis-cli run in a terminal is not signed in"
+    fi
+}
+
+remove_credentials_env() { # remove_credentials_env USER HOME
+    local f="$2/.armis/$CREDS_ENV_NAME"
+    [ -f "$f" ] && grep -qxF "$NETWORK_ENV_MARK" "$f" || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $f"; return 0; fi
+    as_user "$1" "$2" 0 0 /bin/rm -f "$f" && log "[$1] removed $f"
 }
 
 # ---- auth -------------------------------------------------------------------
@@ -1056,6 +1821,73 @@ user_has_python() { # user_has_python USER HOME
     [ "$LAST_RC" -eq 0 ]
 }
 
+python_arch() {
+    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then echo aarch64; else echo x86_64; fi
+}
+
+# fetch_python: download the Python tarball to $WORK/python.tar.gz once per
+# run and check its SHA-256; on failure PYTHON_ERR says why.
+fetch_python() {
+    local url sum arch got tgz="$WORK/python.tar.gz"
+    [ ! -s "$tgz" ] || return 0
+    arch=$(python_arch)
+    url=$ARMIS_PYTHON_URL
+    sum=$ARMIS_PYTHON_SHA256
+    if [ -z "$url" ]; then
+        url="$PYTHON_RELEASE_URL/$PYTHON_BUILD-$arch-apple-darwin-install_only_stripped.tar.gz"
+        if [ "$arch" = aarch64 ]; then sum=$PYTHON_SHA256_AARCH64; else sum=$PYTHON_SHA256_X86_64; fi
+    fi
+    exec_cmd curl -fsSL --connect-timeout 10 --max-time 600 -o "$tgz.part" "$url"
+    if [ "$LAST_RC" -ne 0 ]; then
+        show_out "$LAST_OUT"
+        PYTHON_ERR="could not download Python from $url"
+        return 1
+    fi
+    got=$(shasum -a 256 "$tgz.part" | awk '{ print $1 }')
+    if [ "$got" != "$sum" ]; then
+        rm -f "$tgz.part"
+        PYTHON_ERR="the Python download from $url has SHA-256 $got, not the expected $sum; it was not installed"
+        return 1
+    fi
+    mv "$tgz.part" "$tgz" && chmod 644 "$tgz"
+}
+
+# install_python USER HOME: unpack a private Python into ~/.armis/python.
+install_python() {
+    local user=$1 home=$2 tgz="$WORK/python.tar.gz"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "[dry-run] would install Python 3.12 in $home/.armis/python"
+        return 0
+    fi
+    log "[$user] no Python 3.11+; installing Python 3.12 in $home/.armis/python"
+    PYTHON_ERR=""
+    if ! fetch_python; then
+        rec "$user" python installed fail
+        rec "$user" python action "$PYTHON_ERR"
+        return 1
+    fi
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    user_cmd "$user" "$home" 0 0 /bin/sh -c 'umask 022; d="$1/.armis"; mkdir -p "$d" && rm -rf "$d/.python-new" &&
+        mkdir "$d/.python-new" && tar -xzf "$2" -C "$d/.python-new" && [ -x "$d/.python-new/python/bin/python3.12" ] &&
+        touch "$d/.python-new/python/$3" && rm -rf "$d/python" && mv "$d/.python-new/python" "$d/python" && rmdir "$d/.python-new"' \
+        sh "$home" "$tgz" "$PYTHON_MARK"
+    if [ "$LAST_RC" -ne 0 ]; then
+        show_out "$LAST_OUT"
+        rec "$user" python installed fail
+        rec "$user" python action "could not unpack Python into $home/.armis/python"
+        return 1
+    fi
+    rec "$user" python detected no
+    rec "$user" python installed ok
+    configure_profiles "$user" "$home"
+}
+
+remove_python() { # remove_python USER HOME: only a Python this script installed
+    [ -f "$2/.armis/python/$PYTHON_MARK" ] || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then log "[dry-run] would remove $2/.armis/python"; return 0; fi
+    as_user "$1" "$2" 0 0 /bin/rm -rf "$2/.armis/python"
+}
+
 # ---- mcp --------------------------------------------------------------------
 
 # servers_kept HOME CLIENT DIR: are the client's configs still valid JSON, with
@@ -1135,11 +1967,19 @@ stage_mcp() { # stage_mcp USER HOME
         return 0
     fi
 
+    if ! user_has_python "$user" "$home" && [ "$ARMIS_INSTALL_PYTHON" = auto ]; then
+        install_python "$user" "$home"
+    fi
     if ! user_has_python "$user" "$home"; then
         NO_PYTHON_USERS="$NO_PYTHON_USERS $user"
         NO_MCP_USERS="$NO_MCP_USERS $user"
         rec "$user" mcp-server installed warn
-        rec "$user" mcp-server action "install Python 3.11+ (brew install python@3.12, or the python.org installer), then re-run"
+        if [ "$DRY_RUN" -eq 1 ] && [ "$ARMIS_INSTALL_PYTHON" = auto ]; then
+            rec "$user" mcp-server installed skip
+            rec "$user" mcp-server action "dry-run: would install Python 3.12 in ~/.armis/python"
+            return 0
+        fi
+        rec "$user" mcp-server action "install Python 3.11+ (brew install python@3.12, or the python.org installer), or set ARMIS_INSTALL_PYTHON=auto, then re-run"
         for client in $targets; do
             rec "$user" "$client" installed fail
             rec "$user" "$client" action "blocked: Python 3.11+ is missing for $user"
@@ -1148,7 +1988,7 @@ stage_mcp() { # stage_mcp USER HOME
     fi
 
     local flags="--format json"
-    [ "$ARMIS_WITH_KNOWLEDGE" = 1 ] && flags="$flags --with-knowledge"
+    [ "$WITH_KNOWLEDGE" = 1 ] && flags="$flags --with-knowledge"
     [ -z "$ARMIS_MCP_VERSION" ] || flags="$flags --plugin-version $ARMIS_MCP_VERSION"
     # armis-cli keeps an existing .env as is; this brings every one it manages
     # to the configured credentials.
@@ -1215,6 +2055,29 @@ stage_mcp() { # stage_mcp USER HOME
     else
         rec "$user" mcp-server installed ok
     fi
+    pin_mcp_api_url "$user" "$home"
+}
+
+# pin_mcp_api_url USER HOME: MCP server 1.4.2 sends scans to the US API
+# whatever the tenant's region, so an eu1 developer's scans fail with 401.
+# Name the regional API in every scanner .env, unless one is set already.
+pin_mcp_api_url() {
+    local user=$1 home=$2 url f
+    [ "$ARMIS_REGION" = eu1 ] || [ -n "${ARMIS_API_URL:-}" ] || return 0
+    url="$(api_base)/api/v1"
+    for f in "$home/.armis/plugins/armis-appsec-mcp/.env" "$home"/.claude/plugins/cache/armis-appsec-mcp/armis-appsec/*/.env; do
+        [ -d "$(dirname "$f")" ] || continue
+        if grep -q '^[[:space:]]*APPSEC_API_URL[[:space:]]*=' "$f" 2>/dev/null; then continue; fi
+        # shellcheck disable=SC2016 # expanded by the inner shell
+        if as_user "$user" "$home" 0 0 /bin/sh -c 'umask 077
+            if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then printf "\n" >> "$1" || exit 1; fi
+            printf "APPSEC_API_URL=%s\n" "$2" >> "$1"' sh "$f" "$url"; then
+            vlog "[$user] $f: APPSEC_API_URL=$url"
+        else
+            rec "$user" mcp-server installed warn
+            rec "$user" mcp-server action "could not add APPSEC_API_URL=$url to $f; MCP scans will go to the US API"
+        fi
+    done
 }
 
 restore_files() { # restore_files USER HOME CLIENT LIST
@@ -1422,6 +2285,10 @@ stage_verify() { # stage_verify USER HOME
     with_timeout 300 as_user "$user" "$home" 1 0 "$CLI_BIN" mcp doctor -f json $deep $bundle > "$report" 2> "$LAST_OUT"
     LAST_RC=$?
     show_out "$LAST_OUT"
+    if cp "$report" "$LOG_DIR/doctor-$user-$RUN_TS.json" 2> /dev/null; then
+        chmod 644 "$LOG_DIR/doctor-$user-$RUN_TS.json"
+        log "[$user] mcp doctor report: $LOG_DIR/doctor-$user-$RUN_TS.json"
+    fi
     if [ -n "$bdir" ]; then
         # Read as the user: bdir is theirs, and root following a planted symlink
         # would copy a file only root can read into LOG_DIR.
@@ -1437,13 +2304,28 @@ stage_verify() { # stage_verify USER HOME
         rec "$user" mcp-server verified fail
         rec "$user" mcp-server action "mcp doctor produced no report; run 'armis-cli mcp doctor' as $user"
     else
+        # Knowledge is a second server in the same editors: its failures go on a
+        # knowledge row so an editor whose armis-appsec works is not marked failed.
+        local k_seen=0 k_state=ok k_action="" k_root=0
         while IFS=$'\037' read -r comp editor name status detail fix; do
             [ -n "$comp" ] || continue
             client=""
             [ -z "$editor" ] || client=$(client_from_doctor "$editor")
+            case $comp in knowledge*) k_seen=1 ;; esac
             case $status in ok | info) continue ;; esac
             c=warn
             [ "$status" = fail ] && c=fail
+            case $comp in
+                knowledge*)
+                    [ "$k_state" = fail ] || k_state=$c
+                    # The editor-less check names the cause; editor checks only point back to it.
+                    if [ -z "$k_action" ] || { [ -z "$editor" ] && [ "$k_root" = 0 ]; }; then
+                        k_action=$(knowledge_action "$name" "$detail" "$fix")
+                        [ -n "$editor" ] || k_root=1
+                    fi
+                    continue
+                    ;;
+            esac
             if [ -n "$client" ]; then
                 if in_list "$client" "$CLIENT_LIST" && ! install_failed "$user" "$client"; then
                     rec "$user" "$client" verified "$c"
@@ -1454,6 +2336,12 @@ stage_verify() { # stage_verify USER HOME
                 rec "$user" mcp-server action "$(doctor_action "$name" "$detail" "$fix")"
             fi
         done < "$WORK/doctor.$user.tsv"
+        if [ "$k_seen" = 1 ]; then
+            rec "$user" knowledge detected yes
+            rec "$user" knowledge installed ok
+            rec "$user" knowledge verified "$k_state"
+            [ -z "$k_action" ] || rec "$user" knowledge action "$k_action"
+        fi
     fi
     for client in $CLIENT_LIST; do
         in_list "$client" "$ALL_CLIENTS" || continue
@@ -1474,6 +2362,16 @@ doctor_action() {
     [ -z "$3" ] || t="$t. $3"
     if [ "${#t}" -gt 300 ]; then t="${t:0:297}..."; fi
     printf '%s' "$t"
+}
+
+# knowledge_action NAME DETAIL REMEDIATION: action text for a failing Knowledge check.
+knowledge_action() {
+    case $2 in
+        *invalid_client_credentials*)
+            printf '%s' "Armis Knowledge rejected the client ID and secret (invalid_client_credentials): this API client is not enabled for Knowledge. Ask Armis to enable it; armis-appsec does not depend on it"
+            ;;
+        *) doctor_action "Knowledge $1" "$2" "$3" ;;
+    esac
 }
 
 install_failed() { # install_failed USER CLIENT
@@ -1622,7 +2520,17 @@ stage_uninstall() { # stage_uninstall USER HOME
     # The profile block serves every client: keep it while any client stays registered.
     local keep_profile=0
     for client in $ALL_CLIENTS; do in_list "$client" "$targets" || keep_profile=1; done
-    if [ "$FULL_UNINSTALL" -eq 1 ] || [ "$keep_profile" -eq 0 ]; then remove_profiles "$user" "$home"; fi
+    if [ "$FULL_UNINSTALL" -eq 1 ] || [ "$keep_profile" -eq 0 ]; then
+        remove_profiles "$user" "$home"
+        remove_network_env "$user" "$home"
+        remove_ca_files "$user" "$home"
+        if [ "$ARMIS_KEEP_CREDENTIALS" = 1 ] && [ -f "$home/.armis/$CREDS_ENV_NAME" ]; then
+            configure_profiles "$user" "$home" "$(creds_env_line)"
+        else
+            remove_credentials_env "$user" "$home"
+        fi
+        [ "$FULL_UNINSTALL" -eq 0 ] || remove_python "$user" "$home"
+    fi
 
     if in_list jetbrains "$ENABLED_EXTRAS" && [ "$DRY_RUN" -eq 0 ]; then
         while IFS= read -r p; do
@@ -1647,7 +2555,22 @@ stage_uninstall() { # stage_uninstall USER HOME
 
     if [ "$DRY_RUN" -eq 0 ]; then
         as_user "$user" "$home" 0 0 /bin/rm -f \
-            "$home/.armis/plugins/armis-appsec-mcp/.env.bak" "$home/.armis/plugins/armis-knowledge-mcp/.env.bak"
+            "$home/.armis/plugins/armis-appsec-mcp/.env.bak" "$home/.armis/plugins/armis-knowledge-mcp/prod/.env.bak"
+    fi
+}
+
+# ---- settings that need no user ---------------------------------------------
+
+# note_settings: report choices that leave something out, once per run.
+note_settings() {
+    if [ "$ARMIS_WITH_KNOWLEDGE" = 1 ] && [ "$WITH_KNOWLEDGE" = 0 ]; then
+        rec "-" knowledge detected yes
+        rec "-" knowledge installed skip
+        rec "-" knowledge action "Armis Knowledge is not available in region eu1; not installed"
+    fi
+    if [ "$ARMIS_AGENT_HOOKS" = off ] && [ "$ARMIS_HOOK_ENABLE" != 1 ] && ! in_list hook "$ENABLED_EXTRAS"; then
+        rec "-" commit-gate installed warn
+        rec "-" commit-gate action "ARMIS_AGENT_HOOKS=off and ARMIS_HOOK_ENABLE=0: nothing blocks a commit, push or pull request that was not scanned"
     fi
 }
 
@@ -1691,7 +2614,7 @@ build_table() {
             for (i = 1; i <= n; i++) {
                 k = order[i]
                 a = (u[k] in auth) ? auth[u[k]] : ""
-                if (c[k] == "armis-cli" || c[k] == "preflight" || c[k] == "cli-path" || c[k] == "profile" || det[k] == "no") a = ""
+                if (c[k] == "armis-cli" || c[k] == "preflight" || c[k] == "cli-path" || c[k] == "profile" || c[k] == "network-env" || c[k] == "corporate-ca" || c[k] == "python" || det[k] == "no") a = ""
                 action = act[k]
                 if (c[k] == "mcp-server" && uact[u[k]] != "") action = (action == "" ? uact[u[k]] : action "; " uact[u[k]])
                 printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\n", u[k], c[k], det[k], ins[k], a, ver[k], action
@@ -1717,6 +2640,8 @@ write_report() { # write_report TABLEFILE ENDPOINT SERIAL CODE STATUS
     mkdir -p "$(dirname "$json")" 2>/dev/null || return 1
     jt report "$1" "$json" endpoint "$2" serial "$3" timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         script_version "$SCRIPT_VERSION" cli_version "$ARMIS_CLI_VERSION" mcp_version "${ARMIS_MCP_VERSION:-latest}" \
+        region "$ARMIS_REGION" agent_hooks "${ARMIS_AGENT_HOOKS:-unchanged}" \
+        proxy "$(mask_url "${PROXY_URL:-none}")" proxy_source "$PROXY_SOURCE" \
         cosign_verified "$CLI_COSIGN" mode "$([ "$DO_UNINSTALL" -eq 1 ] && echo uninstall || echo install)" \
         exit_code "$4" status "$5" || return 1
     chmod 644 "$json"
@@ -1788,6 +2713,9 @@ done
 
 [ -z "$ARMIS_TENANT_ID" ] || export ARMIS_TENANT_ID
 [ -z "$ARMIS_REGION" ] || export ARMIS_REGION
+[ -z "$ARMIS_AGENT_HOOKS" ] || export ARMIS_AGENT_HOOKS
+# The release is pinned; a check on every command would also call GitHub.
+export ARMIS_NO_UPDATE_CHECK=1
 
 for n in $ONLY $SKIP; do
     in_list "$n" "$VALID_NAMES" || die_usage "unknown component '$n' (valid: $VALID_NAMES)"
@@ -1800,10 +2728,22 @@ done
 
 case $ARMIS_AUTH_MODE in client-credentials | sso) ;; *) die_usage "ARMIS_AUTH_MODE must be client-credentials or sso" ;; esac
 case $ARMIS_SSO_LOGIN in auto | now | skip) ;; *) die_usage "ARMIS_SSO_LOGIN must be auto, now or skip" ;; esac
-for v in ARMIS_ALLOW_LATEST ARMIS_HOOK_ENABLE ARMIS_HOOK_FAIL_OPEN ARMIS_WITH_KNOWLEDGE ARMIS_SAMPLE_SCAN ARMIS_KEEP_CREDENTIALS ARMIS_REMOVE_CLI ARMIS_REQUIRE_COSIGN; do
+case $ARMIS_AGENT_HOOKS in "" | on | off) ;; *) die_usage "ARMIS_AGENT_HOOKS must be on or off" ;; esac
+case $ARMIS_INSTALL_PYTHON in auto | 0) ;; *) die_usage "ARMIS_INSTALL_PYTHON must be auto or 0" ;; esac
+if [ -n "$ARMIS_PYTHON_URL$ARMIS_PYTHON_SHA256" ]; then
+    [ -n "$ARMIS_PYTHON_URL" ] && [ -n "$ARMIS_PYTHON_SHA256" ] || die_usage "set ARMIS_PYTHON_URL and ARMIS_PYTHON_SHA256 together"
+    matches "$ARMIS_PYTHON_URL" '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/%+-]*$' \
+        || die_usage "ARMIS_PYTHON_URL must be an https:// URL with no query or credentials"
+    ARMIS_PYTHON_SHA256=$(printf '%s' "$ARMIS_PYTHON_SHA256" | tr 'A-F' 'a-f')
+    matches "$ARMIS_PYTHON_SHA256" '^[0-9a-f]{64}$' || die_usage "ARMIS_PYTHON_SHA256 must be 64 hex characters"
+fi
+for v in ARMIS_ALLOW_LATEST ARMIS_HOOK_ENABLE ARMIS_HOOK_FAIL_OPEN ARMIS_WITH_KNOWLEDGE ARMIS_SAMPLE_SCAN ARMIS_KEEP_CREDENTIALS ARMIS_REMOVE_CLI ARMIS_REQUIRE_COSIGN ARMIS_CREDENTIALS_IN_ENV; do
     case ${!v} in 0 | 1) ;; *) die_usage "$v must be 0 or 1" ;; esac
 done
 [ -z "$ARMIS_TENANT_ID" ] || require_ident ARMIS_TENANT_ID "$ARMIS_TENANT_ID"
+if [ -n "$ARMIS_CA_FILE" ] && [ "$DO_UNINSTALL" -eq 0 ] && { [ ! -f "$ARMIS_CA_FILE" ] || [ ! -r "$ARMIS_CA_FILE" ]; }; then
+    die_usage "ARMIS_CA_FILE is not a readable file: '$ARMIS_CA_FILE'"
+fi
 [ -z "$ARMIS_REGION" ] || require_ident ARMIS_REGION "$ARMIS_REGION"
 # Also keeps a value starting with "-" from reaching curl as an option.
 if [ -n "${ARMIS_API_URL:-}" ]; then
@@ -1818,7 +2758,7 @@ fi
 if [ -n "$ARMIS_MCP_VERSION" ]; then
     ARMIS_MCP_VERSION=${ARMIS_MCP_VERSION#v}
     matches "$ARMIS_MCP_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
-        || die_usage "ARMIS_MCP_VERSION must look like 1.4.2"
+        || die_usage "ARMIS_MCP_VERSION must look like 1.4.3"
 fi
 
 if [ "$DO_UNINSTALL" -eq 0 ]; then
@@ -1830,14 +2770,21 @@ if [ "$DO_UNINSTALL" -eq 0 ]; then
     fi
     if [ "$ARMIS_CLI_VERSION" != latest ]; then
         ARMIS_CLI_VERSION=${ARMIS_CLI_VERSION#v}
-        valid_version "$ARMIS_CLI_VERSION" || die_usage "ARMIS_CLI_VERSION must look like 1.27.0"
-        # This script reads `install --format json`, added in this release.
+        valid_version "$ARMIS_CLI_VERSION" || die_usage "ARMIS_CLI_VERSION must look like 1.30.0"
         if version_lt "$ARMIS_CLI_VERSION" "$MIN_CLI_VERSION"; then
             die_usage "ARMIS_CLI_VERSION $ARMIS_CLI_VERSION is too old; this script needs $MIN_CLI_VERSION or later"
         fi
     fi
     if [ "$ARMIS_AUTH_MODE" = sso ] && [ -z "$ARMIS_TENANT_ID" ]; then
         die_usage "ARMIS_TENANT_ID is required with ARMIS_AUTH_MODE=sso"
+    fi
+    case $ARMIS_REGION in
+        us1 | eu1 | au1) ;;
+        "") die_usage "ARMIS_REGION is required: us1, eu1 or au1" ;;
+        *) die_usage "ARMIS_REGION must be us1, eu1 or au1, not '$ARMIS_REGION'" ;;
+    esac
+    if [ -z "$ARMIS_MCP_VERSION" ] && [ "$NONINTERACTIVE" -eq 1 ] && [ "$ARMIS_ALLOW_LATEST" != 1 ]; then
+        die_usage "ARMIS_MCP_VERSION is required with --non-interactive (or set ARMIS_ALLOW_LATEST=1)"
     fi
     if [ "$ARMIS_AUTH_MODE" = client-credentials ]; then load_credentials; fi
 fi
@@ -1873,6 +2820,9 @@ if [ -z "$ONLY" ] && ! in_list jetbrains "$SKIP" && ! in_list jetbrains "$ENABLE
 fi
 ENABLED_EXTRAS=${ENABLED_EXTRAS# }
 
+WITH_KNOWLEDGE=$ARMIS_WITH_KNOWLEDGE
+[ "$ARMIS_REGION" != eu1 ] || WITH_KNOWLEDGE=0
+
 # A full uninstall (nothing selected) removes everything; --only, --skip or an
 # ARMIS_CLIENTS subset narrows it to those clients.
 FULL_UNINSTALL=1
@@ -1897,6 +2847,8 @@ chmod 755 "$WORK"
 trap cleanup EXIT
 RESULTS="$WORK/results.tsv"
 : > "$RESULTS"
+CA_DIR="$WORK/ca"
+mkdir -p "$CA_DIR"
 chmod 600 "$RESULTS"
 write_json_tool
 
@@ -1950,6 +2902,7 @@ if [ "$DO_UNINSTALL" -eq 1 ]; then
 fi
 
 stage_cli
+note_settings
 
 FIRST_USER=""
 for u in $USERS; do
@@ -1964,9 +2917,13 @@ for u in $USERS; do
         FIRST_USER=$u
         network_check "$u" "$h"
     fi
+    write_network_env "$u" "$h"
+    set_ca_environment "$u" "$h"
+    write_credentials_env "$u" "$h"
     stage_auth "$u" "$h"
     check_cli_path "$u" "$h"
     stage_mcp "$u" "$h"
+    add_ca_to_env_files "$u" "$h"
     stage_jetbrains "$u" "$h"
     stage_hook "$u" "$h"
     stage_verify "$u" "$h"

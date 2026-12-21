@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -664,6 +665,32 @@ func TestWriteJSONAtomic(t *testing.T) {
 		result := mustReadJSON(t, path)
 		if result["key"] != "value" {
 			t.Errorf("key = %v, want 'value'", result["key"])
+		}
+	})
+
+	t.Run("writes through a symlink", func(t *testing.T) {
+		if runtime.GOOS == osWindows {
+			t.Skip("symlinks need extra privileges on Windows")
+		}
+		dir := t.TempDir()
+		target := filepath.Join(dir, "dotfiles", "settings.json")
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteJSON(t, target, map[string]interface{}{"old": true})
+		link := filepath.Join(dir, "settings.json")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := writeJSONAtomic(link, map[string]interface{}{"new": true}); err != nil {
+			t.Fatalf("writeJSONAtomic() error: %v", err)
+		}
+		if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("link was replaced by a regular file (err %v)", err)
+		}
+		if result := mustReadJSON(t, target); result["new"] != true {
+			t.Errorf("target = %v, want the new content", result)
 		}
 	})
 
