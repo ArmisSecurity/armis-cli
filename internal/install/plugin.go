@@ -5,7 +5,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,13 +17,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ArmisSecurity/armis-cli/internal/httpclient"
 )
 
-const githubAPIHost = "api.github.com"
+const (
+	githubAPIHost      = "api.github.com"
+	githubCodeloadHost = "codeload.github.com"
+)
 
 const (
 	osWindows = "windows"
@@ -31,7 +38,7 @@ const (
 const (
 	pluginRepo        = "ArmisSecurity/armis-appsec-mcp"
 	releasesURL       = "https://api.github.com/repos/" + pluginRepo + "/releases/latest"
-	releaseByTagURL   = "https://api.github.com/repos/" + pluginRepo + "/releases/tags/v"
+	pinnedTarballURL  = "https://" + githubCodeloadHost + "/" + pluginRepo + "/tar.gz/refs/tags/v"
 	downloadTimeout   = 60 * time.Second
 	maxArchiveBytes   = 50 * 1024 * 1024  // 50 MB safety limit
 	maxExtractedSize  = 100 * 1024 * 1024 // 100 MB total extracted size
@@ -48,8 +55,11 @@ type githubRelease struct {
 
 // PluginInstaller handles downloading and setting up the Armis AppSec MCP plugin.
 type PluginInstaller struct {
-	httpClient        *http.Client
-	releasesURL       string
+	httpClient  *http.Client
+	releasesURL string
+	// tarballBase is where a pinned release is downloaded from, followed by the
+	// version; empty means pinnedTarballURL.
+	tarballBase       string
 	pin               string
 	installedVersion  string
 	skipURLValidation bool
@@ -63,14 +73,19 @@ func newPluginInstaller() *PluginInstaller {
 	}
 }
 
-// releaseURL is the GitHub endpoint for the release to install: the pinned tag
-// when a pin is set, the latest release otherwise. A releasesURL other than the
-// default is a test override and is used as is.
-func (pi *PluginInstaller) releaseURL() string {
-	if pi.pin != "" && pi.releasesURL == releasesURL {
-		return releaseByTagURL + pi.pin
+// release returns the release to install. A pinned one is downloaded straight
+// from codeload.github.com, so it needs no GitHub API request: unauthenticated,
+// the API allows 60 an hour per IP address, which installs behind one office
+// NAT exhaust. Only the latest release is looked up through the API.
+func (pi *PluginInstaller) release() (*githubRelease, error) {
+	if pi.pin == "" {
+		return pi.fetchLatestRelease()
 	}
-	return pi.releasesURL
+	base := pi.tarballBase
+	if base == "" {
+		base = pinnedTarballURL
+	}
+	return &githubRelease{TagName: "v" + pi.pin, TarballURL: base + pi.pin}, nil
 }
 
 // InstalledVersion returns the version that was installed (available after FetchAndInstall).
@@ -93,7 +108,7 @@ func (pi *PluginInstaller) LatestVersion() (string, error) {
 
 // FetchAndInstall downloads the latest release and sets up the plugin in destDir.
 func (pi *PluginInstaller) FetchAndInstall(destDir string) error {
-	release, err := pi.fetchLatestRelease()
+	release, err := pi.release()
 	if err != nil {
 		return fmt.Errorf("failed to fetch release: %w", err)
 	}
@@ -104,6 +119,10 @@ func (pi *PluginInstaller) FetchAndInstall(destDir string) error {
 	}
 
 	if err := pi.downloadAndExtract(release.TarballURL, destDir); err != nil {
+		var se *gitHubStatusError
+		if pi.pin != "" && errors.As(err, &se) && se.status == http.StatusNotFound {
+			return fmt.Errorf("no armis-appsec-mcp release v%s (HTTP 404) — check %s or use --plugin-version latest", pi.pin, EnvMCPVersion)
+		}
 		return fmt.Errorf("failed to download plugin: %w", err)
 	}
 
@@ -115,7 +134,7 @@ func (pi *PluginInstaller) FetchAndInstall(destDir string) error {
 }
 
 func (pi *PluginInstaller) fetchLatestRelease() (*githubRelease, error) {
-	target := pi.releaseURL()
+	target := pi.releasesURL
 	if !pi.skipURLValidation {
 		if err := validateGitHubURL(target); err != nil {
 			return nil, fmt.Errorf("invalid releases URL: %w", err)
@@ -134,11 +153,12 @@ func (pi *PluginInstaller) fetchLatestRelease() (*githubRelease, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusNotFound && pi.pin != "" {
-		return nil, fmt.Errorf("no armis-appsec-mcp release v%s (HTTP 404) — check %s or use --plugin-version latest", pi.pin, EnvMCPVersion)
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API returned HTTP %d — is there a published release?", resp.StatusCode)
+		se := newGitHubStatusError(resp)
+		if se.rateLimited {
+			return nil, fmt.Errorf("%w; set %s or --plugin-version to install without the GitHub API", se, EnvMCPVersion)
+		}
+		return nil, fmt.Errorf("%w — is there a published release?", se)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -179,7 +199,7 @@ func (pi *PluginInstaller) downloadAndExtract(tarballURL, destDir string) error 
 func downloadAndExtractTarball(client *http.Client, tarballURL, destDir, subtree string, skipURLValidation bool) error {
 	// armis:ignore cwe:918 reason:skipURLValidation parameter allows test-only bypass of URL validation; production usage always validates
 	if !skipURLValidation {
-		if err := validateGitHubURL(tarballURL); err != nil {
+		if err := validateGitHubURL(tarballURL, githubAPIHost, githubCodeloadHost); err != nil {
 			return fmt.Errorf("invalid tarball URL: %w", err)
 		}
 	}
@@ -197,7 +217,7 @@ func downloadAndExtractTarball(client *http.Client, tarballURL, destDir, subtree
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+		return newGitHubStatusError(resp)
 	}
 
 	reader := io.LimitReader(resp.Body, maxArchiveBytes)
@@ -427,6 +447,24 @@ func buildVenv(python, dir, reqsFile string) error {
 	if err := pipCmd.Run(); err != nil {
 		return fmt.Errorf("step 3/3 (installing dependencies): %w%s", err, pipFailureHint(pipOut.String()))
 	}
+	return markDepsInstalled(dir, reqsFile)
+}
+
+// depsSentinel marks a venv whose requirements are installed. The plugin's
+// run.sh deletes and rebuilds a venv without it on first start, using the
+// Python and proxy of the editor's environment rather than this install's.
+const depsSentinel = ".deps-installed"
+
+// markDepsInstalled writes the hex SHA-256 of reqsFile to the venv's sentinel.
+func markDepsInstalled(venvDir, reqsFile string) error {
+	reqs, err := os.ReadFile(reqsFile) //nolint:gosec // G304: requirements.txt inside the plugin dir we just installed
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", reqsFile, err)
+	}
+	sum := sha256.Sum256(reqs)
+	if err := os.WriteFile(filepath.Join(venvDir, depsSentinel), []byte(hex.EncodeToString(sum[:])+"\n"), 0o600); err != nil { //nolint:gosec // G703: venvDir is the venv this install just built
+		return fmt.Errorf("marking the venv as built: %w", err)
+	}
 	return nil
 }
 
@@ -474,7 +512,12 @@ func pipFailureHint(output string) string {
 	return ""
 }
 
-func validateGitHubURL(rawURL string) error {
+// validateGitHubURL checks that rawURL is https on one of hosts, by default
+// api.github.com only.
+func validateGitHubURL(rawURL string, hosts ...string) error {
+	if len(hosts) == 0 {
+		hosts = []string{githubAPIHost}
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("malformed URL: %w", err)
@@ -482,10 +525,42 @@ func validateGitHubURL(rawURL string) error {
 	if u.Scheme != "https" {
 		return fmt.Errorf("URL scheme must be https, got %q", u.Scheme)
 	}
-	if u.Host != githubAPIHost {
-		return fmt.Errorf("URL host must be %s, got %q", githubAPIHost, u.Host)
+	for _, h := range hosts {
+		if u.Host == h {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("URL host must be %s, got %q", strings.Join(hosts, " or "), u.Host)
+}
+
+// gitHubStatusError is a non-200 answer from GitHub.
+type gitHubStatusError struct {
+	status      int
+	rateLimited bool
+	reset       time.Time
+}
+
+func newGitHubStatusError(resp *http.Response) *gitHubStatusError {
+	se := &gitHubStatusError{status: resp.StatusCode}
+	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) &&
+		resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		se.rateLimited = true
+		if secs, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			se.reset = time.Unix(secs, 0)
+		}
+	}
+	return se
+}
+
+func (e *gitHubStatusError) Error() string {
+	if !e.rateLimited {
+		return fmt.Sprintf("GitHub returned HTTP %d", e.status)
+	}
+	msg := fmt.Sprintf("GitHub API rate limit reached (HTTP %d; 60 requests an hour per IP address without sign-in)", e.status)
+	if !e.reset.IsZero() {
+		msg += "; it resets at " + e.reset.Local().Format("15:04")
+	}
+	return msg
 }
 
 func extractFile(target string, r io.Reader, perm os.FileMode) error {

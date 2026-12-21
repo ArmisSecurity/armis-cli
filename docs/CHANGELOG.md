@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A pinned plugin install (`ARMIS_MCP_VERSION` / `--plugin-version`) downloads from `codeload.github.com` without calling the GitHub API, so many machines behind one IP no longer hit its 60-requests-an-hour limit. A reached limit is now named in the error, with the reset time. (PPSC-2209)
 - `scripts/enterprise-setup.sh` now requires `ARMIS_REGION` and, with `--non-interactive`, `ARMIS_MCP_VERSION` (unless `ARMIS_ALLOW_LATEST=1`), and armis-cli 1.30.0 or later. (PPSC-2209)
 
 ### Deprecated
@@ -22,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Claude Code no longer rebuilds the MCP server's Python environment the first time it starts it. `install` now marks the environment it built as complete, so the plugin keeps it instead of downloading the dependencies again, which failed behind a proxy set only in `~/.armis/network.env`. (PPSC-2209)
 - A symlinked editor or agent config (for example one kept in a dotfiles repository) stays a symlink when install, hooks or uninstall rewrite it; the change goes to the file it points at. (PPSC-2209)
 - A pre-commit hook from `hook init` no longer blocks every commit once the plugin or armis-cli it calls has been removed (for example by an uninstall that did not remove the hook): it warns and lets the commit through, or blocks with `APPSEC_HOOK_STRICT=1`. Run `hook init` again in a repository to get the new hook. (PPSC-2209)
 - The direct-scan pre-commit hook (written by `hook init` when the plugin is not installed) now blocks only on findings. When the scan cannot run (no credentials, no network, a server error) it warns and lets the commit through, or blocks with `APPSEC_HOOK_STRICT=1`. Before, any scan error blocked the commit. (PPSC-2209)
