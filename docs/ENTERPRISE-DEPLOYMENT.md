@@ -61,7 +61,7 @@ Find out how the machines reach the internet:
 
 ### TLS inspection
 
-If the proxy inspects TLS, its CA must be trusted in the macOS Keychain before the script runs. IT deploys it, usually as an MDM certificate payload. The script does not add certificates: it checks TLS to every host and names the issuer it does not trust. Alternatively, exempt the hosts above from inspection.
+If the proxy inspects TLS, its root CA must be trusted on the Mac. Either IT deploys it before the script runs, usually as an MDM certificate payload, or you give the script the CA in `ARMIS_CA_FILE` and it trusts it (see [Corporate root CA](#corporate-root-ca)). The script checks TLS to every host and names any issuer it does not trust. Alternatively, exempt the hosts above from inspection.
 
 ### Versions
 
@@ -152,6 +152,7 @@ Every value can come from the environment, or from the defaults in the script's 
 | `ARMIS_TENANT_ID` | none | Tenant. Required for `sso`. |
 | `ARMIS_AUTH_MODE` | `client-credentials` | `client-credentials` or `sso`. |
 | `ARMIS_CLIENT_ID`, `ARMIS_CLIENT_SECRET` | none | Client credentials. |
+| `ARMIS_CREDENTIALS_IN_ENV` | `1` | With client credentials, also save the client ID and secret so that armis-cli run in a terminal is signed in. `0` where policy forbids it: only the MCP `.env` files get them. See [Credentials](#credentials). |
 | `ARMIS_CREDENTIALS_FILE` | none | A file with `ARMIS_CLIENT_ID=` and `ARMIS_CLIENT_SECRET=` lines, owned by the user running the script, mode `0600` or `0400`. Used when the variables are not set. |
 | `ARMIS_SSO_LOGIN` | `auto` | `now` opens the sign-in page, `skip` leaves it, `auto` signs in when a developer runs the script in a terminal. |
 | `ARMIS_CLIENTS` | every client in [Supported clients](#supported-clients) | Which clients to configure (space or comma separated). |
@@ -162,6 +163,7 @@ Every value can come from the environment, or from the defaults in the script's 
 | `ARMIS_WITH_KNOWLEDGE` | `0` | Also install Armis Knowledge. It cannot be pinned. Not available in `eu1`, where it is skipped and reported. |
 | `ARMIS_PROXY` | from the environment or macOS | The proxy to use and save, such as `http://proxy.example:8080`, or `none` for a direct connection. See [Proxy and TLS inspection](#proxy-and-tls-inspection). |
 | `ARMIS_NO_PROXY` | none | Extra hosts that bypass the proxy (comma-separated), added to `NO_PROXY`. |
+| `ARMIS_CA_FILE` | none | The TLS-inspecting proxy's root CA, a PEM (one or more certificates) or DER file. See [Corporate root CA](#corporate-root-ca). |
 | `ARMIS_INSTALL_PYTHON` | `auto` | `auto` installs a private Python 3.12 for a user who has no Python 3.11+. `0` reports it instead. |
 | `ARMIS_PYTHON_URL`, `ARMIS_PYTHON_SHA256` | the pinned release | An internal copy of the python-build-standalone `install_only` tarball and its SHA-256, set together. The URL must be `https://` with no query or credentials. A download that does not match is not installed. |
 | `ARMIS_SAMPLE_SCAN` | `1` | Scan a two-line sample once per user to prove the whole path. This uses tenant scan quota. `0` skips it, including `mcp doctor --deep`. |
@@ -260,7 +262,7 @@ the TLS certificate for pypi.org is issued by "Corp Inspection CA", which this M
 | `the proxy asks for a sign-in (HTTP 407: ...)` | NTLM or Negotiate (Kerberos), which armis-cli and the MCP server cannot answer. Allow the host without proxy authentication, or run cntlm (NTLM) or Px (Kerberos) and set `ARMIS_PROXY` to it; see [Proxy](#proxy). |
 | `the proxy rejected the user name and password in the proxy URL` | The credentials in `ARMIS_PROXY` are wrong or expired. |
 | `macOS has a Web (HTTP) proxy, ..., but no Secure Web (HTTPS) proxy` | If that proxy carries HTTPS too, set `ARMIS_PROXY` to it. Otherwise ask IT how HTTPS leaves the network. |
-| `the TLS certificate for <host> is issued by "...", which this Mac does not trust` | Deploy that CA to the Keychain, or exempt the host from inspection. |
+| `the TLS certificate for <host> is issued by "...", which this Mac does not trust` | Set `ARMIS_CA_FILE` to that CA, deploy it to the Keychain, or exempt the host from inspection. |
 | `the TLS handshake with <host> timed out` | A TLS-inspecting proxy or firewall is holding the connection. Allow the host. |
 | `answered HTTP 403 with a web page` | A block page: a proxy or firewall blocks the host. |
 | `cannot resolve the proxy host` | The proxy's name does not resolve. Check `ARMIS_PROXY` or the macOS proxy settings. |
@@ -271,6 +273,27 @@ the TLS certificate for pypi.org is issued by "Corp Inspection CA", which this M
 | `cannot reach <url> (curl exit <n>: ...)` | Anything else; the curl error is included. |
 
 A required host that fails stops the run with `cannot continue without <hosts>; see the network rows` (exit 3). The other hosts are reported (exit 1).
+
+### Corporate root CA
+
+armis-cli, the MCP server and recent pip releases trust the CAs in the macOS Keychain. Other Python tools, such as Knowledge, and Node use their own CA lists, so they also need the CA in a file.
+
+**`ARMIS_CA_FILE`.** Before the host checks, the script trusts each root in the file that the Mac does not trust yet. macOS asks a person to approve a trust change, even from root:
+
+- **A developer runs the script in a terminal:** the CA goes to their login keychain, and macOS asks for their password or Touch ID. If they approve, the run continues with the CA trusted.
+- **As root:** the CA goes to the System keychain, for every user. With nobody at the Mac to approve it, as from an MDM, macOS refuses.
+- **With `--non-interactive`, as a developer:** the script does not try.
+
+When the CA is not trusted, the `corporate-ca` row is a warning with what to do, usually: deploy the CA with an MDM certificate profile, which needs no approval. The host checks then name the CA as untrusted.
+
+**Without `ARMIS_CA_FILE`**, the script looks for a CA that the Mac already trusts: the root of the Armis API's certificate chain, when it is in the System keychain or the developer's login keychain. Apple's own roots are in neither, so a root found there was added by IT or the user, typically a TLS-inspecting proxy's.
+
+**When a corporate root is known**, either way, the script writes for each developer:
+
+- `~/.armis/ca-bundle.pem`: the public CAs (`/etc/ssl/cert.pem`) plus the corporate root.
+- `~/.armis/corporate-ca.pem`: the corporate root alone.
+
+The managed profile block then sets `PIP_CERT`, `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` to the bundle, and `NODE_EXTRA_CA_CERTS` to `corporate-ca.pem`. A variable that is already set is left alone. The MCP server's and Knowledge's `.env` files get `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` when they have no value for them. A later run that finds no corporate CA, such as off the office network, keeps the files.
 
 ### Pinned versions
 
@@ -330,6 +353,8 @@ Each editor starts the MCP server without your shell environment, so credentials
 
 To rotate a credential, re-run with the new value.
 
+**Terminals.** With `ARMIS_CREDENTIALS_IN_ENV=1` (the default), the script also writes the client ID and secret to `~/.armis/credentials.env` (mode `0600`). The managed profile block loads it, so `armis-cli scan` in a new terminal is signed in. The secret is not put in the profile files themselves, which other accounts on the Mac can read. `ARMIS_CREDENTIALS_IN_ENV=0` and `ARMIS_AUTH_MODE=sso` remove the file. A run without client credentials leaves it alone.
+
 With `ARMIS_AUTH_MODE=sso`, developers sign in through the identity provider you registered (see [SSO-SETUP.md](SSO-SETUP.md)):
 
 - Under `--non-interactive` the script does not open a browser unless `ARMIS_SSO_LOGIN=now`.
@@ -346,6 +371,9 @@ For each user (the home directory is that user's):
 | `ARMIS_INSTALL_DIR/armis-cli` | The binary. |
 | `~/.armis/plugins/armis-appsec-mcp/` | The MCP server, its Python environment and `.env` (mode 0600). |
 | `~/.armis/network.env` | The proxy (mode 0600), only when one is in use. See [Proxy and TLS inspection](#proxy-and-tls-inspection). |
+| `~/.armis/credentials.env` | The client ID and secret for terminals (mode 0600), unless `ARMIS_CREDENTIALS_IN_ENV=0`. See [Credentials](#credentials). |
+| `~/.armis/ca-bundle.pem`, `~/.armis/corporate-ca.pem` | Only when a corporate root CA is known. See [Corporate root CA](#corporate-root-ca). |
+| The login or System keychain | The `ARMIS_CA_FILE` root, when someone approved it. |
 | `~/.armis/python/` | A private Python 3.12, only for a user who had no Python 3.11+. |
 | The client files in [Supported clients](#supported-clients) | One `armis-appsec` entry added. Other servers are kept. |
 | `~/.zshenv`, `~/.profile` or `~/.bash_profile`, `~/.bashrc` (if it exists) | The managed profile block (see below). |
@@ -355,6 +383,7 @@ For each user (the home directory is that user's):
 The managed profile block sits between `# >>> armis-cli (managed) >>>` and `# <<< armis-cli (managed) <<<`:
 
 - It holds `ARMIS_TENANT_ID`, `ARMIS_REGION`, `ARMIS_DEFAULT_AUTH_METHOD` (sso) and `PATH`. `PATH` gets `~/.local/bin` when a developer installs to it, and `~/.armis/python/bin` when the script installed Python.
+- It loads `~/.armis/credentials.env`, and sets the CA variables when `~/.armis/ca-bundle.pem` exists.
 - The proxy is never written there.
 - It is written only when it has content, and everything outside the markers is untouched.
 - A file with the begin marker but no end marker is left unchanged and reported, so a hand-edited block cannot truncate it.
@@ -414,7 +443,7 @@ The matrix has one row per endpoint, user and component, with these columns: End
 
 - Statuses are `ok`, `warn` (needs attention), `fail` and `skip`; `-` means not applicable.
 - Machine-wide rows have the user `(machine)`: `armis-cli`, `preflight`, `network: <host>`, `knowledge`, `commit-gate` and `users`.
-- Per-user rows: one per client, plus `mcp-server`, `knowledge`, `network-env`, `python`, `profile`, `cli-path`, `jetbrains`, `hook` and `sample-scan`.
+- Per-user rows: one per client, plus `mcp-server`, `knowledge`, `network-env`, `corporate-ca`, `python`, `profile`, `cli-path`, `jetbrains`, `hook` and `sample-scan`. `corporate-ca` is also a machine-wide row for `ARMIS_CA_FILE`.
 - The last line is `ARMIS_STATUS=<ok|partial|failed> components=<n> failing=<n>`.
 
 | Exit code | Meaning |
@@ -455,7 +484,7 @@ Uninstall needs no version, region or credentials. It skips the network and disk
 
 - **Without `--only`, `--skip` or an `ARMIS_CLIENTS` subset.** Runs `armis-cli uninstall --force`, which removes the MCP server from every client and deletes the plugin directory and its `.env`. Add `ARMIS_KEEP_CREDENTIALS=1` to keep credentials.
 - **With `--only`, `--skip`, or `ARMIS_CLIENTS` naming fewer than all clients.** Runs `armis-cli uninstall <clients>`. This removes only those registrations and leaves the shared plugin directory and `.env` in place. When the selection names no client (for example `--only hook`), armis-cli is not called.
-- **Profile blocks, `network.env` and Python.** A full uninstall, or one whose selection covers every client, removes the managed profile blocks and `~/.armis/network.env`. A full uninstall also removes the private Python in `~/.armis/python`, if the script installed it. A partial uninstall keeps them, because the remaining clients need `ARMIS_TENANT_ID`, `ARMIS_REGION` and the sign-in method.
+- **Profile blocks, `network.env`, credentials, CA files and Python.** A full uninstall, or one whose selection covers every client, removes the managed profile blocks, `~/.armis/network.env`, `~/.armis/credentials.env` (kept, and still loaded by the profile, with `ARMIS_KEEP_CREDENTIALS=1`) and the two CA files. A CA added to a keychain stays. A full uninstall also removes the private Python in `~/.armis/python`, if the script installed it. A partial uninstall keeps them, because the remaining clients need `ARMIS_TENANT_ID`, `ARMIS_REGION` and the sign-in method.
 - **Also removed:**
   - the hooks in `ARMIS_HOOK_REPOS` (`hook init --remove`, run before the plugin directory is deleted; `ARMIS_HOOK_ENABLE` is not needed). A hook in a repository not listed, such as one a developer added with `armis-cli hook init`, stays. It then lets commits through with a warning; remove it with `armis-cli hook init --remove` in that repository;
   - the `armis-appsec` entry in `.jb-mcp.json` of the listed JetBrains projects;
@@ -491,8 +520,11 @@ Find the row's Action text in this table. The log is at `ARMIS_LOG_DIR/enterpris
 | `config at ... is not valid JSON` | The file was left untouched. Fix or remove it and re-run. |
 | `armis-cli is not on <user>'s PATH`, or `... comes before ...` | The developer's shell runs no armis-cli, or another copy (often Homebrew's). Follow the row's advice. |
 | `has an unterminated armis-cli managed block` | Fix the markers in that file by hand, then re-run. |
+| `corporate-ca`: `the CA "..." is not trusted, and macOS asks the user to approve trusting it` or `could not trust the CA` | Run the script in a terminal on the Mac and approve the macOS prompt, or deploy the CA with an MDM certificate profile. |
+| `armis-cli scan` in a terminal says `not authenticated` | Open a new terminal: the profile block loads `~/.armis/credentials.env`. With `ARMIS_CREDENTIALS_IN_ENV=0`, set the credentials yourself or run `armis-cli auth login`. |
 | `commit-gate`: `nothing blocks a commit ...` | Expected with `ARMIS_AGENT_HOOKS=off`. Set `ARMIS_HOOK_ENABLE=1` and `ARMIS_HOOK_REPOS` to keep a gate. |
 | The editor does not show the Armis tools | Restart the editor (the matrix says `restart <editor>` when it was running). For VS Code, open "MCP: List Servers". |
+| An editor reports `UNABLE_TO_VERIFY_LEAF_SIGNATURE` or another certificate error after the proxy or the corporate CA changed | Editors read the proxy settings and the trusted CAs when they start, and keep them until they exit. Quit the editor completely and reopen it. Claude Desktop keeps running in the system tray (Windows) or menu bar (macOS) after its window closes: quit it from there, or end every `claude.exe` in Task Manager. |
 | VS Code: `chat.mcp.enabled`, `chat.mcp.access` or `chat.agent.enabled` in an `mcp doctor` failure | A VS Code setting or a GitHub organization policy turns MCP or Agent mode off. The script only reports this and never edits settings. |
 | `mcp doctor` failures | The full report is `ARMIS_LOG_DIR/doctor-<user>-<timestamp>.json`. Run `armis-cli mcp doctor` as the user. Use `--bundle` here, or `armis-cli mcp doctor --bundle`, to produce a support bundle. In an editor, call the `debug_config` tool. |
 | `knowledge`: `Armis Knowledge rejected the client ID and secret (invalid_client_credentials)` | The API client is not enabled for Knowledge. Ask Armis to enable it. armis-appsec does not depend on it. |
@@ -548,7 +580,7 @@ The exit code of that run is 1. Fixing the Junie file and re-running turns the r
 - **Git for Windows.** Claude Code starts the MCP server and runs the agent hooks with Git's `bash.exe`. When it is missing, the script installs the pinned Git for Windows release: for the whole PC as SYSTEM, otherwise for the developer only, without admin rights. `ARMIS_INSTALL_GIT=0` reports a `git-bash` warning (exit 1) instead. `ARMIS_GIT_URL` and `ARMIS_GIT_SHA256`, set together, point it at an internal copy of the installer (`Git-*-64-bit.exe`).
 - **Network.** The same hosts as in [Network](#network). As SYSTEM, the script downloads armis-cli and the private Python itself (`github.com`, `raw.githubusercontent.com`, `release-assets.githubusercontent.com`). Everything else is reached by armis-cli and the MCP server, running as each developer.
 - **Proxy.** The script reads the Windows proxy settings (Settings > Network & internet > Proxy) of the first user it configures who has a proxy set, so a signed-in account without one does not hide a developer's. When Group Policy makes proxy settings per machine (`ProxySettingsPerUser=0`), it reads the machine's settings instead. When no user has a proxy, it uses the machine-wide WinHTTP proxy (`netsh winhttp set proxy`). See [Proxy on Windows](#proxy-on-windows).
-- **TLS inspection.** Deploy the inspecting CA to **Local Computer > Trusted Root Certification Authorities**, for example with an Intune trusted certificate profile for the device. armis-cli and the MCP server use the Windows certificate store. A CA deployed only to each user's store is enough for them, but not for the downloads the script makes as SYSTEM (see [TLS inspection on Windows](#tls-inspection-on-windows)).
+- **TLS inspection.** Deploy the inspecting CA to **Local Computer > Trusted Root Certification Authorities**, for example with an Intune trusted certificate profile for the device, or give it to the script in `ARMIS_CA_FILE`. armis-cli and the MCP server use the Windows certificate store. A CA deployed only to each user's store is enough for them, but not for the downloads the script makes as SYSTEM (see [TLS inspection on Windows](#tls-inspection-on-windows)).
 - **Application control.** If WDAC or AppLocker enforce script rules, see [Application control](#application-control).
 
 ### Run it on Windows
@@ -605,6 +637,12 @@ As SYSTEM, the script trusts only the machine's root CAs. armis-cli and the MCP 
 - **Every developer trusts it, but the script downloads from the host as SYSTEM** (the GitHub hosts): `the TLS certificate for <host> is issued by "<CA>", which the signed-in users trust but this PC (SYSTEM) does not`. Deploy the CA to Local Computer, not only to users.
 - **Nobody trusts it**: `... which this PC does not trust`, as on macOS. If only some developers trust it, the row names the others.
 
+[Corporate root CA](#corporate-root-ca) works as on macOS, with the Windows certificate store in place of the Keychain:
+
+- **`ARMIS_CA_FILE`** goes to **Local Computer > Trusted Root Certification Authorities** as SYSTEM or an administrator, which needs no confirmation. As a developer it goes to their own store, where Windows asks them to confirm, so a `-NonInteractive` run only reports it on the `corporate-ca` row.
+- **Without it**, the corporate root is a root that Windows trusts, that a setup host chains to, and that is not in the public CA list (certifi).
+- **The bundle** is `%USERPROFILE%\.armis\ca-bundle.pem` (certifi plus the corporate root), next to `corporate-ca.pem`. `PIP_CERT`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` are user environment variables, set only when they are not set already.
+
 ### Application control
 
 When WDAC or AppLocker enforce script rules, PowerShell runs untrusted scripts in ConstrainedLanguage mode. The script cannot work in that mode. It stops at once with exit 3 and says so:
@@ -623,6 +661,8 @@ To run it under application control:
 
 - **No shell profile.** The script sets **user environment variables** instead:
   - `ARMIS_TENANT_ID`, `ARMIS_REGION`, and `ARMIS_DEFAULT_AUTH_METHOD` (sso).
+  - `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` in `HKCU\Environment`, which only that developer, SYSTEM and Administrators can read, unless `ARMIS_CREDENTIALS_IN_ENV=0`. PowerShell, cmd and Git Bash started afterwards are signed in. `sso` and `ARMIS_CREDENTIALS_IN_ENV=0` remove them.
+  - `PIP_CERT`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`, when a corporate root CA is known and they are not set already.
   - In the user's `PATH`: `%ProgramFiles%\armis-cli` at the end, when it is not on the machine `PATH`. The private Python at the front, when the script installed one, so that the Microsoft Store `python.exe` aliases do not take its place.
   - What it set is recorded in `HKCU\Software\Armis\EnterpriseSetup`, so uninstall removes only that.
   - Programs started afterwards see the new values; running editors need a restart. The proxy is never put there.
@@ -633,6 +673,7 @@ To run it under application control:
   - Roo Code, and Cline's hooks: under `%APPDATA%\Code\User\globalStorage`.
   - Every other client: the same path under `%USERPROFILE%`, such as `%USERPROFILE%\.cursor\mcp.json`.
 - **Private Python:** `%USERPROFILE%\.armis\python`.
+- **CA files:** `%USERPROFILE%\.armis\ca-bundle.pem` and `corporate-ca.pem`, only when a corporate root CA is known. The `ARMIS_CA_FILE` root goes to the Local Computer or the developer's certificate store.
 - **Credentials file.** Instead of mode `0600`, the file must be owned by the account running the script, SYSTEM or Administrators, and be readable only by that account, SYSTEM and Administrators. For example, `C:\ProgramData\Armis\credentials`, created by an administrator:
 
   ```powershell
@@ -641,7 +682,7 @@ To run it under application control:
   ```
 
   A file that another account can read is refused: `... is readable by <account>; only the account running this script, SYSTEM and Administrators may read it`.
-- **Uninstall** (`-Uninstall -NonInteractive`) also removes the user environment variables and `PATH` entries the script set. `ARMIS_REMOVE_CLI=1`, as SYSTEM, deletes `%ProgramFiles%\armis-cli\armis-cli.exe`.
+- **Uninstall** (`-Uninstall -NonInteractive`) also removes the user environment variables and `PATH` entries the script set (the credentials stay with `ARMIS_KEEP_CREDENTIALS=1`), and the two CA files. A CA added to a certificate store stays. `ARMIS_REMOVE_CLI=1`, as SYSTEM, deletes `%ProgramFiles%\armis-cli\armis-cli.exe`.
 
 ### Troubleshooting on Windows
 
@@ -657,5 +698,6 @@ To run it under application control:
 | `armis-cli is not released for Windows on Arm (ARM64)` | Not supported. |
 | `... comes before ... on <user>'s PATH` | Another armis-cli (often from Scoop or WinGet) comes first. Follow the row. |
 | `could not set the user environment variables` | Check that the developer can write `HKCU\Environment`, then re-run. |
+| `corporate-ca`: `the CA "..." is not trusted; Windows asks the user to confirm adding it ...` | Run the script as SYSTEM or an administrator, or in a terminal as the developer, or deploy the CA with an Intune trusted certificate profile. |
 
 The other messages are the same as in [Troubleshooting](#troubleshooting).
