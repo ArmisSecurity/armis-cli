@@ -707,6 +707,33 @@ func TestCheckServerNetworkProxyFix(t *testing.T) {
 		}
 	})
 
+	t.Run("plugin reads network.env", func(t *testing.T) {
+		stubNetwork(t, "http://proxy.corp:8080", viaProxy)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		envFile := filepath.Join(t.TempDir(), ".env")
+		mustWrite(t, envFile, "ARMIS_CLIENT_ID=id\n")
+
+		d := newDoctorRun(DoctorOptions{})
+		d.scannerVersion = "1.4.3"
+		checkServerNetwork(d, "scanner", "python", map[string]string{}, envFile, "https://moose.armis.com/api/v1", false)
+		networkEnv := filepath.Join(home, ".armis", "network.env")
+		c := wantStatus(t, checkMap(d.report), "scanner/server network", StatusFail)
+		if c.Fix != FixSetProxy || !strings.Contains(c.Remediation, networkEnv) {
+			t.Errorf("check = %+v, want FixSetProxy naming %s", c, networkEnv)
+		}
+		if _, err := d.report.ApplyEnvFix(); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := parseEnvFile(networkEnv); got["HTTPS_PROXY"] != "http://proxy.corp:8080" {
+			t.Errorf("network.env after fix = %v", got)
+		}
+		if got, _ := parseEnvFile(envFile); got["HTTPS_PROXY"] != "" {
+			t.Errorf(".env got a proxy although the plugin reads network.env: %v", got)
+		}
+	})
+
 	t.Run("system proxy also fails", func(t *testing.T) {
 		stubNetwork(t, "http://proxy.corp:8080", func(map[string]string) (string, error) { return connectErr.Error(), connectErr })
 		d := newDoctorRun(DoctorOptions{})
