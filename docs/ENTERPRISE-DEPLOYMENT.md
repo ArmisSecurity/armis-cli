@@ -545,9 +545,9 @@ The exit code of that run is 1. Fixing the Junie file and re-running turns the r
   - Windows PowerShell 5.1, which ships with Windows, or PowerShell 7.
   - 500 MB free on the volume that holds `ARMIS_INSTALL_DIR`.
   - Python 3.11 or later, or the script installs a private one (see [Python](#python)).
-- **Git for Windows for Claude Code.** Claude Code starts the MCP server and runs the agent hooks with Git's `bash.exe`. A developer with Claude Code but without Git for Windows gets a `git-bash` warning (exit 1).
+- **Git for Windows.** Claude Code starts the MCP server and runs the agent hooks with Git's `bash.exe`. When it is missing, the script installs the pinned Git for Windows release: for the whole PC as SYSTEM, otherwise for the developer only, without admin rights. `ARMIS_INSTALL_GIT=0` reports a `git-bash` warning (exit 1) instead. `ARMIS_GIT_URL` and `ARMIS_GIT_SHA256`, set together, point it at an internal copy of the installer (`Git-*-64-bit.exe`).
 - **Network.** The same hosts as in [Network](#network). As SYSTEM, the script downloads armis-cli and the private Python itself (`github.com`, `raw.githubusercontent.com`, `release-assets.githubusercontent.com`). Everything else is reached by armis-cli and the MCP server, running as each developer.
-- **Proxy.** The script reads the Windows proxy settings (Settings > Network & internet > Proxy) of the first user it configures. When Group Policy makes proxy settings per machine (`ProxySettingsPerUser=0`), it reads the machine's settings instead. See [Proxy on Windows](#proxy-on-windows).
+- **Proxy.** The script reads the Windows proxy settings (Settings > Network & internet > Proxy) of the first user it configures who has a proxy set, so a signed-in account without one does not hide a developer's. When Group Policy makes proxy settings per machine (`ProxySettingsPerUser=0`), it reads the machine's settings instead. When no user has a proxy, it uses the machine-wide WinHTTP proxy (`netsh winhttp set proxy`). See [Proxy on Windows](#proxy-on-windows).
 - **TLS inspection.** Deploy the inspecting CA to **Local Computer > Trusted Root Certification Authorities**, for example with an Intune trusted certificate profile for the device. armis-cli and the MCP server use the Windows certificate store. A CA deployed only to each user's store is enough for them, but not for the downloads the script makes as SYSTEM (see [TLS inspection on Windows](#tls-inspection-on-windows)).
 - **Application control.** If WDAC or AppLocker enforce script rules, see [Application control](#application-control).
 
@@ -589,7 +589,11 @@ The order is the one in [Proxy and TLS inspection](#proxy-and-tls-inspection), w
 - **A static proxy** ("Use a proxy server"): the `https=` entry of a per-protocol value, otherwise the `http=` entry or the single address. The bypass list becomes `NO_PROXY`. `*.corp` becomes `.corp`, and `<local>` and other wildcards are left out.
 - **Automatically detect settings (WPAD)**: the PAC file from DHCP (option 252), then `http://wpad.<domain>/wpad.dat` for the DNS search domains, the primary DNS suffix and each adapter's suffix, with the same limits as on macOS.
 
-`proxy_source` in the report is `Windows proxy settings` for a static proxy. The proxy is saved in `%USERPROFILE%\.armis\network.env`, readable only by the developer, SYSTEM and Administrators. armis-cli and the MCP server use it only while it can be reached, as on macOS.
+- **`HTTP_PROXY` alone**, with no `HTTPS_PROXY`: the script warns and uses it for HTTPS too, since armis-cli and the MCP server would otherwise send HTTPS directly.
+
+When the PAC file answers `DIRECT` for the hosts, for example `PROXY a:8080; DIRECT` with `a` down, the script runs armis-cli with `ARMIS_NO_SYSTEM_PROXY=1`. armis-cli reads the PAC file itself and takes only its first proxy. A developer running armis-cli by hand on such a network needs the same setting.
+
+`proxy_source` in the report is `Windows proxy settings` for a static proxy, `machine WinHTTP proxy` for the `netsh winhttp` one and `HTTP_PROXY` for `HTTP_PROXY` alone. The proxy is saved in `%USERPROFILE%\.armis\network.env`, readable only by the developer, SYSTEM and Administrators. armis-cli and the MCP server use it only while it can be reached, as on macOS.
 
 A proxy that asks for a Windows-domain sign-in (HTTP 407, NTLM or Negotiate) cannot be answered by armis-cli or the MCP server. Allow the hosts without proxy authentication, or run Px (`pip install px-proxy`) on the PC. Px signs in to the proxy with the developer's Windows login, for both NTLM and Kerberos. Then set `ARMIS_PROXY` to it, for example `ARMIS_PROXY=http://127.0.0.1:3128`.
 
