@@ -557,6 +557,8 @@ public static class ArmisNative
     static extern bool WinHttpCloseHandle(IntPtr handle);
     [DllImport("winhttp.dll", SetLastError = true)]
     static extern bool WinHttpDetectAutoProxyConfigUrl(uint flags, out IntPtr url);
+    [DllImport("winhttp.dll", SetLastError = true)]
+    static extern bool WinHttpGetDefaultProxyConfiguration(out WINHTTP_PROXY_INFO info);
     [DllImport("winhttp.dll")]
     static extern uint WinHttpCreateProxyResolver(IntPtr session, out IntPtr resolver);
     [DllImport("winhttp.dll")]
@@ -802,6 +804,25 @@ public static class ArmisNative
             }
         }
         finally { WinHttpCloseHandle(session); }
+    }
+
+    // The machine-wide WinHTTP proxy (netsh winhttp set proxy) as
+    // { proxy, bypass }, or null when it is direct.
+    public static string[] DefaultWinHttpProxy()
+    {
+        WINHTTP_PROXY_INFO info;
+        if (!WinHttpGetDefaultProxyConfiguration(out info)) return null;
+        try
+        {
+            if (info.dwAccessType != 3 || info.lpszProxy == IntPtr.Zero) return null; // WINHTTP_ACCESS_TYPE_NAMED_PROXY
+            string bypass = info.lpszProxyBypass == IntPtr.Zero ? "" : Marshal.PtrToStringUni(info.lpszProxyBypass);
+            return new string[] { Marshal.PtrToStringUni(info.lpszProxy), bypass };
+        }
+        finally
+        {
+            if (info.lpszProxy != IntPtr.Zero) GlobalFree(info.lpszProxy);
+            if (info.lpszProxyBypass != IntPtr.Zero) GlobalFree(info.lpszProxyBypass);
+        }
     }
 
     // The PAC URL DHCP hands out (option 252), or null. Only DHCP: Windows'
@@ -1906,6 +1927,30 @@ function Resolve-PacProxy {
     }
 }
 
+# Get-WinHttpDefaultProxy: the machine-wide WinHTTP proxy as @{ Proxy; Bypass },
+# or $null when there is none.
+function Get-WinHttpDefaultProxy {
+    if (-not $script:OnWindows) { return $null }
+    Initialize-Native
+    $p = [ArmisNative]::DefaultWinHttpProxy()
+    if (-not $p) { return $null }
+    return @{ Proxy = $p[0]; Bypass = $p[1] }
+}
+
+# Use-WinHttpDefaultProxy: take the machine-wide WinHTTP proxy, the one Windows
+# services use, when the user has no proxy of their own. Returns whether it did.
+function Use-WinHttpDefaultProxy {
+    $w = $null
+    try { $w = Get-WinHttpDefaultProxy } catch { Write-SetupVerbose "WinHTTP proxy: $($_.Exception.Message)" }
+    if (-not $w) { return $false }
+    $p = ConvertFrom-ProxyServer $w.Proxy
+    if (-not $p) { return $false }
+    $script:ProxyUrl = $p
+    $script:ProxySource = 'machine WinHTTP proxy'
+    $script:ProxyNoProxy = ConvertFrom-ProxyOverride $w.Bypass
+    return $true
+}
+
 function Get-DhcpPacUrl {
     if (-not $script:OnWindows) { return '' }
     Initialize-Native
@@ -1997,9 +2042,11 @@ function Resolve-Proxy {
             if ($pac) {
                 Resolve-PacProxy $pac
                 $script:ProxySource = "WPAD $pac"
-            } else {
+            } elseif (-not (Use-WinHttpDefaultProxy)) {
                 Write-SetupWarning 'Windows proxy auto-discovery (WPAD) is on, but no PAC file was found through DHCP or wpad.<domain>; set ARMIS_PROXY if the network needs a proxy'
             }
+        } else {
+            $null = Use-WinHttpDefaultProxy
         }
     }
     if (-not $script:ProxyUrl) {

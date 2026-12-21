@@ -406,7 +406,7 @@ Describe 'enterprise-setup.ps1' {
             InstallerText = '# install.ps1'; DownloadFail = $false; PythonBytes = [byte[]]@(1, 2, 3)
             GitBytes = [byte[]]@(4, 5, 6); GitRc = 0; GitRuns = @(); GitOk = $false
             Probes = @{}; Pac = $null; NoPython = $false; Cosign = $false; Latest = ''
-            TcpDown = @(); DhcpPac = ''; DnsDomains = @(); Wpad = @{}
+            TcpDown = @(); DhcpPac = ''; DnsDomains = @(); Wpad = @{}; WinHttp = $null
             Inet = [pscustomobject]@{ ProxyEnable = 0; ProxyServer = ''; ProxyOverride = ''; AutoConfigURL = ''; AutoDetect = $false }
         }
 
@@ -426,6 +426,7 @@ Describe 'enterprise-setup.ps1' {
         Mock Get-MachinePathEntry { $script:MachinePath }
         Mock Get-UserPathEntry { $script:UserPath }
         Mock Get-InternetSetting { $script:Stub.Inet }
+        Mock Get-WinHttpDefaultProxy { $script:Stub.WinHttp }
         Mock Get-PacAnswer {
             $out = [ordered]@{}
             foreach ($h in $Hosts) { $out[$h] = & $script:Stub.Pac $h }
@@ -1479,6 +1480,30 @@ Describe 'enterprise-setup.ps1' {
             $text = [IO.File]::ReadAllText((Join-Path $script:TestUser.Home '.armis/network.env'))
             $text | Should -Match 'HTTPS_PROXY=http://proxy.corp:8443'
             $text | Should -Match 'NO_PROXY=.corp.example,intranet,localhost,127.0.0.1'
+            (Get-Report).proxy_source | Should -Be 'Windows proxy settings'
+        }
+
+        It 'the machine-wide WinHTTP proxy is used when the user has no proxy' {
+            $script:Stub.WinHttp = @{ Proxy = 'winhttp.corp:8080'; Bypass = '<local>;*.corp.example' }
+            (Invoke-Setup).Code | Should -Be 0
+            $text = [IO.File]::ReadAllText((Join-Path $script:TestUser.Home '.armis/network.env'))
+            $text | Should -Match 'HTTPS_PROXY=http://winhttp.corp:8080'
+            $text | Should -Match 'NO_PROXY=.corp.example'
+            (Get-Report).proxy_source | Should -Be 'machine WinHTTP proxy'
+        }
+
+        It 'the WinHTTP proxy also answers when WPAD finds no PAC file, without the WPAD warning' {
+            $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 0; ProxyServer = ''; ProxyOverride = ''; AutoConfigURL = ''; AutoDetect = $true }
+            $script:Stub.WinHttp = @{ Proxy = 'winhttp.corp:8080'; Bypass = '' }
+            $r = Invoke-Setup
+            (Get-Report).proxy_source | Should -Be 'machine WinHTTP proxy'
+            "$($r.Out)$($r.Err)$($r.Log)" | Should -Not -Match 'no PAC file was found'
+        }
+
+        It 'the user''s own Windows proxy wins over the WinHTTP proxy' {
+            $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 1; ProxyServer = 'user.corp:3128'; ProxyOverride = ''; AutoConfigURL = ''; AutoDetect = $false }
+            $script:Stub.WinHttp = @{ Proxy = 'winhttp.corp:8080'; Bypass = '' }
+            Invoke-Setup | Out-Null
             (Get-Report).proxy_source | Should -Be 'Windows proxy settings'
         }
 
