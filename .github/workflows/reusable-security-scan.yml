@@ -402,7 +402,7 @@ jobs:
 
       - name: Upload SARIF to GitHub Code Scanning
         if: always() && steps.scan_result.outputs.completed == 'true'
-        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         continue-on-error: true
         with:
           sarif_file: armis-results.sarif
