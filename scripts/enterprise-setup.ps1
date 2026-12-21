@@ -1734,8 +1734,8 @@ function Get-SetupHost {
         [pscustomobject]@{ Name = 'GitHub releases'; Url = "https://github.com/$($script:Repo)/releases"; Required = $download; ByUser = $false }
         [pscustomobject]@{ Name = 'GitHub release downloads'; Url = 'https://release-assets.githubusercontent.com'; Required = $false; ByUser = $false }
     )
-    if (-not $script:Cfg.ARMIS_INSTALLER_URL) {
-        $h += [pscustomobject]@{ Name = 'GitHub raw files'; Url = 'https://raw.githubusercontent.com'; Required = $download; ByUser = $false }
+    if ($download -and -not $script:Cfg.ARMIS_INSTALLER_URL) {
+        $h += [pscustomobject]@{ Name = 'GitHub raw files'; Url = 'https://raw.githubusercontent.com'; Required = $true; ByUser = $false }
     }
     $h += @(
         [pscustomobject]@{ Name = 'MCP server download'; Url = 'https://codeload.github.com'; Required = $false; ByUser = $true }
@@ -2029,9 +2029,19 @@ function Resolve-Proxy {
         $script:ProxySource = 'HTTP_PROXY'
         $script:ProxyNoProxy = [string]$env:NO_PROXY
     } else {
-        $first = $null
-        if (@($script:Users).Count) { $first = @($script:Users)[0] }
-        $s = Get-InternetSetting $first
+        # As SYSTEM several users can be signed in; a session without a proxy
+        # (an admin's, say) must not hide the developer's.
+        $from = $null
+        if (@($script:Users).Count) { $from = @($script:Users)[0] }
+        $s = Get-InternetSetting $from
+        foreach ($u in @($script:Users | Select-Object -Skip 1)) {
+            if ($s.AutoConfigURL -or ($s.ProxyEnable -eq 1 -and $s.ProxyServer)) { break }
+            $t = Get-InternetSetting $u
+            if ($t.AutoConfigURL -or ($t.ProxyEnable -eq 1 -and $t.ProxyServer)) {
+                $s = $t
+                Write-SetupLog "proxy settings read from $($u.Name)"
+            }
+        }
         if ($s.AutoConfigURL) {
             Resolve-PacProxy $s.AutoConfigURL
             $script:ProxySource = "PAC file $($s.AutoConfigURL)"

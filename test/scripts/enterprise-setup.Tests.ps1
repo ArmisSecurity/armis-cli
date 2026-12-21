@@ -1509,6 +1509,21 @@ Describe 'enterprise-setup.ps1' {
             "$($r.Out)$($r.Err)$($r.Log)" | Should -Not -Match 'no PAC file was found'
         }
 
+        It 'the first target user with a proxy is used, not just the first one' {
+            New-Client
+            Mock Get-InternetSetting {
+                if ($User.Name -eq 'dev') { return [pscustomobject]@{ ProxyEnable = 1; ProxyServer = 'dev.corp:3128'; ProxyOverride = ''; AutoConfigURL = ''; AutoDetect = $false } }
+                $script:Stub.Inet
+            }
+            $null = Invoke-Setup
+            Clear-TestEnv
+            $script:Users = @([pscustomobject]@{ Name = 'admin' }, [pscustomobject]@{ Name = 'dev' })
+            $script:ProxyUrl = ''
+            Resolve-Proxy
+            $script:ProxyUrl | Should -Be 'http://dev.corp:3128'
+            $script:ProxySource | Should -Be 'Windows proxy settings'
+        }
+
         It 'the user''s own Windows proxy wins over the WinHTTP proxy' {
             $script:Stub.Inet = [pscustomobject]@{ ProxyEnable = 1; ProxyServer = 'user.corp:3128'; ProxyOverride = ''; AutoConfigURL = ''; AutoDetect = $false }
             $script:Stub.WinHttp = @{ Proxy = 'winhttp.corp:8080'; Bypass = '' }
