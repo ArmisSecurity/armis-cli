@@ -441,11 +441,11 @@ func TestCheckVSCodeEmptyProfileAndMissingCommand(t *testing.T) {
 }
 
 func TestCheckVSCodeNotRegistered(t *testing.T) {
-	stable, insiders := t.TempDir(), t.TempDir()
-	for _, root := range []string{stable, insiders} {
+	stable, insiders, codium := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, root := range []string{stable, insiders, codium} {
 		mustWrite(t, filepath.Join(root, "User", "settings.json"), `{}`)
 	}
-	stubVSCode(t, []vscodeVariant{{Name: "VS Code", Root: stable}, {Name: "VS Code Insiders", Root: insiders}})
+	stubVSCode(t, []vscodeVariant{{Name: "VS Code", Root: stable}, {Name: "VS Code Insiders", Root: insiders}, {Name: "VSCodium", Root: codium}})
 
 	d := newDoctorRun(DoctorOptions{WorkspaceDir: t.TempDir()})
 	checkVSCode(d, "/plugin", false)
@@ -454,8 +454,11 @@ func TestCheckVSCodeNotRegistered(t *testing.T) {
 	if c := wantStatus(t, checks, "vscode/VS Code", StatusWarn); !strings.Contains(c.Remediation, "armis-cli install") {
 		t.Errorf("stable hint = %q", c.Remediation)
 	}
-	if c := wantStatus(t, checks, "vscode/VS Code Insiders", StatusWarn); !strings.Contains(c.Remediation, `"envFile"`) {
-		t.Errorf("insiders hint = %q, want a paste-in snippet", c.Remediation)
+	if c := wantStatus(t, checks, "vscode/VS Code Insiders", StatusWarn); !strings.Contains(c.Remediation, "armis-cli install") {
+		t.Errorf("insiders hint = %q", c.Remediation)
+	}
+	if c := wantStatus(t, checks, "vscode/VSCodium", StatusWarn); !strings.Contains(c.Remediation, `"envFile"`) {
+		t.Errorf("vscodium hint = %q, want a paste-in snippet", c.Remediation)
 	}
 	wantStatus(t, checks, "vscode/VS Code settings", StatusOK)
 }

@@ -27,6 +27,7 @@ Supported editors:
   claude-desktop  Claude Desktop app (macOS/Windows)
   codex           Codex CLI (registers MCP server + hooks)
   vscode          VS Code / GitHub Copilot Chat extension
+  vscode-insiders VS Code Insiders / GitHub Copilot Chat extension
   copilot         GitHub Copilot CLI
   cursor          Cursor
   windsurf        Windsurf (Codeium)

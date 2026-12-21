@@ -44,23 +44,27 @@ const (
 type EditorID string
 
 const (
-	EditorVSCode        EditorID = "vscode"
-	EditorCursor        EditorID = "cursor"
-	EditorWindsurf      EditorID = "windsurf"
-	EditorZed           EditorID = "zed"
-	EditorCline         EditorID = "cline"
-	EditorAmazonQ       EditorID = "amazonq"
-	EditorContinue      EditorID = "continue"
-	EditorAntigravity   EditorID = "antigravity"
-	EditorRooCode       EditorID = "roocode"
-	EditorJunie         EditorID = "junie"
-	EditorClaudeDesktop EditorID = "claude-desktop"
-	EditorCopilotCLI    EditorID = "copilot"
+	EditorVSCode         EditorID = "vscode"
+	EditorVSCodeInsiders EditorID = "vscode-insiders"
+	EditorCursor         EditorID = "cursor"
+	EditorWindsurf       EditorID = "windsurf"
+	EditorZed            EditorID = "zed"
+	EditorCline          EditorID = "cline"
+	EditorAmazonQ        EditorID = "amazonq"
+	EditorContinue       EditorID = "continue"
+	EditorAntigravity    EditorID = "antigravity"
+	EditorRooCode        EditorID = "roocode"
+	EditorJunie          EditorID = "junie"
+	EditorClaudeDesktop  EditorID = "claude-desktop"
+	EditorCopilotCLI     EditorID = "copilot"
 )
 
-// editorNameVSCode is VS Code's display name, shared by the editor list and
-// the doctor's VS Code checks.
-const editorNameVSCode = "VS Code"
+// Display names of the VS Code builds, shared by the editor list and the
+// doctor's VS Code checks.
+const (
+	editorNameVSCode         = "VS Code"
+	editorNameVSCodeInsiders = "VS Code Insiders"
+)
 
 // Editor represents a code editor with MCP server support.
 type Editor struct {
@@ -71,6 +75,7 @@ type Editor struct {
 // AllEditors lists every editor that can be auto-configured.
 var AllEditors = []Editor{
 	{EditorVSCode, editorNameVSCode},
+	{EditorVSCodeInsiders, editorNameVSCodeInsiders},
 	{EditorCursor, "Cursor"},
 	{EditorWindsurf, "Windsurf"},
 	{EditorZed, "Zed"},
@@ -235,6 +240,8 @@ func defaultConfigPath(id EditorID) string {
 	switch id {
 	case EditorVSCode:
 		return appSupportPath("Code", "User", "mcp.json")
+	case EditorVSCodeInsiders:
+		return appSupportPath("Code - Insiders", "User", "mcp.json")
 	case EditorCursor:
 		return homeDir(".cursor", "mcp.json")
 	case EditorWindsurf:
@@ -244,10 +251,16 @@ func defaultConfigPath(id EditorID) string {
 		// JSON files under a mcpServers/ directory (which it never creates).
 		return homeDir(".continue", "config.yaml")
 	case EditorZed:
-		if runtime.GOOS == osWindows {
-			return ""
+		// Zed's own data lives in Application Support on macOS, but it reads
+		// settings only from ~/.config/zed there.
+		switch runtime.GOOS {
+		case osWindows:
+			return appSupportPath("Zed", "settings.json")
+		case osLinux:
+			return appSupportPath("zed", "settings.json")
+		default:
+			return homeDir(".config", "zed", "settings.json")
 		}
-		return appSupportPath("Zed", "settings.json")
 	case EditorCline:
 		// Cline moved its settings out of VS Code's globalStorage into a
 		// standalone ~/.cline data directory, so it is no longer VS-Code-scoped.
@@ -352,7 +365,7 @@ func registerEditor(id EditorID, pluginDir, configFile string) error {
 // editor expects, preserving any other servers already present.
 func registerEditorEntry(id EditorID, configFile string, entry mcpEntry) error {
 	switch id {
-	case EditorVSCode:
+	case EditorVSCode, EditorVSCodeInsiders:
 		return registerVSCodeFormat(configFile, entry)
 	case EditorZed:
 		return registerZedFormat(configFile, entry)
@@ -396,12 +409,34 @@ func registerVSCodeFormat(configFile string, entry mcpEntry) error {
 		jsonKeyArgs:    entry.args,
 	}
 	if entry.envFile != "" {
+		// VS Code does not start a server whose envFile is missing, and the
+		// file only exists once client credentials are written.
+		if err := ensureEnvFile(entry.envFile); err != nil {
+			return err
+		}
 		server["envFile"] = entry.envFile
 	}
 	servers[entry.name] = server
 	data["servers"] = servers
 
 	return writeJSON(configFile, data)
+}
+
+// ensureEnvFile creates an empty .env (mode 0600) at path unless one exists or
+// its plugin directory is missing.
+func ensureEnvFile(path string) error {
+	if _, err := os.Stat(filepath.Dir(path)); os.IsNotExist(err) {
+		return nil
+	}
+	// armis:ignore cwe:73 reason:path is the plugin dir + ".env" from scannerEntry/knowledge entries, not user input
+	f, err := os.OpenFile(filepath.Clean(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path from known plugin dir
+	if os.IsExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("creating %s: %w", path, err)
+	}
+	return f.Close()
 }
 
 // registerZedFormat handles {"context_servers": {"name": {command: {path, args}}}}.

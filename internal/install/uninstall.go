@@ -189,7 +189,7 @@ func (u *Uninstaller) editorConfigPath(id EditorID, e Editor) string {
 
 func deregisterEditor(id EditorID, configFile string) error {
 	switch id {
-	case EditorVSCode:
+	case EditorVSCode, EditorVSCodeInsiders:
 		return deregisterVSCodeFormat(configFile)
 	case EditorZed:
 		return deregisterZedFormat(configFile)
@@ -363,7 +363,7 @@ func hasArmisEntry(id EditorID, configFile string) (bool, error) {
 		return false, err
 	}
 	switch id {
-	case EditorVSCode:
+	case EditorVSCode, EditorVSCodeInsiders:
 		servers, ok := data["servers"].(map[string]interface{})
 		return ok && servers[mcpServerName] != nil, nil
 	case EditorZed:
