@@ -95,7 +95,7 @@ BeforeAll {
             [Console]::SetOut($oldOut)
             [Console]::SetError($oldErr)
         }
-        $script:Rows = @(Build-ResultTable)
+        $script:Rows = @(New-ResultTable)
         $logText = ''
         foreach ($f in @(Get-ChildItem -LiteralPath $script:LogDirT -Filter '*.log' -ErrorAction SilentlyContinue)) { $logText += [IO.File]::ReadAllText($f.FullName) }
         $r = [pscustomobject]@{ Code = $script:FinalCode; Out = $sw.ToString(); Err = $ew.ToString(); Log = $logText }
@@ -564,12 +564,12 @@ Describe 'enterprise-setup.ps1' {
             $r.Err | Should -Match 'together'
         }
 
-        It 'the usage errors give 1.30.0 and 1.4.3 as version examples' {
+        It 'the usage errors give 1.30.0 and 1.5.0 as version examples' {
             $env:ARMIS_CLI_VERSION = 'one'
             (Invoke-Setup).Err | Should -Match 'ARMIS_CLI_VERSION must look like 1\.30\.0'
             $env:ARMIS_CLI_VERSION = '1.30.0'
             $env:ARMIS_MCP_VERSION = 'two'
-            (Invoke-Setup).Err | Should -Match 'ARMIS_MCP_VERSION must look like 1\.4\.3'
+            (Invoke-Setup).Err | Should -Match 'ARMIS_MCP_VERSION must look like 1\.5\.0'
         }
 
         It 'ARMIS_INSTALLER_SHA256 rejects a malformed value' {
@@ -808,7 +808,7 @@ Describe 'enterprise-setup.ps1' {
             $install[0].Args | Should -Contain '--rotate-credentials'
             $install[0].Creds | Should -BeTrue
             Get-JsonKey (Join-Path $script:TestUser.Home '.cursor/mcp.json') mcpServers | Should -Contain 'armis-appsec'
-            $r.Out | Should -Match '(?m)^ARMIS_STATUS=ok components=\d+ failing=0$'
+            $r.Out | Should -Match '(?m)^ARMIS_STATUS=ok components=\d+ failing=0\r?$'
             $r.Out | Should -Match 'Endpoint\s+User\s+Component\s+Detected\s+Installed\s+Auth\s+Verified\s+Action needed'
         }
 

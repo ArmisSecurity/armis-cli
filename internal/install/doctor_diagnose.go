@@ -31,7 +31,7 @@ const windowsToolHangFixedIn = "1.4.2"
 
 // networkEnvPluginVersion is the first scanner plugin that reads
 // ~/.armis/network.env.
-const networkEnvPluginVersion = "1.4.3"
+const networkEnvPluginVersion = "1.5.0"
 
 const windowsToolHangHint = "This is a known bug in scanner plugin versions before v" + windowsToolHangFixedIn +
 	" on Windows: the server's git calls inherit the editor's stdin pipe and block until the editor sends another message, " +
