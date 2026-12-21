@@ -9,15 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The CLI reads the proxy from `~/.armis/network.env` when `HTTPS_PROXY` and `HTTP_PROXY` are not set, and only if the proxy can be reached; otherwise it connects as before, so a laptop away from the office network keeps working. `mcp doctor --network` names the file, or the unreachable proxy. With scanner plugin 1.5.0 or later, `mcp doctor --fix` saves a working system proxy in this file instead of the plugin's `.env`, so it no longer breaks the laptop off site. (PPSC-2209)
-- `install` and `uninstall` support VS Code Insiders (`vscode-insiders`), which keeps its MCP config in `Code - Insiders/User/mcp.json`. It is registered when detected, and `mcp doctor` suggests `armis-cli install` for it. (PPSC-2209)
-- `install --agent-hooks on|off` (or `ARMIS_AGENT_HOOKS`) turns the scan-before-commit/push/PR agent hooks on or off in Claude Code, Cursor, Codex CLI, Copilot CLI and Cline. Off removes only Armis entries; the choice is kept by `mcp update` and `mcp doctor --fix`. (PPSC-2209)
-- `scripts/enterprise-setup.sh` 2.0.0: works out the proxy from `ARMIS_PROXY`, `HTTPS_PROXY` or the macOS settings (a PAC file is evaluated, also one found by WPAD auto-discovery, and the first proxy it lists that answers is used) and saves it in `~/.armis/network.env`; tests every host the tools need and names the problem (proxy sign-in, an untrusted TLS-inspection CA and its issuer, a block page, DNS, a firewall); configures every editor armis-cli supports; installs a private Python 3.12 without admin rights when a developer has none; passes `ARMIS_AGENT_HOOKS` through and warns when no commit gate is left; skips Knowledge in `eu1`. (PPSC-2209)
-
 ### Changed
-
-- A pinned plugin install (`ARMIS_MCP_VERSION` / `--plugin-version`) downloads from `codeload.github.com` without calling the GitHub API, so many machines behind one IP no longer hit its 60-requests-an-hour limit. A reached limit is now named in the error, with the reset time. (PPSC-2209)
-- `scripts/enterprise-setup.sh` now requires `ARMIS_REGION` and, with `--non-interactive`, `ARMIS_MCP_VERSION` (unless `ARMIS_ALLOW_LATEST=1`), and armis-cli 1.30.0 or later. (PPSC-2209)
 
 ### Deprecated
 
@@ -25,6 +17,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+### Security
+
+---
+
+## [1.30.0] - 2026-12-21
+
+### Added
+
+- The CLI reads the proxy from `~/.armis/network.env` when `HTTPS_PROXY` and `HTTP_PROXY` are not set, and only if the proxy can be reached; otherwise it connects as before, so a laptop away from the office network keeps working. `mcp doctor --network` names the file, or the unreachable proxy. With scanner plugin 1.5.0 or later, `mcp doctor --fix` saves a working system proxy in this file instead of the plugin's `.env`, so it no longer breaks the laptop off site. (PPSC-2209)
+- `install` and `uninstall` support VS Code Insiders (`vscode-insiders`), which keeps its MCP config in `Code - Insiders/User/mcp.json`. It is registered when detected, and `mcp doctor` suggests `armis-cli install` for it. (PPSC-2209)
+- `install --agent-hooks on|off` (or `ARMIS_AGENT_HOOKS`) turns the scan-before-commit/push/PR agent hooks on or off in Claude Code, Cursor, Codex CLI, Copilot CLI and Cline. Off removes only Armis entries; the choice is kept by `mcp update` and `mcp doctor --fix`. (PPSC-2209)
+- `scripts/enterprise-setup.sh` 2.0.0: works out the proxy from `ARMIS_PROXY`, `HTTPS_PROXY` or the macOS settings (a PAC file is evaluated, also one found by WPAD auto-discovery, and the first proxy it lists that answers is used) and saves it in `~/.armis/network.env`; tests every host the tools need and names the problem (proxy sign-in, an untrusted TLS-inspection CA and its issuer, a block page, DNS, a firewall); configures every editor armis-cli supports; installs a private Python 3.12 without admin rights when a developer has none; passes `ARMIS_AGENT_HOOKS` through and warns when no commit gate is left; skips Knowledge in `eu1`. (PPSC-2209)
+- `scan repo --include-sbom-files` warns when SBOM components could not be reliably checked for vulnerabilities, so their findings may be missing: no CPE or purl, an unsupported package type, an invalid CPE, a Linux package without a known distribution, or no version. The warning counts them by reason and names up to five. A second warning names components whose CPEs may not describe them: several products or conflicting versions (checked against every CPE), a CPE unrelated to the package (not checked), or a CPE at another version (checked at the component's version). The exit code is unchanged, and an older server sends nothing, so nothing is printed. (#389, #390)
+- `scripts/enterprise-setup.ps1` 2.0.0, the Windows counterpart of `enterprise-setup.sh`, with the same settings, checks, JSON report and exit codes. A developer runs it without admin rights; run as SYSTEM from Intune, it configures every signed-in user. It takes the proxy from `ARMIS_PROXY`, `HTTPS_PROXY` or the Windows proxy settings (PAC files and WPAD evaluated by WinHTTP) and saves it in `%USERPROFILE%\.armis\network.env`, and it detects TLS-inspection CAs and writes a CA bundle for the tools. (#405)
+
+### Changed
+
+- A pinned plugin install (`ARMIS_MCP_VERSION` / `--plugin-version`) downloads from `codeload.github.com` without calling the GitHub API, so many machines behind one IP no longer hit its 60-requests-an-hour limit. A reached limit is now named in the error, with the reset time. (PPSC-2209)
+- `scripts/enterprise-setup.sh` now requires `ARMIS_REGION` and, with `--non-interactive`, `ARMIS_MCP_VERSION` (unless `ARMIS_ALLOW_LATEST=1`), and armis-cli 1.30.0 or later. (PPSC-2209)
+- `--region` and `ARMIS_REGION` are trimmed and lowercased and must be `us1`, `eu1` or `au1` for every command. Before, an unknown value such as `eu` or `EU1` silently used the US region. (#395)
+- `docs/ENTERPRISE-DEPLOYMENT.md` is rewritten for enterprise setup 2.0.0 on macOS and Windows. (#406)
+
+### Fixed
+
+- EU tenants' MCP servers called the US API, so every scan failed with 401 and the per-IP lockout then blocked the office. `install` and `mcp update` now write `ARMIS_REGION`, `APPSEC_API_URL` and the installer's CA variables into the plugin, Claude Code cache and Knowledge `.env` files, also when the plugin is already current, and keep the file's other lines and credentials. The region comes from `--region` / `ARMIS_REGION`, else the token exchange, else an EU `ARMIS_API_URL`, so re-running `install` fixes an existing EU laptop. (#395)
+- `mcp doctor` checks the host the MCP server calls, read from its `.env`, instead of the CLI's own host. A new "API endpoint" row names the host, the region check fails when the token's region doesn't match it, and the session check needs a session for that host. Before, it reported green on laptops whose MCP server called the wrong region. (#396)
 - VS Code and VS Code Insiders start the MCP server for developers who sign in with SSO or have not added client credentials yet: install creates the empty `.env` the entry's `envFile` names, since VS Code refuses to start a server whose `envFile` is missing. Credentials given later are added to that file. (PPSC-2209)
 - Zed gets the MCP server: `install` wrote it to `~/Library/Application Support/Zed/settings.json` on macOS and `~/.config/Zed/settings.json` on Linux, which Zed does not read. It now writes `~/.config/zed/settings.json` (Linux: `$XDG_CONFIG_HOME/zed`), and on Windows, where Zed was skipped, `%APPDATA%\Zed\settings.json`. (PPSC-2209)
 - Claude Code no longer rebuilds the MCP server's Python environment the first time it starts it. `install` now marks the environment it built as complete, so the plugin keeps it instead of downloading the dependencies again, which failed behind a proxy set only in `~/.armis/network.env`. (PPSC-2209)
@@ -33,8 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The direct-scan pre-commit hook (written by `hook init` when the plugin is not installed) now blocks only on findings. When the scan cannot run (no credentials, no network, a server error) it warns and lets the commit through, or blocks with `APPSEC_HOOK_STRICT=1`. Before, any scan error blocked the commit. (PPSC-2209)
 - The agent commit-gate hooks written for Cursor, Codex CLI, Copilot CLI and Cline get a 120-second time limit instead of 10, because plugin v1.5.0's gate scans the staged changes itself when the agent has not. (PPSC-2209)
 - `hook init` in a repository that already has the Armis pre-commit section now updates it (keeping the rest of the hook) instead of leaving it as it was, so a hook from an older armis-cli, or a switch to or from `--fail-open`, takes effect. (PPSC-2209)
-
-### Security
 
 ---
 
@@ -968,7 +984,8 @@ Manual entries for significant releases:
 
 -->
 
-[Unreleased]: https://github.com/ArmisSecurity/armis-cli/compare/v1.29.0...HEAD
+[Unreleased]: https://github.com/ArmisSecurity/armis-cli/compare/v1.30.0...HEAD
+[1.30.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.29.0...v1.30.0
 [1.29.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.28.0...v1.29.0
 [1.28.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.27.0...v1.28.0
 [1.27.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.26.0...v1.27.0
