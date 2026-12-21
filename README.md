@@ -133,7 +133,7 @@ go install github.com/ArmisSecurity/armis-cli/cmd/armis-cli@latest
 
 ### Fleet / MDM deployment (macOS)
 
-To roll out armis-cli and the Armis AppSec MCP server to many Macs, run `scripts/enterprise-setup.sh` by hand or from Jamf, Kandji or another MDM. It installs a pinned armis-cli, registers the MCP server in Cursor, VS Code with Copilot, Copilot CLI, Codex, Claude Code, Antigravity and Junie (and JetBrains projects you list), checks the result, and writes a JSON report per machine, user and component.
+To roll out armis-cli and the Armis AppSec MCP server to many Macs, run `scripts/enterprise-setup.sh` by hand or from Jamf, Kandji or another MDM. It installs a pinned armis-cli and MCP server, registers the server in every editor and code agent armis-cli supports that it finds (and JetBrains projects you list), works out the proxy (including a PAC file) and tests every host through it, installs a private Python when a developer has none, checks the result, and writes a JSON report per machine, user and component.
 
 ```bash
 ARMIS_CLI_VERSION=1.27.0 ./scripts/enterprise-setup.sh --dry-run          # preview
