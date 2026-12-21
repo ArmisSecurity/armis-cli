@@ -217,16 +217,20 @@ func runMCPDoctorWatch(cmd *cobra.Command) error {
 	return err
 }
 
-// doctorAuthCheck exchanges client credentials for a token against the same
-// API base URL the rest of the CLI uses.
-func doctorAuthCheck(ctx context.Context, id, secret string) error {
-	_, err := auth.NewAuthProviderWithContext(ctx, auth.AuthConfig{
+// doctorAuthCheck exchanges client credentials for a token at baseURL, the
+// host the MCP server calls, and returns the token's region. No region hint is
+// sent, so the region comes from the auth service rather than from --region.
+func doctorAuthCheck(ctx context.Context, baseURL, id, secret string) (string, error) {
+	// armis:ignore cwe:918 reason:baseURL is the API URL the user's own MCP .env configures, or a hardcoded regional host; NewAuthClient enforces HTTPS for non-localhost hosts
+	provider, err := auth.NewAuthProviderWithContext(ctx, auth.AuthConfig{
 		ClientID:     id,
 		ClientSecret: secret,
-		BaseURL:      getAPIBaseURL(),
-		Region:       region,
+		BaseURL:      baseURL,
 	})
-	return err
+	if err != nil {
+		return "", err
+	}
+	return provider.GetRegion(ctx)
 }
 
 // applyDoctorFixes performs the repairs the report calls for and reports
@@ -531,8 +535,19 @@ func runMCPDoctorNetwork(cmd *cobra.Command) error {
 	if mcpDoctorFormat != agentFormatPlain {
 		return fmt.Errorf("--network prints a plain-text report; remove --format")
 	}
-	if !netcheck.Run(cmd.Context(), netcheck.Options{BaseURL: getAPIBaseURL(), Out: cmd.ErrOrStderr()}) {
+	out := cmd.ErrOrStderr()
+	cliURL := getAPIBaseURL()
+	ok := mcpDoctorNetCheck(cmd.Context(), netcheck.Options{BaseURL: cliURL, Out: out})
+	if ep, installed := install.ScannerEndpoint(); installed && ep.Issuer != install.APIRoot(cliURL) {
+		_, _ = fmt.Fprintf(out, "\nThe MCP server calls %s (%s), not the CLI's %s; checking it too.\n\n", ep.APIURL, ep.Source, cliURL)
+		// armis:ignore cwe:918 reason:ep.APIURL is the API URL the user's own MCP .env configures, or a hardcoded regional host; the check sends no credentials
+		ok = mcpDoctorNetCheck(cmd.Context(), netcheck.Options{BaseURL: ep.APIURL, Out: out}) && ok
+	}
+	if !ok {
 		return fmt.Errorf("the Armis API could not be reached with the current network settings")
 	}
 	return nil
 }
+
+// mcpDoctorNetCheck is netcheck.Run, swappable in tests.
+var mcpDoctorNetCheck = netcheck.Run

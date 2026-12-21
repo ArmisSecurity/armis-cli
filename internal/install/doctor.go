@@ -16,8 +16,6 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
-
-	"github.com/ArmisSecurity/armis-cli/internal/auth"
 )
 
 // maxHandshakeLineSize bounds a single line read from a spawned MCP server's
@@ -264,10 +262,12 @@ type DoctorOptions struct {
 	// Timeout bounds how long the handshake waits for a response. Defaults to
 	// DefaultHandshakeTimeout when zero.
 	Timeout time.Duration
-	// AuthCheck, when set and Handshake is true, verifies the scanner's client
-	// credentials against the Armis API. Injected by the caller so this
-	// package stays independent of the auth client.
-	AuthCheck func(ctx context.Context, clientID, clientSecret string) error
+	// AuthCheck, when set and Handshake is true, exchanges the scanner's
+	// client credentials for a token at baseURL (the host the server calls)
+	// and returns the region the token was issued for ("" when unknown).
+	// Injected by the caller so this package stays independent of the auth
+	// client.
+	AuthCheck func(ctx context.Context, baseURL, clientID, clientSecret string) (region string, err error)
 	// NetCheck, when set and Handshake is true, checks the connection to the
 	// Armis API with the CLI's own HTTP stack and writes the step-by-step
 	// report to w. It returns whether the API was reachable. Injected by the
@@ -501,7 +501,16 @@ func checkScannerPlugin(d *doctorRun, ei *EditorInstaller) {
 	}
 	report.add(component, "server script", StatusOK, serverPy)
 
-	env := checkCredentials(report, component, ei.EnvFilePath())
+	env, _ := parseEnvFile(ei.EnvFilePath())
+	ep := scannerEndpoint(env, d.scannerVersion)
+	if ep.Rejected != "" {
+		report.add(component, "API endpoint", StatusFail, ep.Rejected).
+			hint(ep.rejectedHint())
+	} else {
+		report.add(component, "API endpoint", StatusOK, ep.describe())
+	}
+	env = checkCredentials(report, component, ei.EnvFilePath(), ep.sessionIssuers())
+	target := checkSessionRegion(report, component, env, ep, ei.EnvFilePath())
 
 	// Plugin versions that keep their own log write it here; include the
 	// recent part in the support bundle.
@@ -516,9 +525,9 @@ func checkScannerPlugin(d *doctorRun, ei *EditorInstaller) {
 		// VS Code does via envFile; editors without envFile rely on the server
 		// loading .env itself, which it does from its own directory.
 		d.probe(component, "", serverLaunch{Command: pythonPath, Args: []string{serverPy}, EnvFile: ei.EnvFilePath(), Env: env})
-		checkServerNetwork(d, component, pythonPath, env, ei.EnvFilePath(), serverAPIURL(env), false)
-		checkCLINetwork(d, component, serverAPIURL(env))
-		checkAuth(d, component, env)
+		target = checkAuth(d, component, env, target, ei.EnvFilePath())
+		checkServerNetwork(d, component, pythonPath, env, ei.EnvFilePath(), target.APIURL, false)
+		checkCLINetwork(d, component, target.APIURL)
 	}
 }
 
@@ -633,7 +642,7 @@ func checkKnowledgePlugin(d *doctorRun, k *ManifestKnowledge) {
 		report.add(subComponent, "python venv", StatusOK, withPythonVersion(pythonPath, pyVersion))
 
 		envFile := filepath.Join(envDir, ".env")
-		env := checkCredentials(report, subComponent, envFile)
+		env := checkCredentials(report, subComponent, envFile, nil)
 
 		if d.opts.Handshake {
 			d.probe(subComponent, "", serverLaunch{Command: pythonPath, Args: []string{bridge}, EnvFile: envFile, Env: env})
@@ -662,32 +671,17 @@ const credentialsMissingHint = "Neither this file nor ~/.armis/.sessions (writte
 	"and never reach servers launched by VS Code. Either run 'armis-cli install --interactive' to save a client ID and secret to this file, " +
 	"or run 'armis-cli auth login' to sign in with SSO."
 
-// sessionUsable reports whether ~/.armis/.sessions holds a login the servers
-// could use. A var so tests can stub it.
-var sessionUsable = func() bool {
-	store := auth.NewTokenStore()
-	for _, env := range store.Environments() {
-		tok, _ := store.Load(env)
-		if tok != nil && (tok.RefreshToken != "" || tok.ExpiresAt.After(time.Now())) {
-			return true
-		}
-	}
-	return false
-}
-
 const sessionCredentialsDetail = //nolint:gosec // G101: message text, not a credential
 "no client credentials in .env; the server will use the armis-cli login in ~/.armis/.sessions"
 
 // checkCredentials validates envFile carries both required credentials and
-// returns its contents for reuse by a following live handshake.
-func checkCredentials(report *DoctorReport, component, envFile string) map[string]string {
+// returns its contents for reuse by a following live handshake. Without them
+// the server needs an armis-cli login under one of issuers (none accepts any
+// login).
+func checkCredentials(report *DoctorReport, component, envFile string, issuers []string) map[string]string {
 	env, err := parseEnvFile(envFile)
 	if err != nil {
-		if sessionUsable() {
-			report.add(component, "credentials", StatusOK, sessionCredentialsDetail).short("armis-cli login")
-			return env
-		}
-		report.add(component, "credentials", StatusWarn, fmt.Sprintf("%s: %v", envFile, err)).hint(credentialsMissingHint)
+		checkSessionLogin(report, component, issuers, fmt.Sprintf("%s: %v", envFile, err))
 		return env
 	}
 	keys := make([]string, 0, len(env))
@@ -713,38 +707,33 @@ func checkCredentials(report *DoctorReport, component, envFile string) map[strin
 			hint("Some editors and the server's .env loader misread the first variable when a BOM is present. Re-save the file as \"UTF-8\" (not \"UTF-8 with BOM\").")
 	}
 	if env["ARMIS_CLIENT_ID"] == "" || env["ARMIS_CLIENT_SECRET"] == "" {
-		if sessionUsable() {
-			report.add(component, "credentials", StatusOK, sessionCredentialsDetail).short("armis-cli login")
-			return env
-		}
-		report.add(component, "credentials", StatusWarn,
-			fmt.Sprintf("ARMIS_CLIENT_ID/ARMIS_CLIENT_SECRET not set in %s and no armis-cli login found", envFile)).hint(credentialsMissingHint)
+		checkSessionLogin(report, component, issuers,
+			fmt.Sprintf("ARMIS_CLIENT_ID/ARMIS_CLIENT_SECRET not set in %s and no armis-cli login found", envFile))
 		return env
 	}
 	report.add(component, "credentials", StatusOK, "configured")
 	return env
 }
 
-// checkAuth exchanges the scanner's client credentials for a token, proving
-// they're valid for this tenant before the user ever reaches a tool call.
-func checkAuth(d *doctorRun, component string, env map[string]string) {
-	if d.opts.AuthCheck == nil || env["ARMIS_CLIENT_ID"] == "" || env["ARMIS_CLIENT_SECRET"] == "" {
-		return
+// checkAuth exchanges the scanner's client credentials for a token at the
+// host the server exchanges them at, proving they're valid for this tenant
+// before the user ever reaches a tool call, and that the token's region is
+// served by the host the server calls. It returns that host.
+func checkAuth(d *doctorRun, component string, env map[string]string, ep Endpoint, envFile string) Endpoint {
+	if d.opts.AuthCheck == nil || ep.Rejected != "" || env["ARMIS_CLIENT_ID"] == "" || env["ARMIS_CLIENT_SECRET"] == "" {
+		return ep
 	}
-	// Mirrors auth.init_auth: an explicit SSO opt-in makes the server ignore
-	// client credentials, so validating them would report on unused config.
-	if method := firstNonEmpty(env["ARMIS_DEFAULT_AUTH_METHOD"], os.Getenv("ARMIS_DEFAULT_AUTH_METHOD")); strings.EqualFold(strings.TrimSpace(method), "sso") {
-		source := "in .env"
-		if env["ARMIS_DEFAULT_AUTH_METHOD"] == "" {
-			source = "in this shell only, which editors don't inherit"
-		}
+	// An explicit SSO opt-in makes the server ignore client credentials, so
+	// validating them would report on unused config.
+	if sso, source := ssoOptIn(env); sso {
 		d.report.add(component, "authentication", StatusInfo,
 			"ARMIS_DEFAULT_AUTH_METHOD=sso is set "+source+": the server ignores the client ID and secret and signs in with the armis-cli login (SSO)")
-		return
+		return ep
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), networkProbeTimeout)
 	defer cancel()
-	if err := d.opts.AuthCheck(ctx, env["ARMIS_CLIENT_ID"], env["ARMIS_CLIENT_SECRET"]); err != nil {
+	tokenRegion, err := d.opts.AuthCheck(ctx, ep.Issuer, env["ARMIS_CLIENT_ID"], env["ARMIS_CLIENT_SECRET"])
+	if err != nil {
 		msg := err.Error()
 		c := d.report.add(component, "authentication", StatusFail, msg)
 		lower := strings.ToLower(msg)
@@ -759,10 +748,28 @@ func checkAuth(d *doctorRun, component string, env map[string]string) {
 		default:
 			c.hint("Check network access to the Armis API from this machine (proxy, firewall, VPN).")
 		}
-		return
+		return ep
 	}
-	d.report.add(component, "authentication", StatusOK, "the client ID and secret in .env were accepted by the Armis API").
+	d.report.add(component, "authentication", StatusOK, "the client ID and secret in .env were accepted by "+ep.Issuer).
 		short("credentials accepted")
+	return checkRegion(d.report, component, ep, tokenRegion, "client credentials' token", envFile)
+}
+
+// checkSessionRegion compares the region of the armis-cli login a server
+// without client credentials (or under an SSO opt-in) signs in with against
+// the host it calls, and returns the host it calls with that login.
+func checkSessionRegion(report *DoctorReport, component string, env map[string]string, ep Endpoint, envFile string) Endpoint {
+	if sso, _ := ssoOptIn(env); !sso && env["ARMIS_CLIENT_ID"] != "" && env["ARMIS_CLIENT_SECRET"] != "" {
+		return ep
+	}
+	issuer, tok := chooseSession(usableSessions(), ep.sessionIssuers())
+	if tok == nil {
+		return ep
+	}
+	if issuer != ep.Issuer {
+		ep = Endpoint{APIURL: issuer + "/api/v1", Issuer: issuer, Source: "the armis-cli login's host", FollowsToken: true}
+	}
+	return checkRegion(report, component, ep, sessionRegion(tok), "armis-cli login", envFile)
 }
 
 // checkServerNetwork runs the network probe with the server's own Python

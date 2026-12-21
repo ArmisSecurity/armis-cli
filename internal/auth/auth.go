@@ -500,6 +500,27 @@ type jwtClaims struct {
 	Region     string // deployment region (optional)
 }
 
+// TokenIssuedAt returns a JWT's iat claim, or the zero time when token is not
+// a JWT or has no iat.
+func TokenIssuedAt(token string) time.Time {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return time.Time{}
+	}
+	// armis:ignore cwe:287 cwe:327 reason:only reads the issue time to order local sessions; no auth decision rests on it
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}
+	}
+	var data struct {
+		Iat float64 `json:"iat"`
+	}
+	if json.Unmarshal(payload, &data) != nil || data.Iat <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(int64(data.Iat), 0)
+}
+
 // parseJWTClaims extracts claims from a JWT without signature verification.
 // The JWT format is: header.payload.signature (base64url encoded)
 // We only need to decode the payload to extract customer_id and exp.
