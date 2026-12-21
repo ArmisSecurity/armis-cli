@@ -205,12 +205,12 @@ func TestPluginVersionFromStderr(t *testing.T) {
 
 func TestCheckAuthSkipsCredentialsUnderSSO(t *testing.T) {
 	called := false
-	d := newDoctorRun(DoctorOptions{Handshake: true, AuthCheck: func(context.Context, string, string) error {
+	d := newDoctorRun(DoctorOptions{Handshake: true, AuthCheck: func(context.Context, string, string, string) (string, error) {
 		called = true
-		return nil
+		return "", nil
 	}})
 	t.Setenv("ARMIS_DEFAULT_AUTH_METHOD", "SSO")
-	checkAuth(d, "scanner", map[string]string{"ARMIS_CLIENT_ID": "id", "ARMIS_CLIENT_SECRET": "s"})
+	checkAuth(d, "scanner", map[string]string{"ARMIS_CLIENT_ID": "id", "ARMIS_CLIENT_SECRET": "s"}, scannerEndpoint(nil, "1.4.2"), "/p/.env")
 	if called {
 		t.Error("client credentials were validated although the server ignores them under SSO")
 	}
@@ -279,10 +279,10 @@ func TestCheckCLINetwork(t *testing.T) {
 
 func TestCheckAuthHintsAtNetworkCheckOnHandshakeTimeout(t *testing.T) {
 	t.Setenv("ARMIS_DEFAULT_AUTH_METHOD", "")
-	d := newDoctorRun(DoctorOptions{Handshake: true, AuthCheck: func(context.Context, string, string) error {
-		return errors.New(`Post "https://moose.armis.com/api/v1/auth/token": net/http: TLS handshake timeout`)
+	d := newDoctorRun(DoctorOptions{Handshake: true, AuthCheck: func(context.Context, string, string, string) (string, error) {
+		return "", errors.New(`Post "https://moose.armis.com/api/v1/auth/token": net/http: TLS handshake timeout`)
 	}})
-	checkAuth(d, "scanner", map[string]string{"ARMIS_CLIENT_ID": "id", "ARMIS_CLIENT_SECRET": "s"})
+	checkAuth(d, "scanner", map[string]string{"ARMIS_CLIENT_ID": "id", "ARMIS_CLIENT_SECRET": "s"}, scannerEndpoint(nil, "1.4.2"), "/p/.env")
 	c := wantStatus(t, checkMap(d.report), "scanner/authentication", StatusFail)
 	if !strings.Contains(c.Remediation, "armis-cli mcp doctor --network") {
 		t.Errorf("remediation = %q", c.Remediation)

@@ -148,7 +148,7 @@ Every value can come from the environment, or from the defaults in the script's 
 | `ARMIS_CLI_VERSION` | none | armis-cli release to install, `1.30.0` or later. The installer is fetched from the same tag. Unset in an interactive run, or `latest`, means the latest release. |
 | `ARMIS_ALLOW_LATEST` | `0` | `1` allows unpinned armis-cli and MCP server installs with `--non-interactive`. The script resolves the latest release tag and downloads the installer from that tag, never from `main`. |
 | `ARMIS_MCP_VERSION` | none | MCP server release to pin, for example `1.4.3`. Required with `--non-interactive` unless `ARMIS_ALLOW_LATEST=1`. See [Pinned versions](#pinned-versions). |
-| `ARMIS_REGION` | none | Required for installs: `us1`, `eu1` or `au1`. |
+| `ARMIS_REGION` | none | Required for installs: `us1`, `eu1` or `au1`. armis-cli install writes it, with the matching `APPSEC_API_URL`, into every MCP `.env`. |
 | `ARMIS_TENANT_ID` | none | Tenant. Required for `sso`. |
 | `ARMIS_AUTH_MODE` | `client-credentials` | `client-credentials` or `sso`. |
 | `ARMIS_CLIENT_ID`, `ARMIS_CLIENT_SECRET` | none | Client credentials. |
@@ -345,7 +345,7 @@ Do not pass credentials as MDM policy parameters, because Jamf and Kandji show p
 
 The script never puts credentials in command-line arguments, so they do not appear in `ps`. They reach armis-cli only through the process environment. They are not written to the log or the report, and a masking filter also hides the secret value if a command echoes it.
 
-Each editor starts the MCP server without your shell environment, so credentials must also be in the `.env` files that armis-cli writes. armis-cli does not overwrite an existing `.env` on its own. With client credentials, the script therefore runs `armis-cli install --rotate-credentials`, which:
+Each editor starts the MCP server without your shell environment, so credentials and the region must also be in the `.env` files that armis-cli writes. armis-cli merges the region (`ARMIS_REGION`, `APPSEC_API_URL`) and the CA variables into those files on every run, keeping their other lines. It does not replace the credentials in an existing `.env` on its own. With client credentials, the script therefore runs `armis-cli install --rotate-credentials`, which:
 
 - rewrites every `.env` armis-cli manages (the shared plugin, the Claude Code plugin cache and Knowledge) at mode `0600`;
 - keeps other keys;

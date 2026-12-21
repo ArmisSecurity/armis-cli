@@ -617,7 +617,7 @@ const envHTTPSProxy = "HTTPS_PROXY"
 // hasProxyEnv reports whether a proxy is already configured for the server,
 // either in its env file or the inherited environment.
 func hasProxyEnv(env map[string]string) bool {
-	for _, k := range []string{envHTTPSProxy, "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+	for _, k := range proxyEnvKeys {
 		if env[k] != "" || os.Getenv(k) != "" {
 			return true
 		}
@@ -641,24 +641,6 @@ const (
 	appsecProdURL = "https://moose.armis.com/api/v1"
 	appsecDevURL  = "https://moose-dev.armis.com/api/v1"
 )
-
-// serverAPIURL resolves the API URL the scanner server will call, mirroring
-// scanner_core.py: APPSEC_API_URL wins, else APPSEC_ENV picks dev or prod.
-func serverAPIURL(env map[string]string) string {
-	get := func(k string) string {
-		if v := env[k]; v != "" {
-			return v
-		}
-		return os.Getenv(k)
-	}
-	if u := get("APPSEC_API_URL"); u != "" {
-		return u
-	}
-	if strings.EqualFold(get("APPSEC_ENV"), "dev") {
-		return appsecDevURL
-	}
-	return appsecProdURL
-}
 
 // knowledgeAPIURLs are the bridge's default API hosts per environment
 // directory, mirroring _DEFAULT_API_URL in armis-knowledge-mcp's bridge.py.

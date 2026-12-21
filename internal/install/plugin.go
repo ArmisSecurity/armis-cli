@@ -5,7 +5,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,13 +17,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ArmisSecurity/armis-cli/internal/httpclient"
 )
 
-const githubAPIHost = "api.github.com"
+const (
+	githubAPIHost      = "api.github.com"
+	githubCodeloadHost = "codeload.github.com"
+)
 
 const (
 	osWindows = "windows"
@@ -31,7 +38,7 @@ const (
 const (
 	pluginRepo        = "ArmisSecurity/armis-appsec-mcp"
 	releasesURL       = "https://api.github.com/repos/" + pluginRepo + "/releases/latest"
-	releaseByTagURL   = "https://api.github.com/repos/" + pluginRepo + "/releases/tags/v"
+	pinnedTarballURL  = "https://" + githubCodeloadHost + "/" + pluginRepo + "/tar.gz/refs/tags/v"
 	downloadTimeout   = 60 * time.Second
 	maxArchiveBytes   = 50 * 1024 * 1024  // 50 MB safety limit
 	maxExtractedSize  = 100 * 1024 * 1024 // 100 MB total extracted size
@@ -48,8 +55,11 @@ type githubRelease struct {
 
 // PluginInstaller handles downloading and setting up the Armis AppSec MCP plugin.
 type PluginInstaller struct {
-	httpClient        *http.Client
-	releasesURL       string
+	httpClient  *http.Client
+	releasesURL string
+	// tarballBase is where a pinned release is downloaded from, followed by the
+	// version; empty means pinnedTarballURL.
+	tarballBase       string
 	pin               string
 	installedVersion  string
 	skipURLValidation bool
@@ -63,14 +73,19 @@ func newPluginInstaller() *PluginInstaller {
 	}
 }
 
-// releaseURL is the GitHub endpoint for the release to install: the pinned tag
-// when a pin is set, the latest release otherwise. A releasesURL other than the
-// default is a test override and is used as is.
-func (pi *PluginInstaller) releaseURL() string {
-	if pi.pin != "" && pi.releasesURL == releasesURL {
-		return releaseByTagURL + pi.pin
+// release returns the release to install. A pinned one is downloaded straight
+// from codeload.github.com, so it needs no GitHub API request: unauthenticated,
+// the API allows 60 an hour per IP address, which installs behind one office
+// NAT exhaust. Only the latest release is looked up through the API.
+func (pi *PluginInstaller) release() (*githubRelease, error) {
+	if pi.pin == "" {
+		return pi.fetchLatestRelease()
 	}
-	return pi.releasesURL
+	base := pi.tarballBase
+	if base == "" {
+		base = pinnedTarballURL
+	}
+	return &githubRelease{TagName: "v" + pi.pin, TarballURL: base + pi.pin}, nil
 }
 
 // InstalledVersion returns the version that was installed (available after FetchAndInstall).
@@ -93,7 +108,7 @@ func (pi *PluginInstaller) LatestVersion() (string, error) {
 
 // FetchAndInstall downloads the latest release and sets up the plugin in destDir.
 func (pi *PluginInstaller) FetchAndInstall(destDir string) error {
-	release, err := pi.fetchLatestRelease()
+	release, err := pi.release()
 	if err != nil {
 		return fmt.Errorf("failed to fetch release: %w", err)
 	}
@@ -104,6 +119,10 @@ func (pi *PluginInstaller) FetchAndInstall(destDir string) error {
 	}
 
 	if err := pi.downloadAndExtract(release.TarballURL, destDir); err != nil {
+		var se *gitHubStatusError
+		if pi.pin != "" && errors.As(err, &se) && se.status == http.StatusNotFound {
+			return fmt.Errorf("no armis-appsec-mcp release v%s (HTTP 404) — check %s or use --plugin-version latest", pi.pin, EnvMCPVersion)
+		}
 		return fmt.Errorf("failed to download plugin: %w", err)
 	}
 
@@ -115,7 +134,7 @@ func (pi *PluginInstaller) FetchAndInstall(destDir string) error {
 }
 
 func (pi *PluginInstaller) fetchLatestRelease() (*githubRelease, error) {
-	target := pi.releaseURL()
+	target := pi.releasesURL
 	if !pi.skipURLValidation {
 		if err := validateGitHubURL(target); err != nil {
 			return nil, fmt.Errorf("invalid releases URL: %w", err)
@@ -134,11 +153,12 @@ func (pi *PluginInstaller) fetchLatestRelease() (*githubRelease, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusNotFound && pi.pin != "" {
-		return nil, fmt.Errorf("no armis-appsec-mcp release v%s (HTTP 404) — check %s or use --plugin-version latest", pi.pin, EnvMCPVersion)
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API returned HTTP %d — is there a published release?", resp.StatusCode)
+		se := newGitHubStatusError(resp)
+		if se.rateLimited {
+			return nil, fmt.Errorf("%w; set %s or --plugin-version to install without the GitHub API", se, EnvMCPVersion)
+		}
+		return nil, fmt.Errorf("%w — is there a published release?", se)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -179,7 +199,7 @@ func (pi *PluginInstaller) downloadAndExtract(tarballURL, destDir string) error 
 func downloadAndExtractTarball(client *http.Client, tarballURL, destDir, subtree string, skipURLValidation bool) error {
 	// armis:ignore cwe:918 reason:skipURLValidation parameter allows test-only bypass of URL validation; production usage always validates
 	if !skipURLValidation {
-		if err := validateGitHubURL(tarballURL); err != nil {
+		if err := validateGitHubURL(tarballURL, githubAPIHost, githubCodeloadHost); err != nil {
 			return fmt.Errorf("invalid tarball URL: %w", err)
 		}
 	}
@@ -197,7 +217,7 @@ func downloadAndExtractTarball(client *http.Client, tarballURL, destDir, subtree
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+		return newGitHubStatusError(resp)
 	}
 
 	reader := io.LimitReader(resp.Body, maxArchiveBytes)
@@ -427,6 +447,24 @@ func buildVenv(python, dir, reqsFile string) error {
 	if err := pipCmd.Run(); err != nil {
 		return fmt.Errorf("step 3/3 (installing dependencies): %w%s", err, pipFailureHint(pipOut.String()))
 	}
+	return markDepsInstalled(dir, reqsFile)
+}
+
+// depsSentinel marks a venv whose requirements are installed. The plugin's
+// run.sh deletes and rebuilds a venv without it on first start, using the
+// Python and proxy of the editor's environment rather than this install's.
+const depsSentinel = ".deps-installed"
+
+// markDepsInstalled writes the hex SHA-256 of reqsFile to the venv's sentinel.
+func markDepsInstalled(venvDir, reqsFile string) error {
+	reqs, err := os.ReadFile(reqsFile) //nolint:gosec // G304: requirements.txt inside the plugin dir we just installed
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", reqsFile, err)
+	}
+	sum := sha256.Sum256(reqs)
+	if err := os.WriteFile(filepath.Join(venvDir, depsSentinel), []byte(hex.EncodeToString(sum[:])+"\n"), 0o600); err != nil { //nolint:gosec // G703: venvDir is the venv this install just built
+		return fmt.Errorf("marking the venv as built: %w", err)
+	}
 	return nil
 }
 
@@ -474,7 +512,12 @@ func pipFailureHint(output string) string {
 	return ""
 }
 
-func validateGitHubURL(rawURL string) error {
+// validateGitHubURL checks that rawURL is https on one of hosts, by default
+// api.github.com only.
+func validateGitHubURL(rawURL string, hosts ...string) error {
+	if len(hosts) == 0 {
+		hosts = []string{githubAPIHost}
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("malformed URL: %w", err)
@@ -482,10 +525,42 @@ func validateGitHubURL(rawURL string) error {
 	if u.Scheme != "https" {
 		return fmt.Errorf("URL scheme must be https, got %q", u.Scheme)
 	}
-	if u.Host != githubAPIHost {
-		return fmt.Errorf("URL host must be %s, got %q", githubAPIHost, u.Host)
+	for _, h := range hosts {
+		if u.Host == h {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("URL host must be %s, got %q", strings.Join(hosts, " or "), u.Host)
+}
+
+// gitHubStatusError is a non-200 answer from GitHub.
+type gitHubStatusError struct {
+	status      int
+	rateLimited bool
+	reset       time.Time
+}
+
+func newGitHubStatusError(resp *http.Response) *gitHubStatusError {
+	se := &gitHubStatusError{status: resp.StatusCode}
+	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) &&
+		resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		se.rateLimited = true
+		if secs, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			se.reset = time.Unix(secs, 0)
+		}
+	}
+	return se
+}
+
+func (e *gitHubStatusError) Error() string {
+	if !e.rateLimited {
+		return fmt.Sprintf("GitHub returned HTTP %d", e.status)
+	}
+	msg := fmt.Sprintf("GitHub API rate limit reached (HTTP %d; 60 requests an hour per IP address without sign-in)", e.status)
+	if !e.reset.IsZero() {
+		msg += "; it resets at " + e.reset.Local().Format("15:04")
+	}
+	return msg
 }
 
 func extractFile(target string, r io.Reader, perm os.FileMode) error {
@@ -657,33 +732,45 @@ const (
 	envClientSecret = "ARMIS_CLIENT_SECRET" //nolint:gosec // variable name, not a credential
 )
 
-// writeEnvFromEnvironment writes ARMIS_CLIENT_ID and ARMIS_CLIENT_SECRET to a .env
-// file if both are set in the current process environment. Returns nil if the file
-// was written or if there is nothing to do (file exists or env vars unset).
-// Returns an error if the file's existence cannot be determined or if the write fails.
+// writeEnvFromEnvironment brings the .env at envPath up to date: it fills in
+// missing credentials (missingCredentialVars) and merges in the region, API URL
+// and CA settings (connectionEnvVars), keeping every other line, and prints the
+// changed settings. A file with nothing to change is not rewritten.
 func writeEnvFromEnvironment(envPath string) error {
-	if _, err := os.Stat(envPath); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("checking env file: %w", err)
+	existing, err := parseEnvFile(envPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("reading env file: %w", err)
 	}
 
+	vars := missingCredentialVars(existing)
+	vars = append(vars, connectionEnvVars(existing)...)
+
+	// armis:ignore cwe:73 reason:envPath constructed from pluginDir (known cache dir) + hardcoded ".env" filename
+	changes, err := mergeEnvFile(envPath, existing, vars)
+	if err != nil {
+		return fmt.Errorf("writing env file: %w", err)
+	}
+	reportEnvChanges(envPath, changes)
+	return nil
+}
+
+// missingCredentialVars returns the ARMIS_CLIENT_ID and ARMIS_CLIENT_SECRET
+// from the process environment that the .env contents existing lack. Both must
+// be set in the environment. Credentials already in the file are never
+// replaced, and a secret is added next to a client ID only when the IDs match.
+func missingCredentialVars(existing map[string]string) [][2]string {
 	clientID := os.Getenv(envClientID)
 	clientSecret := os.Getenv(envClientSecret)
-	if clientID == "" || clientSecret == "" {
+	if clientID == "" || clientSecret == "" || existing[envClientSecret] != "" {
 		return nil
 	}
-
 	// armis:ignore cwe:522 reason:CLI writes credentials to .env file with 0600 permissions for local auth config
-	content := fmt.Sprintf("ARMIS_CLIENT_ID=%s\nARMIS_CLIENT_SECRET=%s\n", clientID, clientSecret)
-	// armis:ignore cwe:73 reason:envPath constructed from pluginDir (known cache dir) + hardcoded ".env" filename
-	if err := os.MkdirAll(filepath.Dir(envPath), 0o750); err != nil {
-		return fmt.Errorf("creating env directory: %w", err)
-	}
-	// armis:ignore cwe:73 reason:envPath constructed from pluginDir (known cache dir) + hardcoded ".env" filename
-	// armis:ignore cwe:522 reason:credentials written to 0600 file in user-local plugin dir; required for MCP server auth
-	if err := os.WriteFile(filepath.Clean(envPath), []byte(content), 0o600); err != nil { // #nosec G703 - envPath is constructed from pluginDir + ".env"
-		return fmt.Errorf("writing env file: %w", err)
+	secret := [2]string{envClientSecret, clientSecret}
+	switch existing[envClientID] {
+	case "":
+		return [][2]string{{envClientID, clientID}, secret}
+	case clientID:
+		return [][2]string{secret}
 	}
 	return nil
 }
@@ -705,7 +792,8 @@ func WriteEnvFromValues(envPath, clientID, clientSecret string) error {
 // Full-line comments, blank lines, and other variables are preserved; a
 // UTF-8 BOM is dropped. An inline comment on a replaced assignment's line is
 // not preserved, since the new value replaces the whole line. An existing
-// file is backed up to .env.bak, and the write is atomic.
+// file is backed up to .env.bak, and the write is atomic. A new file gets mode
+// 0600; an existing one keeps its mode, narrowed to 0600 at most.
 // armis:ignore cwe:73 reason:envPath derived from known plugin dir + ".env"; callers are internal install/doctor functions
 func SetEnvFileVars(envPath string, vars [][2]string) error {
 	return setEnvFileVars(envPath, vars, true)
@@ -722,8 +810,13 @@ func setEnvFileVars(envPath string, vars [][2]string, backup bool) error {
 	cleanPath := filepath.Clean(envPath)
 
 	var lines []string
+	mode := os.FileMode(0o600)
 	// Back up existing file via copy (not rename) so the original remains if a later step fails
-	if _, err := os.Stat(cleanPath); err == nil {
+	if info, err := os.Stat(cleanPath); err == nil {
+		// Keep a stricter mode the user chose, but never more open than 0600.
+		if perm := info.Mode().Perm() & 0o600; perm&0o400 != 0 {
+			mode = perm
+		}
 		if backup {
 			bakPath := cleanPath + ".bak"
 			// armis:ignore cwe:73 reason:bakPath derived from cleanPath which is constructed from known plugin dir + ".env"
@@ -789,7 +882,7 @@ func setEnvFileVars(envPath string, vars [][2]string, backup bool) error {
 		_ = os.Remove(tmpPath) //nolint:gosec // G703: tmpPath from os.CreateTemp in known plugin dir
 		return fmt.Errorf("writing temp env file: %w", err)
 	}
-	if err := tmpFile.Chmod(0o600); err != nil {
+	if err := tmpFile.Chmod(mode); err != nil {
 		_ = os.Remove(tmpPath) //nolint:gosec // G703: tmpPath from os.CreateTemp in known plugin dir
 		return fmt.Errorf("setting env file permissions: %w", err)
 	}

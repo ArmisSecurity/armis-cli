@@ -1,6 +1,8 @@
 package install
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -76,6 +78,22 @@ func TestCreatePluginVenv_ReplacesExistingVenv(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(pluginDir, leftover)); !os.IsNotExist(err) {
 			t.Errorf("%s should not remain", leftover)
 		}
+	}
+}
+
+func TestCreatePluginVenv_MarksDepsInstalled(t *testing.T) {
+	pluginDir, _ := setupFakeVenvEnv(t)
+
+	if err := createPluginVenv(pluginDir); err != nil {
+		t.Fatalf("createPluginVenv: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(pluginDir, ".venv", depsSentinel)) //nolint:gosec // test temp dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("x\n"))
+	if want := hex.EncodeToString(sum[:]) + "\n"; string(got) != want {
+		t.Errorf("sentinel = %q, want %q (run.sh compares it to the sha256 of requirements.txt)", got, want)
 	}
 }
 

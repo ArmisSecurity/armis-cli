@@ -122,9 +122,14 @@ func ProxyFor(target *url.URL) (*url.URL, string, error) {
 // proxy that was actually chosen, so it stays correct on platforms where the
 // operating system supplies the setting.
 func proxySource(u *url.URL) string {
+	netEnv := networkEnvSnapshot()
 	switch {
+	case u == nil && netEnv.unreachable != "":
+		return fmt.Sprintf("no proxy: the proxy in %s (%s) could not be reached, so the CLI connects directly", netEnv.path, netEnv.unreachable)
 	case u == nil:
 		return "no proxy applies to this host (none is configured, or it is excluded)"
+	case netEnv.applied:
+		return netEnv.path
 	case envTrue(EnvNoSystemProxy):
 		return "environment variables only (" + EnvNoSystemProxy + " is set)"
 	case proxyEnvSet():
@@ -142,6 +147,9 @@ func proxySource(u *url.URL) string {
 // advice depends on where the proxy comes from: ARMIS_NO_SYSTEM_PROXY has no
 // effect on a proxy that HTTPS_PROXY or HTTP_PROXY supplies.
 func BypassProxyAdvice(host string) string {
+	if netEnv := networkEnvSnapshot(); netEnv.applied {
+		return fmt.Sprintf("To try without the proxy, set NO_PROXY=%s or remove the proxy from %s", host, netEnv.path)
+	}
 	if proxyEnvSet() {
 		return fmt.Sprintf("To try without the proxy, unset HTTPS_PROXY and HTTP_PROXY, or set NO_PROXY=%s", host)
 	}

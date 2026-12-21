@@ -46,7 +46,7 @@ func printInstallSummary(w io.Writer, s installSummary) {
 	hasVSCode := false
 	for _, e := range editors {
 		rows = append(rows, row{e.Name, e.ConfigPath()})
-		if e.ID == install.EditorVSCode {
+		if e.ID == install.EditorVSCode || e.ID == install.EditorVSCodeInsiders {
 			hasVSCode = true
 		}
 	}

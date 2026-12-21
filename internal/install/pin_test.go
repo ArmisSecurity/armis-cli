@@ -127,38 +127,49 @@ func TestWriteManifestPersistsAndClearsPin(t *testing.T) {
 	}
 }
 
-func TestPluginInstallerReleaseURL(t *testing.T) {
+func TestPinnedReleaseNeedsNoGitHubAPI(t *testing.T) {
 	isolatePin(t)
-
-	if got := newPluginInstaller().releaseURL(); got != releasesURL {
-		t.Errorf("unpinned URL = %q, want %q", got, releasesURL)
-	}
 
 	if err := SetVersionPin("v1.4.2"); err != nil {
 		t.Fatal(err)
 	}
-	want := "https://api.github.com/repos/ArmisSecurity/armis-appsec-mcp/releases/tags/v1.4.2"
-	if got := newPluginInstaller().releaseURL(); got != want {
-		t.Errorf("pinned URL = %q, want %q", got, want)
+	release, err := newPluginInstaller().release()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := validateGitHubURL(want); err != nil {
-		t.Errorf("tag URL fails validation: %v", err)
+	want := "https://codeload.github.com/ArmisSecurity/armis-appsec-mcp/tar.gz/refs/tags/v1.4.2"
+	if release.TagName != "v1.4.2" || release.TarballURL != want {
+		t.Errorf("release = %+v, want tag v1.4.2 and tarball %s", release, want)
+	}
+	if err := validateGitHubURL(want, githubAPIHost, githubCodeloadHost); err != nil {
+		t.Errorf("pinned tarball URL fails download validation: %v", err)
 	}
 }
 
 func TestFetchPinnedReleaseNotFound(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer server.Close()
 
-	pi := &PluginInstaller{httpClient: server.Client(), releasesURL: server.URL, pin: "9.9.9", skipURLValidation: true}
-	_, err := pi.fetchLatestRelease()
+	pi := &PluginInstaller{
+		httpClient:        server.Client(),
+		releasesURL:       server.URL + "/releases/latest",
+		tarballBase:       server.URL + "/tarball/v",
+		pin:               "9.9.9",
+		skipURLValidation: true,
+	}
+	err := pi.FetchAndInstall(t.TempDir())
 	if err == nil {
 		t.Fatal("expected error for unknown pinned release")
 	}
 	if !strings.Contains(err.Error(), "v9.9.9") || !strings.Contains(err.Error(), "--plugin-version latest") {
 		t.Errorf("error should name the version and the way out, got: %v", err)
+	}
+	if len(paths) != 1 || paths[0] != "/tarball/v9.9.9" {
+		t.Errorf("requests = %v, want only the pinned tarball", paths)
 	}
 }
 
