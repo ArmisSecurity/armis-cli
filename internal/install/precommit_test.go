@@ -2,10 +2,12 @@ package install
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInstallPreCommit(t *testing.T) {
@@ -287,5 +289,168 @@ func TestBuildPreCommitSectionIgnoresRelativePluginDir(t *testing.T) {
 	}
 	if !strings.Contains(section, "armis-cli scan repo") {
 		t.Errorf("hook should fall back to the direct scan:\n%s", section)
+	}
+}
+
+// runHook runs a pre-commit hook made of section followed by a line of the
+// user's own, with PATH set to path, and returns its exit code and output.
+func runHook(t *testing.T, section, path string, env ...string) (int, string) {
+	t.Helper()
+	hook := filepath.Join(t.TempDir(), "pre-commit")
+	body := "#!/bin/sh\n" + section + "echo user-hook-ran\n"
+	if err := os.WriteFile(hook, []byte(body), 0o755); err != nil { //nolint:gosec // executable hook for test
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", hook) //nolint:gosec // test runs the hook it wrote
+	cmd.Env = append([]string{"PATH=" + path}, env...)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return code, string(out)
+}
+
+// A hook left behind after its plugin or armis-cli was removed must not stop
+// every commit in the repository.
+func TestPreCommitSectionWithMissingScanner(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("runs the hook with /bin/sh")
+	}
+	sysPath := "/usr/bin:/bin"
+
+	t.Run("plugin present: its result decides the commit", func(t *testing.T) {
+		pluginDir := setupFakePluginDirWithPreCommit(t)
+		script := filepath.Join(pluginDir, "git-hooks", "pre-commit")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\necho plugin-ran\nexit 7\n"), 0o755); err != nil { //nolint:gosec // executable hook for test
+			t.Fatal(err)
+		}
+		code, out := runHook(t, buildPreCommitSection(pluginDir, PreCommitOpts{}), sysPath)
+		if code != 7 || !strings.Contains(out, "plugin-ran") || strings.Contains(out, "user-hook-ran") {
+			t.Errorf("code=%d out=%q, want the plugin's exit 7 and nothing after it", code, out)
+		}
+	})
+
+	t.Run("plugin removed: commit allowed with a warning", func(t *testing.T) {
+		pluginDir := setupFakePluginDirWithPreCommit(t)
+		section := buildPreCommitSection(pluginDir, PreCommitOpts{})
+		if err := os.RemoveAll(pluginDir); err != nil {
+			t.Fatal(err)
+		}
+		code, out := runHook(t, section, sysPath)
+		if code != 0 || !strings.Contains(out, "Armis AppSec plugin is not installed") || !strings.Contains(out, "hook init --remove") {
+			t.Errorf("code=%d out=%q, want exit 0 and the warning", code, out)
+		}
+		if !strings.Contains(out, "user-hook-ran") {
+			t.Errorf("the rest of the hook did not run: %q", out)
+		}
+	})
+
+	t.Run("plugin removed, strict: commit blocked", func(t *testing.T) {
+		pluginDir := setupFakePluginDirWithPreCommit(t)
+		section := buildPreCommitSection(pluginDir, PreCommitOpts{})
+		if err := os.RemoveAll(pluginDir); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := runHook(t, section, sysPath, "APPSEC_HOOK_STRICT=1"); code != 1 {
+			t.Errorf("code=%d out=%q, want exit 1", code, out)
+		}
+	})
+
+	t.Run("no plugin, armis-cli present: the scan result decides the commit", func(t *testing.T) {
+		bin := t.TempDir()
+		fake := "#!/bin/sh\necho \"cli-ran $*\"\nexit $FAKE_EXIT\n"
+		if err := os.WriteFile(filepath.Join(bin, "armis-cli"), []byte(fake), 0o755); err != nil { //nolint:gosec // executable for test
+			t.Fatal(err)
+		}
+		section := buildPreCommitSection(t.TempDir(), PreCommitOpts{})
+		for _, tc := range []struct {
+			name, exit, strict string
+			want               int
+			wantOut, notOut    string
+		}{
+			{"findings block", "10", "", 1, "commit blocked by the findings", "user-hook-ran"},
+			{"clean allows", "0", "", 0, "cli-ran scan repo . --changed=staged --no-progress --fail-on HIGH --exit-code 10", "user-hook-ran"},
+			{"scan error allows with a warning", "1", "", 0, "the scan could not run (armis-cli exit 1)", ""},
+			{"incomplete results allow with a warning", "2", "", 0, "could not run (armis-cli exit 2)", ""},
+			{"scan error, strict: blocked", "1", "APPSEC_HOOK_STRICT=1", 1, "could not run", "user-hook-ran"},
+			{"cancelled: blocked", "130", "", 1, "cli-ran", "user-hook-ran"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := []string{"FAKE_EXIT=" + tc.exit}
+				if tc.strict != "" {
+					env = append(env, tc.strict)
+				}
+				code, out := runHook(t, section, bin+":"+sysPath, env...)
+				if code != tc.want || !strings.Contains(out, tc.wantOut) || (tc.notOut != "" && strings.Contains(out, tc.notOut)) {
+					t.Errorf("code=%d out=%q, want exit %d with %q", code, out, tc.want, tc.wantOut)
+				}
+			})
+		}
+		if _, out := runHook(t, section, bin+":"+sysPath, "FAKE_EXIT=1"); !strings.Contains(out, "user-hook-ran") {
+			t.Errorf("after an unscanned commit the rest of the hook did not run: %q", out)
+		}
+	})
+
+	t.Run("no plugin, armis-cli removed: commit allowed with a warning", func(t *testing.T) {
+		code, out := runHook(t, buildPreCommitSection(t.TempDir(), PreCommitOpts{}), t.TempDir()+":"+sysPath)
+		if code != 0 || !strings.Contains(out, "armis-cli is not installed") || !strings.Contains(out, "user-hook-ran") {
+			t.Errorf("code=%d out=%q, want exit 0, the warning and the rest of the hook", code, out)
+		}
+	})
+}
+
+func TestInstallPreCommitUpdatesExistingSection(t *testing.T) {
+	repoRoot := t.TempDir()
+	hookDir := filepath.Join(repoRoot, ".git", "hooks")
+	if err := os.MkdirAll(hookDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hookPath := filepath.Join(hookDir, "pre-commit")
+	pluginDir := setupFakePluginDirWithPreCommit(t)
+	old := "#!/bin/sh\necho mine-before\n\n" + preCommitMarkerStart + "\n# Armis AppSec: security scan verification\nexec '/old/plugin/git-hooks/pre-commit'\n" +
+		preCommitMarkerEnd + "\necho mine-after\n"
+	if err := os.WriteFile(hookPath, []byte(old), 0o755); err != nil { //nolint:gosec // executable hook for test
+		t.Fatal(err)
+	}
+	read := func() string {
+		data, err := os.ReadFile(hookPath) //nolint:gosec // G304: test reading from t.TempDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	if err := InstallPreCommit(repoRoot, pluginDir, PreCommitOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	got := read()
+	want := "#!/bin/sh\necho mine-before\n\n" + buildPreCommitSection(pluginDir, PreCommitOpts{}) + "echo mine-after\n"
+	if got != want {
+		t.Fatalf("hook after update:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.Count(got, preCommitMarkerStart) != 1 || strings.Contains(got, "/old/plugin") {
+		t.Errorf("old section not replaced:\n%s", got)
+	}
+
+	before, _ := os.Stat(hookPath)
+	past := before.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(hookPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallPreCommit(repoRoot, pluginDir, PreCommitOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(hookPath); !after.ModTime().Equal(past) {
+		t.Error("an up-to-date hook was rewritten")
+	}
+
+	if err := InstallPreCommit(repoRoot, pluginDir, PreCommitOpts{FailOpen: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); !strings.Contains(got, "fail-open mode") || strings.Count(got, preCommitMarkerStart) != 1 {
+		t.Errorf("switching to fail-open did not take effect:\n%s", got)
 	}
 }

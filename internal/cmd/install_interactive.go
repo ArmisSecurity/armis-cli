@@ -149,6 +149,9 @@ func runInteractiveInstall(force bool) error {
 			fmt.Fprintf(os.Stderr, "  %s Claude Code: %v\n", failMark, err)
 		} else {
 			fmt.Fprintf(os.Stderr, "  %s Claude Code installed\n", successMark)
+			if _, err := ci.Hooks(); err != nil {
+				fmt.Fprintf(os.Stderr, "  %s Claude Code (hooks): %v\n", warnMark, err)
+			}
 
 			pluginDir := ei.PluginDir()
 			manifest := install.ReadManifest(pluginDir)
@@ -244,6 +247,9 @@ func runInteractiveInstall(force bool) error {
 		}
 		if len(hookOK) > 0 {
 			fmt.Fprintf(os.Stderr, "  %s Native hooks configured (%s)\n", successMark, strings.Join(hookOK, ", "))
+			if err := keepAgentHooksOn(ei.PluginDir()); err != nil {
+				fmt.Fprintf(os.Stderr, "  %s Could not save the agent hooks setting: %v\n", warnMark, err)
+			}
 		}
 		for _, f := range hookFail {
 			fmt.Fprintf(os.Stderr, "  %s %s\n", warnMark, f)
@@ -615,4 +621,23 @@ func offerHookSetup(theme *huh.Theme, accessible bool, hasClaude bool) ([]instal
 	}
 
 	return result, installPreCommit
+}
+
+// keepAgentHooksOn clears an "off" saved by an earlier install once the wizard
+// has installed hooks, so `mcp update` keeps them, and turns the Claude Code
+// plugin's hooks back on with them.
+func keepAgentHooksOn(pluginDir string) error {
+	m := install.ReadManifest(pluginDir)
+	if m == nil || m.AgentHooks != install.AgentHooksOff {
+		return nil
+	}
+	m.AgentHooks = ""
+	if err := install.WriteManifest(m); err != nil {
+		return err
+	}
+	ci, err := install.NewClaudeInstaller()
+	if err != nil {
+		return err
+	}
+	return install.SetClaudePluginHooks(ci.PluginCacheDir(), true)
 }

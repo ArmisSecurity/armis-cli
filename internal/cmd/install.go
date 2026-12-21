@@ -75,6 +75,9 @@ Not auto-configurable (manual setup required):
   # Pin the MCP server to one release (kept by 'mcp update' and 'mcp doctor --fix')
   armis-cli install --plugin-version 1.4.2
 
+  # Install without agent hooks, or remove them from an earlier install
+  armis-cli install --agent-hooks off
+
   # Drop the pin and follow the latest release again
   armis-cli install --plugin-version latest
 
@@ -95,6 +98,7 @@ func init() {
 	installCmd.Flags().Bool("with-knowledge", false, "Also install the Armis Knowledge plugin for the selected editors")
 	installCmd.Flags().String("plugin-version", "", "Install this MCP server release (e.g. 1.4.2) and keep it on updates; \"latest\" clears the pin. Also read from ARMIS_MCP_VERSION")
 	installCmd.Flags().String("project", "", "Project directory for the jetbrains target (writes <project>/.jb-mcp.json)")
+	installCmd.Flags().String("agent-hooks", "", "Turn agent hooks (the scan-before-commit/push/PR gate in Claude Code, Cursor, Codex CLI, Copilot CLI and Cline) on or off; off also removes Armis hooks an earlier install wrote. Kept by 'mcp update' and 'mcp doctor --fix'. Also read from ARMIS_AGENT_HOOKS")
 	installCmd.Flags().Bool("rotate-credentials", false, "Overwrite the client ID and secret in every managed .env with ARMIS_CLIENT_ID/ARMIS_CLIENT_SECRET (implies --non-interactive)")
 	installCmd.Flags().StringP("format", "f", agentFormatPlain, "Output format: plain, json (json writes one document to stdout and implies --non-interactive)")
 	installCmd.MarkFlagsMutuallyExclusive("interactive", "non-interactive")
@@ -165,6 +169,19 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	agentHooks, err := cmd.Flags().GetString("agent-hooks")
+	if err != nil {
+		return failEarly(fmt.Errorf("reading --agent-hooks flag: %w", err))
+	}
+	if err := install.SetAgentHooks(agentHooks); err != nil {
+		return failEarly(fmt.Errorf("--agent-hooks: %w", err))
+	}
+	if agentHooks == "" {
+		if err := install.ValidateAgentHooksEnv(); err != nil {
+			return failEarly(err)
+		}
+	}
+
 	if rotate {
 		creds, err := rotationCredentialsFromEnv()
 		if err != nil {
@@ -174,10 +191,11 @@ func runInstall(cmd *cobra.Command, args []string) error {
 	}
 
 	// Both flags take their credentials from the environment, so neither can
-	// run the wizard that asks for them.
-	scripted := opts.json() || rotate
+	// run the wizard that asks for them. The wizard also asks which agent hooks
+	// to install, so an --agent-hooks choice skips it too.
+	scripted := opts.json() || rotate || agentHooks != ""
 	if interactive && scripted {
-		return failEarly(fmt.Errorf("--interactive cannot be combined with --format json or --rotate-credentials"))
+		return failEarly(fmt.Errorf("--interactive cannot be combined with --format json, --rotate-credentials or --agent-hooks"))
 	}
 
 	// Interactive mode: explicit flag, or (no args + TTY + not --non-interactive)
@@ -276,7 +294,7 @@ func installAllInto(opts installOptions, rep *installReport, tracker *credential
 		} else {
 			failed = append(failed, e.Name)
 		}
-		installEditorHookReported(rep, e, ei.PluginDir())
+		installEditorHookReported(rep, e, ei.PluginDir(), install.AgentHooksEnabled(manifest))
 	}
 
 	claude := rep.client(targetClaude, "Claude Code")
@@ -298,6 +316,7 @@ func installAllInto(opts installOptions, rep *installReport, tracker *credential
 	default:
 		fmt.Fprintf(os.Stderr, "  ✓ Claude Code\n")
 		claude.ok(ci.PluginCacheDir())
+		claude.Hook = claudeHookReport(ci)
 		claudeEnv.managed = true
 		registered = append(registered, "Claude Code")
 		manifest.SetClaude(ci.PluginCacheDir())
@@ -483,7 +502,7 @@ func installTargetsInto(targets []string, opts installOptions, rep *installRepor
 				continue
 			}
 			registerEditorReported(rep, e, ei.PluginDir(), manifest, &kt)
-			installEditorHookReported(rep, e, ei.PluginDir())
+			installEditorHookReported(rep, e, ei.PluginDir(), install.AgentHooksEnabled(manifest))
 		}
 
 		if hasJetBrains {
@@ -575,8 +594,9 @@ func installClaudeTarget(force bool, kt *knowledgeTargets, rep *installReport, t
 		return false
 	}
 	fmt.Fprintf(os.Stderr, "  ✓ Claude Code v%s\n", ci.InstalledVersion())
-	fmt.Fprintln(os.Stderr, "")
 	claude.ok(ci.PluginCacheDir())
+	claude.Hook = claudeHookReport(ci)
+	fmt.Fprintln(os.Stderr, "")
 	claudeEnv.managed = true
 	rep.setPlugin(ci.InstalledVersion(), ci.PluginCacheDir(), ci.AlreadyCurrent())
 	kt.claude = true

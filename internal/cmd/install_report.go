@@ -239,20 +239,53 @@ func registerEditorReported(rep *installReport, e install.Editor, pluginDir stri
 	return true
 }
 
-// installEditorHookReported installs the native hook for an editor that has
-// one. A failure is a warning: the MCP registration stands without it.
-func installEditorHookReported(rep *installReport, e install.Editor, pluginDir string) {
+// agentHooksOffDetail is the hook detail reported while agent hooks are off.
+const agentHooksOffDetail = "agent hooks are off"
+
+// installEditorHookReported brings the native hook of an editor that has one
+// in line with the agent hooks setting. A failure is a warning: the MCP
+// registration stands without it.
+func installEditorHookReported(rep *installReport, e install.Editor, pluginDir string, hooksOn bool) {
 	hc, ok := install.HookClientByID(install.HookClientID(e.ID))
 	if !ok {
 		return
 	}
-	c := rep.client(string(e.ID), e.Name)
-	if err := install.InstallNativeHook(hc, pluginDir); err != nil {
-		fmt.Fprintf(os.Stderr, "  ⚠ %s (hooks): %v\n", e.Name, err)
-		c.Hook = &hookReport{Status: reportWarn, Detail: err.Error()}
-		return
+	rep.client(string(e.ID), e.Name).Hook = syncNativeHook(hc, pluginDir, hooksOn)
+}
+
+// syncNativeHook installs hc's native hook, or removes one an earlier install
+// wrote when hooksOn is false, and prints the outcome.
+func syncNativeHook(hc install.HookClient, pluginDir string, hooksOn bool) *hookReport {
+	if !hooksOn {
+		if err := install.RemoveNativeHook(hc); err != nil {
+			fmt.Fprintf(os.Stderr, "  ⚠ %s (hooks): agent hooks are off, but the existing hook could not be removed: %v\n", hc.Name, err)
+			return &hookReport{Status: reportWarn, Detail: fmt.Sprintf("%s, but the existing hook could not be removed: %v", agentHooksOffDetail, err)}
+		}
+		fmt.Fprintf(os.Stderr, "  - %s (hooks): off\n", hc.Name)
+		return &hookReport{Status: reportSkip, Detail: agentHooksOffDetail}
 	}
-	c.Hook = &hookReport{Status: reportOK}
+	if err := install.InstallNativeHook(hc, pluginDir); err != nil {
+		fmt.Fprintf(os.Stderr, "  ⚠ %s (hooks): %v\n", hc.Name, err)
+		return &hookReport{Status: reportWarn, Detail: err.Error()}
+	}
+	fmt.Fprintf(os.Stderr, "  ✓ %s (hooks)\n", hc.Name)
+	return &hookReport{Status: reportOK}
+}
+
+// claudeHookReport prints and returns how Install left the Claude Code
+// plugin's hooks.
+func claudeHookReport(ci *install.ClaudeInstaller) *hookReport {
+	on, err := ci.Hooks()
+	switch {
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "  ⚠ Claude Code (hooks): %v\n", err)
+		return &hookReport{Status: reportWarn, Detail: err.Error()}
+	case !on:
+		fmt.Fprintf(os.Stderr, "  - Claude Code (hooks): off\n")
+		return &hookReport{Status: reportSkip, Detail: agentHooksOffDetail}
+	}
+	fmt.Fprintf(os.Stderr, "  ✓ Claude Code (hooks)\n")
+	return &hookReport{Status: reportOK}
 }
 
 // registerCodexReported registers the scanner MCP server and the native hook
@@ -271,13 +304,7 @@ func registerCodexReported(rep *installReport, pluginDir string, manifest *insta
 		registered = true
 	}
 	if hc, ok := install.HookClientByID(install.HookClientCodex); ok {
-		if err := install.InstallNativeHook(hc, pluginDir); err != nil {
-			fmt.Fprintf(os.Stderr, "  ⚠ Codex CLI (hooks): %v\n", err)
-			c.Hook = &hookReport{Status: reportWarn, Detail: err.Error()}
-		} else {
-			fmt.Fprintf(os.Stderr, "  ✓ Codex CLI (hooks)\n")
-			c.Hook = &hookReport{Status: reportOK}
-		}
+		c.Hook = syncNativeHook(hc, pluginDir, install.AgentHooksEnabled(manifest))
 	}
 	return registered
 }

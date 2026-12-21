@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `install --agent-hooks on|off` (or `ARMIS_AGENT_HOOKS`) turns the scan-before-commit/push/PR agent hooks on or off in Claude Code, Cursor, Codex CLI, Copilot CLI and Cline. Off removes only Armis entries; the choice is kept by `mcp update` and `mcp doctor --fix`. (PPSC-2209)
 - `scripts/enterprise-setup.sh` 2.0.0: works out the proxy from `ARMIS_PROXY`, `HTTPS_PROXY` or the macOS settings (a PAC file is evaluated, also one found by WPAD auto-discovery, and the first proxy it lists that answers is used) and saves it in `~/.armis/network.env`; tests every host the tools need and names the problem (proxy sign-in, an untrusted TLS-inspection CA and its issuer, a block page, DNS, a firewall); configures every editor armis-cli supports; installs a private Python 3.12 without admin rights when a developer has none; passes `ARMIS_AGENT_HOOKS` through and warns when no commit gate is left; skips Knowledge in `eu1`. (PPSC-2209)
 
 ### Changed
@@ -20,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 ### Fixed
+
+- A symlinked editor or agent config (for example one kept in a dotfiles repository) stays a symlink when install, hooks or uninstall rewrite it; the change goes to the file it points at. (PPSC-2209)
+- A pre-commit hook from `hook init` no longer blocks every commit once the plugin or armis-cli it calls has been removed (for example by an uninstall that did not remove the hook): it warns and lets the commit through, or blocks with `APPSEC_HOOK_STRICT=1`. Run `hook init` again in a repository to get the new hook. (PPSC-2209)
+- The direct-scan pre-commit hook (written by `hook init` when the plugin is not installed) now blocks only on findings. When the scan cannot run (no credentials, no network, a server error) it warns and lets the commit through, or blocks with `APPSEC_HOOK_STRICT=1`. Before, any scan error blocked the commit. (PPSC-2209)
+- The agent commit-gate hooks written for Cursor, Codex CLI, Copilot CLI and Cline get a 120-second time limit instead of 10, because plugin v1.4.3's gate scans the staged changes itself when the agent has not. (PPSC-2209)
+- `hook init` in a repository that already has the Armis pre-commit section now updates it (keeping the rest of the hook) instead of leaving it as it was, so a hook from an older armis-cli, or a switch to or from `--fail-open`, takes effect. (PPSC-2209)
 
 ### Security
 

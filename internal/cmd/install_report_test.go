@@ -56,6 +56,7 @@ func TestInstallReportClients(t *testing.T) {
 		name       string
 		withAdapt  bool
 		breakCfg   bool
+		hooksOff   bool
 		wantStatus string
 		wantHook   string
 		wantDetail string
@@ -63,6 +64,7 @@ func TestInstallReportClients(t *testing.T) {
 		{name: "success with hook installed", withAdapt: true, wantStatus: "ok", wantHook: "ok"},
 		{name: "client failure", withAdapt: true, breakCfg: true, wantStatus: "fail", wantHook: "ok", wantDetail: "mcp.json"},
 		{name: "hook warning keeps the client ok", withAdapt: false, wantStatus: "ok", wantHook: "warn", wantDetail: "hook adapter not found"},
+		{name: "agent hooks off removes the existing hook", withAdapt: true, hooksOff: true, wantStatus: "ok", wantHook: "skip", wantDetail: "agent hooks are off"},
 	}
 
 	for _, tt := range tests {
@@ -88,6 +90,13 @@ func TestInstallReportClients(t *testing.T) {
 				}
 			}
 
+			cursorHook, _ := install.HookClientByID(install.HookClientCursor)
+			if tt.hooksOff {
+				if err := install.InstallNativeHook(cursorHook, pluginDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			rep := newInstallReport()
 			rep.setPlugin("1.4.2", pluginDir, false)
 			manifest := install.NewManifest(pluginDir, "1.4.2")
@@ -96,8 +105,20 @@ func TestInstallReportClients(t *testing.T) {
 			var registered bool
 			captureStderr(t, func() {
 				registered = registerEditorReported(rep, cursor, pluginDir, manifest, &kt)
-				installEditorHookReported(rep, cursor, pluginDir)
+				installEditorHookReported(rep, cursor, pluginDir, !tt.hooksOff)
 			})
+			if tt.hooksOff {
+				cfg, err := os.ReadFile(cursorHook.ConfigPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(cfg), "cursor_pre_tool.py") {
+					t.Errorf("hook config still holds the Armis hook:\n%s", cfg)
+				}
+			}
+			if err := rep.failedTargetsError(); err != nil && tt.wantHook != "warn" && !tt.breakCfg {
+				t.Errorf("failedTargetsError() = %v, want nil", err)
+			}
 			if registered == tt.breakCfg {
 				t.Fatalf("registered = %v, breakCfg = %v", registered, tt.breakCfg)
 			}
@@ -255,6 +276,42 @@ func TestRunInstallFormatFlags(t *testing.T) {
 		}
 		if doc := decodeReport(t, []byte(raw)); doc["error"] != err.Error() {
 			t.Errorf("error field = %v, want %q", doc["error"], err.Error())
+		}
+	})
+
+	t.Run("json reports a rejected --agent-hooks", func(t *testing.T) {
+		throwawayHome(t)
+		set(t, "format", "json")
+		set(t, "agent-hooks", "disabled")
+		t.Cleanup(func() { _ = install.SetAgentHooks("") })
+		var err error
+		raw := captureStdout(t, func() { err = runInstall(installCmd, nil) })
+		if err == nil || !strings.Contains(err.Error(), "must be on or off") {
+			t.Fatalf("err = %v", err)
+		}
+		if doc := decodeReport(t, []byte(raw)); doc["error"] != err.Error() {
+			t.Errorf("error field = %v, want %q", doc["error"], err.Error())
+		}
+	})
+
+	t.Run("rejects an invalid ARMIS_AGENT_HOOKS", func(t *testing.T) {
+		throwawayHome(t)
+		t.Setenv(install.EnvAgentHooks, "yes")
+		set(t, "non-interactive", "true")
+		err := runInstall(installCmd, nil)
+		if err == nil || !strings.Contains(err.Error(), install.EnvAgentHooks) {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("--agent-hooks cannot be combined with interactive", func(t *testing.T) {
+		throwawayHome(t)
+		set(t, "agent-hooks", "off")
+		set(t, "interactive", "true")
+		t.Cleanup(func() { _ = install.SetAgentHooks("") })
+		err := runInstall(installCmd, nil)
+		if err == nil || !strings.Contains(err.Error(), "--agent-hooks") {
+			t.Errorf("err = %v", err)
 		}
 	})
 
