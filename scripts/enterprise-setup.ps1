@@ -78,7 +78,7 @@ function Read-Config {
     # unless ARMIS_ALLOW_LATEST=1. The installer script is fetched from the same tag.
     $c.ARMIS_CLI_VERSION = Get-Setting 'ARMIS_CLI_VERSION' ''
     $c.ARMIS_ALLOW_LATEST = Get-Setting 'ARMIS_ALLOW_LATEST' '0'
-    # MCP server release to pin, e.g. 1.4.3. Required with -NonInteractive unless
+    # MCP server release to pin, e.g. 1.5.0. Required with -NonInteractive unless
     # ARMIS_ALLOW_LATEST=1: a pinned release downloads without the GitHub API, whose
     # limit of 60 requests an hour is shared by every machine behind one address.
     $c.ARMIS_MCP_VERSION = Get-Setting 'ARMIS_MCP_VERSION' ''
@@ -1080,7 +1080,7 @@ $script:UserOps = @{
     'user-env-remove' = {
         param($KeepJson)
         $keepVars = @()
-        if ($KeepJson) { $keepVars = @($KeepJson | ConvertFrom-Json) }
+        if ($KeepJson) { $keepVars = @(ConvertFrom-Json -InputObject $KeepJson | ForEach-Object { $_ }) }
         $mk = 'HKCU:\Software\Armis\EnterpriseSetup'
         if (-not (Test-Path $mk)) { return }
         $state = Get-ItemProperty -Path $mk -ErrorAction SilentlyContinue
@@ -3886,9 +3886,9 @@ function Get-ExitCode {
     return 0
 }
 
-# Build-ResultTable: one row per (user, component): User Component Detected
+# New-ResultTable: one row per (user, component): User Component Detected
 # Installed Auth Verified Action.
-function Build-ResultTable {
+function New-ResultTable {
     $rank = @{ '' = 0; 'skip' = 1; 'ok' = 2; 'warn' = 3; 'fail' = 4 }
     $auth = @{}
     $uact = @{}
@@ -3980,7 +3980,7 @@ function Get-Serial {
 }
 
 function Invoke-ReportStage {
-    $table = Build-ResultTable
+    $table = New-ResultTable
     $code = Get-ExitCode
     switch ($code) {
         0 { $status = 'ok' }
@@ -4132,7 +4132,7 @@ function Initialize-Run {
     }
     if ($cfg.ARMIS_MCP_VERSION) {
         $cfg.ARMIS_MCP_VERSION = $cfg.ARMIS_MCP_VERSION -replace '^v', ''
-        if ($cfg.ARMIS_MCP_VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') { Stop-Usage 'ARMIS_MCP_VERSION must look like 1.4.3' }
+        if ($cfg.ARMIS_MCP_VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') { Stop-Usage 'ARMIS_MCP_VERSION must look like 1.5.0' }
     }
 
     if (-not $script:UninstallMode) {

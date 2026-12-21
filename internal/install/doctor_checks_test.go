@@ -716,7 +716,7 @@ func TestCheckServerNetworkProxyFix(t *testing.T) {
 		mustWrite(t, envFile, "ARMIS_CLIENT_ID=id\n")
 
 		d := newDoctorRun(DoctorOptions{})
-		d.scannerVersion = "1.4.3"
+		d.scannerVersion = "1.5.0"
 		checkServerNetwork(d, "scanner", "python", map[string]string{}, envFile, "https://moose.armis.com/api/v1", false)
 		networkEnv := filepath.Join(home, ".armis", "network.env")
 		c := wantStatus(t, checkMap(d.report), "scanner/server network", StatusFail)
