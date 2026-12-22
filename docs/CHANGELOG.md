@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Codex CLI agent hook now runs before shell commands: it matched the tool name `shell`, but Codex calls every shell tool `Bash`, so an agent's `git commit` was never checked. Reinstalling replaces the old entry, and Codex asks the user to approve the changed hook. (PPSC-2359)
+
 ### Security
 
 ---
