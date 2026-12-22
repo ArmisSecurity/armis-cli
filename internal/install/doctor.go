@@ -433,6 +433,7 @@ func RunDoctor(opts DoctorOptions) *DoctorReport {
 	checkManifestEditors(d, "scanner", mcpServerName, manifest.Editors)
 	checkClaudeSection(report, "scanner", manifest.Claude, pluginName)
 	checkCodexSection(report, "scanner", manifest.Codex, codexMCPServerName)
+	checkCodexHookTrust(report)
 
 	if manifest.Knowledge != nil {
 		checkKnowledgePlugin(d, manifest.Knowledge)

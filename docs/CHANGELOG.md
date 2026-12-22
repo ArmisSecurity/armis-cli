@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `mcp doctor` reports whether Codex CLI runs the Armis agent hooks. Codex runs a user's hook only once the user approved its current definition; until then, or after an upgrade changed it, a pinned `Codex CLI hooks` info line says to approve it in Codex (`/hooks`). Hooks turned off in Codex are a warning. (PPSC-2359)
+
 ### Changed
 
 ### Deprecated

@@ -308,6 +308,7 @@ The Armis agent hooks block an agent's `git commit`, `git push` and `gh pr creat
 - `ARMIS_AGENT_HOOKS=off` removes them, and `on` turns them on. Unset keeps each user's current setting, and the report shows `unchanged`.
 - Only Armis entries are removed. The user's other hooks, the MCP server and its tools stay.
 - The choice is kept by `armis-cli mcp update` and `mcp doctor --fix`.
+- Codex CLI runs them only after the user approves them in Codex (it asks, or `/hooks`), and again after an upgrade changes them. The script can't approve them for the user. Until then `mcp doctor` shows `Codex CLI hooks` as info, which doesn't change the exit code, and the [commit gate](#commit-gate) is the only check on Codex commits.
 
 A commit goes ahead when the agent scanned the staged changes first. Otherwise, with MCP server 1.5.0 or later, the hook scans them itself, so the rules are the same as for the [commit gate](#commit-gate): HIGH or CRITICAL findings block the commit, and the agent sees them; a clean scan lets it through. When the scan cannot run (no network, credentials missing or rejected, the MCP server does not start), the commit goes through with a warning. With `APPSEC_HOOK_STRICT=1` in the environment the editor starts with, it is blocked. A push or pull request still needs an earlier scan. With MCP server 1.4.2 and earlier, an unscanned commit is always blocked until the agent scans.
 

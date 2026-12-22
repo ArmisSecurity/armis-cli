@@ -1214,6 +1214,8 @@ armis-cli install --agent-hooks on    # turn them back on
 
 The choice is saved, and `mcp update` and `mcp doctor --fix` keep it. Only Armis entries are removed: your own hooks and other plugins' hooks stay. Restart Claude Code after changing it.
 
+Codex CLI runs the hooks only after you approve them in Codex (it asks, or run `/hooks`). It asks again when a reinstall or upgrade changes them. `mcp doctor` shows a `Codex CLI hooks` line until they are approved.
+
 With agent hooks off, nothing stops an agent from committing, pushing or opening a pull request without a scan. The git pre-commit hook (`armis-cli hook init`) is separate and still checks every commit in the repositories where it is installed, whoever makes it.
 
 #### Scripted installs and credential rotation
