@@ -65,7 +65,53 @@ func TestInstallNativeHook(t *testing.T) {
 			t.Fatal("expected PreToolUse array")
 		}
 		if len(preToolUse) != 2 {
-			t.Errorf("expected 2 PreToolUse entries (shell + write), got %d", len(preToolUse))
+			t.Fatalf("expected 2 PreToolUse entries (shell + write), got %d", len(preToolUse))
+		}
+		// Codex sends tool_name "Bash" for every shell tool and "apply_patch" for edits.
+		wantMatchers := []string{"Bash", "write_file|apply_patch|edit_file"}
+		for i, want := range wantMatchers {
+			if got := preToolUse[i].(map[string]interface{})["matcher"]; got != want {
+				t.Errorf("PreToolUse[%d] matcher = %v, want %q", i, got, want)
+			}
+		}
+	})
+
+	t.Run("codex reinstall replaces the old shell matcher", func(t *testing.T) {
+		dir := t.TempDir()
+		configPath := filepath.Join(dir, "hooks.json")
+		pluginDir := setupFakePluginDir(t, "codex_pre_tool.py")
+		oldCommand := quotedCommand(venvPython(pluginDir), filepath.Join(pluginDir, "hooks", "codex_pre_tool.py"))
+		writeTestJSON(t, configPath, map[string]interface{}{
+			"hooks": map[string]interface{}{
+				"PreToolUse": []interface{}{
+					map[string]interface{}{
+						"matcher": "shell",
+						"hooks": []interface{}{
+							map[string]interface{}{"type": "command", "command": oldCommand},
+						},
+					},
+				},
+			},
+		})
+
+		hookConfigPathOverrides = map[HookClientID]string{
+			HookClientCodex: configPath,
+		}
+		defer func() { hookConfigPathOverrides = nil }()
+
+		client, _ := HookClientByID(HookClientCodex)
+		if err := InstallNativeHook(client, pluginDir); err != nil {
+			t.Fatalf("InstallNativeHook() error = %v", err)
+		}
+
+		preToolUse := readTestJSON(t, configPath)["hooks"].(map[string]interface{})["PreToolUse"].([]interface{})
+		for _, entry := range preToolUse {
+			if m := entry.(map[string]interface{})["matcher"]; m == "shell" {
+				t.Errorf("old matcher %q still present: %v", m, preToolUse)
+			}
+		}
+		if len(preToolUse) != 2 {
+			t.Errorf("expected 2 PreToolUse entries after reinstall, got %d", len(preToolUse))
 		}
 	})
 

@@ -395,7 +395,7 @@ func buildCodexHooks(pluginDir string) map[string]interface{} {
 	return map[string]interface{}{
 		"PreToolUse": []interface{}{
 			map[string]interface{}{
-				jsonKeyMatcher: "shell",
+				jsonKeyMatcher: "Bash",
 				jsonKeyHooks: []interface{}{
 					map[string]interface{}{
 						jsonKeyType:    jsonTypeCommand,
