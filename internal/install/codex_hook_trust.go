@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -29,6 +31,11 @@ const codexDefaultHookTimeoutSec = 600
 
 const codexPreToolUseKeyLabel = "pre_tool_use"
 
+// codexShellToolName is the tool name Codex gives hooks for every shell tool.
+const codexShellToolName = "Bash"
+
+var codexExactMatcher = regexp.MustCompile(`^[A-Za-z0-9_|]+$`)
+
 type codexHookState struct {
 	Enabled     *bool  `toml:"enabled"`
 	TrustedHash string `toml:"trusted_hash"`
@@ -44,11 +51,13 @@ type codexConfigHookStates struct {
 // in hooksPath, given the hook states saved in configPath. Codex skips a user
 // hook until the user approves its current definition; the approval is the
 // definition's hash, saved under [hooks.state."<hooks.json>:<event>:<group>:<handler>"].
-// It returns nil when hooksPath has no Armis handler.
-func codexArmisHookTrust(hooksPath, configPath string) ([]codexHookTrust, error) {
+// trust is nil when hooksPath has no Armis handler. gatesShell reports whether
+// any of them matches the shell tool; without one the commit gate never runs,
+// approved or not.
+func codexArmisHookTrust(hooksPath, configPath string) (trust []codexHookTrust, gatesShell bool, err error) {
 	hooksFile, err := readJSONFileAsMapSafe(hooksPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	hooks, _ := hooksFile["hooks"].(map[string]interface{})
 	groups, _ := hooks["PreToolUse"].([]interface{})
@@ -56,11 +65,10 @@ func codexArmisHookTrust(hooksPath, configPath string) ([]codexHookTrust, error)
 	var states codexConfigHookStates
 	if content, err := readBoundedConfigFile(configPath); err == nil {
 		if _, err := toml.Decode(string(content), &states); err != nil {
-			return nil, fmt.Errorf("parse %s: %w", configPath, err)
+			return nil, false, fmt.Errorf("parse %s: %w", configPath, err)
 		}
 	}
 
-	var result []codexHookTrust
 	for g, rawGroup := range groups {
 		group, _ := rawGroup.(map[string]interface{})
 		matcher, _ := group[jsonKeyMatcher].(string)
@@ -70,20 +78,35 @@ func codexArmisHookTrust(hooksPath, configPath string) ([]codexHookTrust, error)
 			if !isArmisHookJSON(handler) {
 				continue
 			}
+			gatesShell = gatesShell || codexMatcherMatches(matcher, codexShellToolName)
 			state, ok := findCodexHookState(states.Hooks.State, hooksPath, g, h)
 			switch {
 			case ok && state.Enabled != nil && !*state.Enabled:
-				result = append(result, codexHookDisabled)
+				trust = append(trust, codexHookDisabled)
 			case !ok || state.TrustedHash == "":
-				result = append(result, codexHookUntrusted)
+				trust = append(trust, codexHookUntrusted)
 			case state.TrustedHash == codexCommandHookHash(matcher, handler):
-				result = append(result, codexHookTrusted)
+				trust = append(trust, codexHookTrusted)
 			default:
-				result = append(result, codexHookModified)
+				trust = append(trust, codexHookModified)
 			}
 		}
 	}
-	return result, nil
+	return trust, gatesShell, nil
+}
+
+// codexMatcherMatches applies Codex's matcher rules: empty or "*" matches every
+// tool, a plain name or "a|b" list matches exactly, anything else is a regex.
+// Codex drops a hook whose regex is invalid.
+func codexMatcherMatches(matcher, tool string) bool {
+	if matcher == "" || matcher == "*" {
+		return true
+	}
+	if codexExactMatcher.MatchString(matcher) {
+		return slices.Contains(strings.Split(matcher, "|"), tool)
+	}
+	re, err := regexp.Compile(matcher)
+	return err == nil && re.MatchString(tool)
 }
 
 // findCodexHookState looks up the state Codex saved for one handler. Codex
@@ -169,7 +192,7 @@ func checkCodexHookTrust(report *DoctorReport) {
 	if hooksPath == "" {
 		return
 	}
-	states, err := codexArmisHookTrust(hooksPath, CodexConfigPath())
+	states, gatesShell, err := codexArmisHookTrust(hooksPath, CodexConfigPath())
 	if err != nil {
 		report.add("scanner", name, StatusInfo,
 			fmt.Sprintf("could not tell whether Codex trusts the Armis hooks: %v", err)).forEditor("Codex CLI")
@@ -183,6 +206,11 @@ func checkCodexHookTrust(report *DoctorReport) {
 		counts[s]++
 	}
 	switch {
+	case !gatesShell:
+		report.add("scanner", name, StatusWarn,
+			"the Armis hooks in Codex are out of date and don't match its shell tool, so the commit gate does not run for Codex").
+			forEditor("Codex CLI").
+			hint("Run: armis-cli install, then approve the Armis hooks (codex_pre_tool.py) in Codex when asked, or run /hooks.")
 	case counts[codexHookDisabled] > 0:
 		report.add("scanner", name, StatusWarn,
 			"the Armis hooks are turned off in Codex, so the commit gate does not run for Codex").
