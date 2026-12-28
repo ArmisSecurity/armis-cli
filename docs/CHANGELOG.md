@@ -9,8 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `mcp doctor` reports whether Codex CLI runs the Armis agent hooks. Codex runs a user's hook only once the user approved its current definition; until then, or after an upgrade changed it, a pinned `Codex CLI hooks` info line says to approve it in Codex (`/hooks`). Hooks turned off in Codex, or written by an earlier version with a matcher Codex never matches, are a warning. (PPSC-2359)
-
 ### Changed
 
 ### Deprecated
@@ -19,9 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The Codex CLI agent hook now runs before shell commands: it matched the tool name `shell`, but Codex calls every shell tool `Bash`, so an agent's `git commit` was never checked. Reinstalling replaces the old entry, and Codex asks the user to approve the changed hook. (PPSC-2359)
-
 ### Security
+
+---
+
+## [1.31.0] - 2026-12-28
+
+### Added
+
+- `mcp doctor` reports whether Codex CLI runs the Armis agent hooks. Codex runs a user's hook only once the user approved its current definition; until then, or after an upgrade changed it, a pinned `Codex CLI hooks` info line says to approve it in Codex (`/hooks`). Hooks turned off in Codex, or written by an earlier version with a matcher Codex never matches, are a warning. (#411)
+
+### Fixed
+
+- The Codex CLI agent hook now runs before shell commands: it matched the tool name `shell`, but Codex calls every shell tool `Bash`, so an agent's `git commit` was never checked. Reinstalling replaces the old entry, and Codex asks the user to approve the changed hook. (#410)
 
 ---
 
@@ -988,7 +996,8 @@ Manual entries for significant releases:
 
 -->
 
-[Unreleased]: https://github.com/ArmisSecurity/armis-cli/compare/v1.30.0...HEAD
+[Unreleased]: https://github.com/ArmisSecurity/armis-cli/compare/v1.31.0...HEAD
+[1.31.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.30.0...v1.31.0
 [1.30.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.29.0...v1.30.0
 [1.29.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.28.0...v1.29.0
 [1.28.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.27.0...v1.28.0
