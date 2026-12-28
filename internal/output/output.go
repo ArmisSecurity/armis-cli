@@ -94,12 +94,9 @@ type ErrResultsPartial struct {
 }
 
 func (e *ErrResultsPartial) Error() string {
-	who := "a scanner"
-	if len(e.FailedScanners) > 0 {
-		who = strings.Join(e.FailedScanners, ", ")
-	}
+	partial := model.ResultsPartial{FailedScanners: e.FailedScanners}
 	return fmt.Sprintf("the scan is partial: %s failed, so it is not reported as passing --fail-on (scan ID: %s)",
-		who, e.ScanID)
+		partial.Who(), e.ScanID)
 }
 
 // CheckPartial returns ErrResultsPartial for a partial result that passes a

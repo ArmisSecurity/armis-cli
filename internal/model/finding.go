@@ -1,7 +1,10 @@
 // Package model defines the data structures for security scan findings and results.
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Severity represents the severity level of a security finding.
 type Severity string
@@ -150,6 +153,20 @@ func SummarizeFindings(findings []Finding) Summary {
 // named them.
 type ResultsPartial struct {
 	FailedScanners []string `json:"failed_scanners"`
+}
+
+// Who names the failed scanners in a message, "a scanner" when Armis named
+// none.
+func (p *ResultsPartial) Who() string {
+	if len(p.FailedScanners) == 0 {
+		return "a scanner"
+	}
+	return strings.Join(p.FailedScanners, ", ")
+}
+
+// Plural reports whether Who names more than one scanner.
+func (p *ResultsPartial) Plural() bool {
+	return len(p.FailedScanners) > 1
 }
 
 // ResultsTruncation is what the findings history kept of a run with more

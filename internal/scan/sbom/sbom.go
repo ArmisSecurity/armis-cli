@@ -234,10 +234,12 @@ func (s *Scanner) Scan(ctx context.Context, path string) (*model.ScanResult, err
 	}
 
 	var skipReason string
+	var partial *model.ResultsPartial
 	if results != nil {
 		if s.client.IsDebug() && results.Error != nil {
 			fmt.Fprintf(os.Stderr, "=== DEBUG: artifact scan error=%q ===\n", *results.Error)
 		}
+		partial = scan.WarnPartial(results)
 		if msg, skipped := results.SkipMessage(); skipped {
 			cli.PrintWarningf("Scanner skipped: %s", msg)
 			fmt.Fprintln(os.Stderr)
@@ -262,6 +264,7 @@ func (s *Scanner) Scan(ctx context.Context, path string) (*model.ScanResult, err
 
 	result := scan.BuildScanResult(scanID, findings, s.client.IsDebug(), s.includeNonExploitable)
 	result.Summary.ScannerSkipReason = skipReason
+	result.Partial = partial
 	return result, nil
 }
 

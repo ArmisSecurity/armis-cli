@@ -153,11 +153,7 @@ func (d *SBOMVEXDownloader) Download(ctx context.Context, scanID, artifactName s
 	}
 
 	if d.partial == nil {
-		if scanners, ok := results.PartialScanners(); ok {
-			d.partial = &model.ResultsPartial{FailedScanners: scanners}
-			cli.PrintWarning(partialWarning(scanners))
-			fmt.Fprintln(os.Stderr)
-		}
+		d.partial = WarnPartial(results)
 	}
 
 	if msg, skipped := results.SkipMessage(); skipped {
@@ -215,17 +211,22 @@ func (d *SBOMVEXDownloader) Download(ctx context.Context, scanID, artifactName s
 	return "", bomErr
 }
 
-// partialWarning says that the scanners of a partial scan failed. A scan
-// whose results name none says a scanner failed.
-func partialWarning(scanners []string) string {
-	who, whose := "a scanner", "its"
-	if len(scanners) > 0 {
-		who = strings.Join(scanners, ", ")
+// WarnPartial warns of results that report the scan as partial, naming the
+// scanners that failed, and returns the scan's partial state: nil for results
+// that don't.
+func WarnPartial(results *api.ArtifactScanResultsResponse) *model.ResultsPartial {
+	scanners, ok := results.PartialScanners()
+	if !ok {
+		return nil
 	}
-	if len(scanners) > 1 {
+	partial := &model.ResultsPartial{FailedScanners: scanners}
+	whose := "its"
+	if partial.Plural() {
 		whose = "their"
 	}
-	return fmt.Sprintf("Scan partial: %s failed on the server, so %s findings are missing from this scan", who, whose)
+	cli.PrintWarningf("Scan partial: %s failed on the server, so %s findings are missing from this scan", partial.Who(), whose)
+	fmt.Fprintln(os.Stderr)
+	return partial
 }
 
 // DownloadArtifacts runs the downloads of a finished scan: the SBOM, VEX and

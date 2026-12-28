@@ -4,11 +4,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ArmisSecurity/armis-cli/internal/api"
 	"github.com/ArmisSecurity/armis-cli/internal/httpclient"
+	"github.com/ArmisSecurity/armis-cli/internal/model"
 	"github.com/ArmisSecurity/armis-cli/internal/testutil"
 )
 
@@ -97,6 +100,56 @@ func TestScan_Directory_NoVEX(t *testing.T) {
 	_, err := scanner.Scan(context.Background(), srcDir)
 	if err != nil {
 		t.Fatalf("Scan failed: %v", err)
+	}
+}
+
+// TestScan_PartialScan: results that report the scan as partial, as when
+// Grype fails on some SBOMs of a directory, warn naming the failed scanner and
+// come back as the result's partial state, which --fail-on exits 2 on.
+func TestScan_PartialScan(t *testing.T) {
+	tests := []struct {
+		name        string
+		sbomScan    map[string]interface{}
+		wantPartial *model.ResultsPartial
+		wantWarning string
+	}{
+		{name: "a whole scan is not partial"},
+		{
+			name:        "a partial scan names its failed scanner",
+			sbomScan:    map[string]interface{}{"partial": true, "failed_scanners": []string{"grype_sbom"}},
+			wantPartial: &model.ResultsPartial{FailedScanners: []string{"grype_sbom"}},
+			wantWarning: "Scan partial: grype_sbom failed on the server, so its findings are missing from this scan",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			serverURL := testutil.GetMockServerURLWithConfig(t, testutil.MockAPIConfig{
+				ScanID:   "sbom-scan-partial",
+				SBOMScan: tt.sbomScan,
+			})
+			srcDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(srcDir, "a.json"), []byte(`{"bomFormat":"CycloneDX"}`), 0600); err != nil {
+				t.Fatalf("write a.json: %v", err)
+			}
+
+			var result *model.ScanResult
+			var err error
+			stderr := testutil.CaptureStderr(t, func() {
+				result, err = newScanner(t, serverURL).Scan(context.Background(), srcDir)
+			})
+			if err != nil {
+				t.Fatalf("Scan failed: %v", err)
+			}
+			if !reflect.DeepEqual(result.Partial, tt.wantPartial) {
+				t.Errorf("Partial = %+v, want %+v", result.Partial, tt.wantPartial)
+			}
+			if tt.wantWarning == "" && strings.Contains(stderr, "Scan partial") {
+				t.Errorf("a whole scan warned of being partial: %q", stderr)
+			}
+			if tt.wantWarning != "" && !strings.Contains(stderr, tt.wantWarning) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr, tt.wantWarning)
+			}
+		})
 	}
 }
 
