@@ -1171,6 +1171,11 @@ type ArtifactScanResultsResponse struct {
 	SBOMIdentifierWarningCount      int                              `json:"sbom_identifier_warning_count,omitempty"`
 	SBOMIdentifierWarnings          map[string]int                   `json:"sbom_identifier_warnings,omitempty"`
 	SBOMIdentifierWarningComponents []IdentifierWarningSBOMComponent `json:"sbom_identifier_warning_components,omitempty"`
+	// Partial means the scan completed, but a scanner that looks for findings
+	// failed or covered only part of the upload, so its findings are missing.
+	// FailedScanners names those scanners, by their backend names.
+	Partial        bool     `json:"partial,omitempty"`
+	FailedScanners []string `json:"failed_scanners,omitempty"`
 }
 
 // BOM type statuses in bom_summary.types.<type>.status. These mirror the
@@ -1256,6 +1261,22 @@ func (r *ArtifactScanResultsResponse) SkipMessage() (string, bool) {
 		return "", false
 	}
 	return msg, true
+}
+
+// PartialScanners returns the scanners that failed, with control characters
+// stripped and empty names dropped, and true if the backend reported the scan
+// as partial. A partial scan can name no scanner.
+func (r *ArtifactScanResultsResponse) PartialScanners() ([]string, bool) {
+	if r == nil || !r.Partial {
+		return nil, false
+	}
+	var scanners []string
+	for _, name := range r.FailedScanners {
+		if name = strings.TrimSpace(util.StripControl(name)); name != "" {
+			scanners = append(scanners, name)
+		}
+	}
+	return scanners, true
 }
 
 // sbomSkipReasonText turns the backend's SBOM skip reasons into user wording.

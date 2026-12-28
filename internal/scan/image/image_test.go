@@ -887,8 +887,9 @@ func TestScanTarball(t *testing.T) {
 // newSuccessfulIngestServer returns a mock server that drives a full
 // presigned-url → S3 → scan → status(completed) → results flow, so a
 // ScanTarball call succeeds end-to-end. Used to assert side effects such as
-// the scan-history label.
-func newSuccessfulIngestServer(t *testing.T) *httptest.Server {
+// the scan-history label. results, when not "", is the /ingest/results body;
+// "" answers 404.
+func newSuccessfulIngestServer(t *testing.T, results string) *httptest.Server {
 	t.Helper()
 	return testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -914,7 +915,12 @@ func newSuccessfulIngestServer(t *testing.T) *httptest.Server {
 				Data: model.NormalizedResultsData{TenantID: "tenant-456", ScanResults: []model.ScanResultData{{ScanID: "scan-123"}}},
 			})
 		case strings.Contains(r.URL.Path, "/api/v1/ingest/results"):
-			w.WriteHeader(http.StatusNotFound)
+			if results == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(results))
 		default:
 			t.Errorf("Unexpected request path: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -922,30 +928,82 @@ func newSuccessfulIngestServer(t *testing.T) *httptest.Server {
 	})
 }
 
+// newIngestTestClient returns an API client of serverURL that accepts its
+// host as the S3 endpoint.
+func newIngestTestClient(t *testing.T, serverURL string) *api.Client {
+	t.Helper()
+	httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+	uploadClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second, DisableRetry: true})
+	c, err := api.NewClient(serverURL, testutil.NewTestAuthProvider("token123"), false, 1*time.Minute,
+		api.WithHTTPClient(httpClient), api.WithUploadHTTPClient(uploadClient), api.WithAllowLocalURLs(true))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return c
+}
+
+// TestScanTarball_PartialFromTheResults: results that report the scan as
+// partial make the result partial; an older server's results, without the
+// fields, leave it whole.
+func TestScanTarball_PartialFromTheResults(t *testing.T) {
+	rows := []struct {
+		name        string
+		results     string
+		wantPartial []string
+	}{
+		{name: "an older server's results leave it whole", results: `{"scan_status":"COMPLETED","results":{},"skip_reason":null}`},
+		{name: "results not available leave it whole"},
+		{name: "failed scanners make it partial",
+			results:     `{"scan_status":"COMPLETED","results":{},"partial":true,"failed_scanners":["appsec-v2"]}`,
+			wantPartial: []string{"appsec-v2"}},
+		{name: "a partial scan that names none is partial",
+			results:     `{"scan_status":"COMPLETED","results":{},"partial":true,"failed_scanners":[]}`,
+			wantPartial: []string{}},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			t.Setenv("ARMIS_HISTORY_DIR", t.TempDir())
+			tarballPath := filepath.Join(t.TempDir(), "myimage.tar")
+			testhelpers.WriteMinimalTar(t, tarballPath)
+			server := newSuccessfulIngestServer(t, row.results)
+			scanner := NewScanner(newIngestTestClient(t, server.URL), true, "tenant-456", 100, false, time.Minute, false).
+				WithPollInterval(10 * time.Millisecond)
+
+			var result *model.ScanResult
+			var err error
+			stderr := testutil.CaptureStderr(t, func() { result, err = scanner.ScanTarball(context.Background(), tarballPath) })
+			if err != nil {
+				t.Fatalf("ScanTarball: %v", err)
+			}
+			if row.wantPartial == nil {
+				if result.Partial != nil || strings.Contains(stderr, "Scan partial") {
+					t.Errorf("partial = %+v, stderr = %q; want a whole scan", result.Partial, stderr)
+				}
+				return
+			}
+			if result.Partial == nil || len(result.Partial.FailedScanners) != len(row.wantPartial) ||
+				(len(row.wantPartial) > 0 && result.Partial.FailedScanners[0] != row.wantPartial[0]) {
+				t.Errorf("partial = %+v, want %v failed", result.Partial, row.wantPartial)
+			}
+			if strings.Count(stderr, "Scan partial") != 1 {
+				t.Errorf("stderr = %q, want one partial warning", stderr)
+			}
+		})
+	}
+}
+
 // TestScanTarball_RecordsHistoryLabel verifies which artifact label lands in
 // the scan-history store. The direct --tarball path records the tarball
 // filename; the by-name path (ScanImage sets displayName) must record the
 // image reference, not the throwaway temp-tarball name.
 func TestScanTarball_RecordsHistoryLabel(t *testing.T) {
-	newClient := func(t *testing.T, serverURL string) *api.Client {
-		t.Helper()
-		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
-		uploadClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second, DisableRetry: true})
-		c, err := api.NewClient(serverURL, testutil.NewTestAuthProvider("token123"), false, 1*time.Minute,
-			api.WithHTTPClient(httpClient), api.WithUploadHTTPClient(uploadClient), api.WithAllowLocalURLs(true))
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		return c
-	}
-
 	t.Run("tarball path records the filename", func(t *testing.T) {
 		t.Setenv("ARMIS_HISTORY_DIR", t.TempDir())
 		tarballPath := filepath.Join(t.TempDir(), "myimage.tar")
 		testhelpers.WriteMinimalTar(t, tarballPath)
 
-		server := newSuccessfulIngestServer(t)
-		scanner := NewScanner(newClient(t, server.URL), true, "tenant-456", 100, false, time.Minute, false).
+		server := newSuccessfulIngestServer(t, "")
+		scanner := NewScanner(newIngestTestClient(t, server.URL), true, "tenant-456", 100, false, time.Minute, false).
 			WithPollInterval(10 * time.Millisecond)
 
 		if _, err := scanner.ScanTarball(context.Background(), tarballPath); err != nil {
@@ -966,8 +1024,8 @@ func TestScanTarball_RecordsHistoryLabel(t *testing.T) {
 		tarballPath := filepath.Join(t.TempDir(), "armis-image-9999.tar")
 		testhelpers.WriteMinimalTar(t, tarballPath)
 
-		server := newSuccessfulIngestServer(t)
-		scanner := NewScanner(newClient(t, server.URL), true, "tenant-456", 100, false, time.Minute, false).
+		server := newSuccessfulIngestServer(t, "")
+		scanner := NewScanner(newIngestTestClient(t, server.URL), true, "tenant-456", 100, false, time.Minute, false).
 			WithPollInterval(10 * time.Millisecond)
 		// Simulate ScanImage having resolved the image reference before it
 		// delegates to ScanTarball with a throwaway temp path.

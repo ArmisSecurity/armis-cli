@@ -1691,6 +1691,52 @@ func TestClient_DebugMode(t *testing.T) {
 	})
 }
 
+func TestPartialScanners(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		body         string
+		wantScanners []string
+		wantPartial  bool
+	}{
+		{name: "an older server sends neither field", body: `{"scan_status":"COMPLETED","results":{}}`},
+		{name: "a whole scan", body: `{"scan_status":"COMPLETED","results":{},"partial":false,"failed_scanners":[]}`},
+		{name: "names without partial are not a partial scan",
+			body: `{"scan_status":"COMPLETED","results":{},"failed_scanners":["appsec-v2"]}`},
+		{name: "a partial scan names its failed scanners",
+			body:         `{"scan_status":"COMPLETED","results":{},"partial":true,"failed_scanners":["appsec-v2","opengrep"]}`,
+			wantScanners: []string{"appsec-v2", "opengrep"}, wantPartial: true},
+		{name: "a partial scan can name none",
+			body: `{"scan_status":"COMPLETED","results":{},"partial":true,"failed_scanners":[]}`, wantPartial: true},
+		{name: "a partial scan without the list", body: `{"scan_status":"COMPLETED","results":{},"partial":true}`, wantPartial: true},
+		{name: "control characters are stripped and empty names dropped",
+			body:         `{"scan_status":"COMPLETED","results":{},"partial":true,"failed_scanners":["appsec\u001b[2J-v2\u0007",""," ","\u009b"]}`,
+			wantScanners: []string{"appsec[2J-v2"}, wantPartial: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var r ArtifactScanResultsResponse
+			if err := json.Unmarshal([]byte(tt.body), &r); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			scanners, partial := r.PartialScanners()
+			if partial != tt.wantPartial || !reflect.DeepEqual(scanners, tt.wantScanners) {
+				t.Errorf("PartialScanners() = %q, %v; want %q, %v", scanners, partial, tt.wantScanners, tt.wantPartial)
+			}
+		})
+	}
+
+	t.Run("nil results are not partial", func(t *testing.T) {
+		t.Parallel()
+		var r *ArtifactScanResultsResponse
+		if scanners, partial := r.PartialScanners(); partial || scanners != nil {
+			t.Errorf("PartialScanners() = %q, %v; want nil, false", scanners, partial)
+		}
+	})
+}
+
 func TestClient_FetchArtifactScanResults(t *testing.T) {
 	t.Run("successful fetch with SBOM and VEX URLs", func(t *testing.T) {
 		server := testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1801,6 +1847,30 @@ func TestClient_FetchArtifactScanResults(t *testing.T) {
 		}
 		if result.SkipReason != nil {
 			t.Errorf("SkipReason = %v, want nil", *result.SkipReason)
+		}
+		if result.Partial || result.FailedScanners != nil {
+			t.Errorf("Partial = %v, FailedScanners = %v; want an older server's whole scan", result.Partial, result.FailedScanners)
+		}
+	})
+
+	t.Run("decodes partial and failed_scanners", func(t *testing.T) {
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"scan_status":"COMPLETED","results":{},"skip_reason":null,` +
+				`"partial":true,"failed_scanners":["appsec-v2"]}`))
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+		client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 0, WithHTTPClient(httpClient))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		result, err := client.FetchArtifactScanResults(context.Background(), "tenant-123", "scan-456")
+		if err != nil {
+			t.Fatalf("FetchArtifactScanResults failed: %v", err)
+		}
+		if !result.Partial || !reflect.DeepEqual(result.FailedScanners, []string{"appsec-v2"}) {
+			t.Errorf("Partial = %v, FailedScanners = %v; want appsec-v2 failed", result.Partial, result.FailedScanners)
 		}
 	})
 

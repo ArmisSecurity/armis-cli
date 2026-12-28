@@ -43,6 +43,8 @@ type runServer struct {
 	legacyCalls int
 	// coverage, when not "", is the run page's body.
 	coverage string
+	// results, when not "", is the /ingest/results body; "" answers 404.
+	results string
 }
 
 func (s *runServer) counts() (appSec, legacy int) {
@@ -106,7 +108,12 @@ func newRunServer(t *testing.T, srv *runServer) string {
 			}
 			legacy(w)
 		case strings.Contains(r.URL.Path, "/api/v1/ingest/results"):
-			w.WriteHeader(http.StatusNotFound)
+			if srv.results == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(srv.results))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -638,6 +645,81 @@ func TestScan_APartialRunNamesItsFailedScannersAndKeepsItsFindings(t *testing.T)
 	}
 	if len(result.Findings) != len(rows) {
 		t.Errorf("%d findings, want the %d read", len(result.Findings), len(rows))
+	}
+}
+
+// partialResults is an /ingest/results body that reports appsec-v2 failed.
+const partialResults = `{"scan_status":"COMPLETED","results":{},"partial":true,"failed_scanners":["appsec-v2"]}`
+
+func TestScan_ALegacyReadIsPartialWhenTheResultsSaySo(t *testing.T) {
+	rows := []struct {
+		name string
+		run  *model.ProjectRun
+	}{
+		{name: "a scan not recorded as a run"},
+		{name: "a recorded run read the legacy way",
+			run: recordedRun()},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			srv := &runServer{run: row.run, legacy: legacyFindings(t), results: partialResults,
+				appSec: []func(http.ResponseWriter){appSecPage(t, nil, model.RunFindingsNotRecorded, false)}}
+
+			var result *model.ScanResult
+			var err error
+			stderr := testutil.CaptureStderr(t, func() { result, err = scanRecorded(t, srv, time.Minute, "") })
+			if err != nil {
+				t.Fatalf("Scan failed: %v", err)
+			}
+			if result.Partial == nil || !slices.Equal(result.Partial.FailedScanners, []string{"appsec-v2"}) {
+				t.Errorf("partial = %+v, want appsec-v2 failed", result.Partial)
+			}
+			if len(result.Findings) != 1 {
+				t.Errorf("%d findings, want the legacy one", len(result.Findings))
+			}
+			if got := strings.Count(stderr, "Scan partial: appsec-v2 failed on the server"); got != 1 {
+				t.Errorf("partial warning printed %d times, want once:\n%s", got, stderr)
+			}
+		})
+	}
+}
+
+func TestScan_AnOlderServersResultsLeaveTheScanWhole(t *testing.T) {
+	srv := &runServer{legacy: legacyFindings(t), results: `{"scan_status":"COMPLETED","results":{},"skip_reason":null}`}
+
+	var result *model.ScanResult
+	var err error
+	stderr := testutil.CaptureStderr(t, func() { result, err = scanRecorded(t, srv, time.Minute, "") })
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if result.Partial != nil {
+		t.Errorf("partial = %+v, want nil", result.Partial)
+	}
+	if strings.Contains(stderr, "partial") {
+		t.Errorf("stderr warns of a partial scan:\n%s", stderr)
+	}
+}
+
+func TestScan_APartialRunKeepsItsOwnScannersAndWarnsOnce(t *testing.T) {
+	srv := &runServer{
+		run:      recordedRun(),
+		appSec:   []func(http.ResponseWriter){appSecPartialPage(t, runFixture(t))},
+		coverage: `{"coverage":{"scanners":[{"scanner":"opengrep","status":"error"}]}}`,
+		results:  partialResults,
+	}
+
+	var result *model.ScanResult
+	var err error
+	stderr := testutil.CaptureStderr(t, func() { result, err = scanRecorded(t, srv, time.Minute, "") })
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if result.Partial == nil || !slices.Equal(result.Partial.FailedScanners, []string{"opengrep"}) {
+		t.Errorf("partial = %+v, want the run's opengrep failed", result.Partial)
+	}
+	if !strings.Contains(stderr, "as partial: opengrep failed") || strings.Contains(stderr, "Scan partial") {
+		t.Errorf("want the run's partial warning alone, stderr:\n%s", stderr)
 	}
 }
 

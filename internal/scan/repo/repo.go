@@ -383,7 +383,8 @@ func (s *Scanner) Scan(ctx context.Context, path string) (*model.ScanResult, err
 	// (e.g. appsec-v2 skipped for exceeding a file-count limit) even when the
 	// user didn't request SBOM/VEX generation. Download() no-ops the SBOM/VEX
 	// download steps when s.sbomVEXOpts is nil.
-	skipReason, bomFailures, err := scan.DownloadArtifacts(ctx, s.client, s.tenantID, scanID, filepath.Base(absPath), s.sbomVEXOpts)
+	// A recorded run's partial state has been warned of already.
+	skipReason, bomFailures, partial, err := scan.DownloadArtifacts(ctx, s.client, s.tenantID, scanID, filepath.Base(absPath), s.sbomVEXOpts, result.Partial)
 	if err != nil {
 		return nil, err
 	}
@@ -405,6 +406,7 @@ func (s *Scanner) Scan(ctx context.Context, path string) (*model.ScanResult, err
 
 	result.Summary.ScannerSkipReason = skipReason
 	result.BOMFailures = bomFailures
+	result.Partial = partial
 
 	return result, nil
 }

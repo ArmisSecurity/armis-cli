@@ -1,7 +1,10 @@
 // Package model defines the data structures for security scan findings and results.
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Severity represents the severity level of a security finding.
 type Severity string
@@ -100,8 +103,9 @@ type ScanResult struct {
 	// Truncated is set for a recorded project run whose findings the history
 	// kept only the most severe of (spec 18 task 4's 4.3).
 	Truncated *ResultsTruncation `json:"-"`
-	// Partial is set for a recorded project run that Armis recorded as
-	// partial: a scanner of it failed, so its findings are missing.
+	// Partial is set for a scan Armis reported as partial, as a recorded
+	// project run or in its results: a scanner of it failed, so its findings
+	// are missing.
 	Partial *ResultsPartial `json:"partial,omitempty"`
 	// BOMWritten lists the BOM types written to a file or stdout. A BOM-only
 	// scan that wrote none exits 2. Kept out of the JSON report.
@@ -149,6 +153,20 @@ func SummarizeFindings(findings []Finding) Summary {
 // named them.
 type ResultsPartial struct {
 	FailedScanners []string `json:"failed_scanners"`
+}
+
+// Who names the failed scanners in a message, "a scanner" when Armis named
+// none.
+func (p *ResultsPartial) Who() string {
+	if len(p.FailedScanners) == 0 {
+		return "a scanner"
+	}
+	return strings.Join(p.FailedScanners, ", ")
+}
+
+// Plural reports whether Who names more than one scanner.
+func (p *ResultsPartial) Plural() bool {
+	return len(p.FailedScanners) > 1
 }
 
 // ResultsTruncation is what the findings history kept of a run with more

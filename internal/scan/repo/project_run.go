@@ -104,8 +104,12 @@ func (s *Scanner) recordedRunResult(ctx context.Context, scanID string, run mode
 	if read.Partial {
 		result.Partial = &model.ResultsPartial{FailedScanners: s.failedScanners(ctx, run)}
 		spinner.Stop()
-		cli.PrintWarningf("Armis recorded run %s of project %s as partial: %s, so the findings %s would have reported are missing",
-			run.RunID, run.ProjectID, failedScannersText(result.Partial.FailedScanners), pronounFor(result.Partial.FailedScanners))
+		pronoun := "it"
+		if result.Partial.Plural() {
+			pronoun = "they"
+		}
+		cli.PrintWarningf("Armis recorded run %s of project %s as partial: %s failed, so the findings %s would have reported are missing",
+			run.RunID, run.ProjectID, result.Partial.Who(), pronoun)
 	}
 	if debug {
 		s.printScanFilters(ctx, run.ProjectID)
@@ -277,22 +281,4 @@ func (s *Scanner) failedScanners(ctx context.Context, run model.ProjectRun) []st
 		return nil
 	}
 	return coverage.FailedScanners()
-}
-
-func failedScannersText(scanners []string) string {
-	switch len(scanners) {
-	case 0:
-		return "a scanner failed"
-	case 1:
-		return scanners[0] + " failed"
-	default:
-		return strings.Join(scanners, ", ") + " failed"
-	}
-}
-
-func pronounFor(scanners []string) string {
-	if len(scanners) > 1 {
-		return "they"
-	}
-	return "it"
 }
